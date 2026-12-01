@@ -61,7 +61,7 @@ class PosterTouchHandlerState extends State<PosterTouchHandler>
   late Animation<double> _scaleAnimation;
 
   // The scale values for each state
-  static const double _pressScale = 0.97;
+  static const double _pressScale = 0.965;
   static const double _normalScale = 1.0;
 
   // Movement threshold
@@ -79,7 +79,7 @@ class PosterTouchHandlerState extends State<PosterTouchHandler>
     super.initState();
     _scaleController = AnimationController(
       vsync: this,
-      duration: const Duration(milliseconds: 150),
+      duration: const Duration(milliseconds: 130),
     );
     _scaleAnimation = Tween<double>(begin: _normalScale, end: _normalScale)
         .animate(CurvedAnimation(
@@ -99,13 +99,18 @@ class PosterTouchHandlerState extends State<PosterTouchHandler>
   void _animateScale(double target, {Duration? duration}) {
     if (_targetScale == target) return;
     _targetScale = target;
+    if (mounted && MediaQuery.disableAnimationsOf(context)) {
+      _scaleAnimation = AlwaysStoppedAnimation<double>(target);
+      return;
+    }
 
     _scaleAnimation = Tween<double>(
       begin: _scaleAnimation.value,
       end: target,
     ).animate(CurvedAnimation(
-      parent: _scaleController..duration = duration ?? const Duration(milliseconds: 150),
-      curve: target > _normalScale ? Curves.easeOutBack : Curves.easeOutCubic,
+      parent: _scaleController
+        ..duration = duration ?? const Duration(milliseconds: 135),
+      curve: const Cubic(0.2, 0.0, 0.0, 1.0),
     ));
     _scaleController.forward(from: 0.0);
   }
@@ -185,7 +190,7 @@ class PosterTouchHandlerState extends State<PosterTouchHandler>
 
     final now = DateTime.now();
     if (_lastTapTime != null &&
-        now.difference(_lastTapTime!) < const Duration(milliseconds: 280) &&
+        now.difference(_lastTapTime!) < const Duration(milliseconds: 210) &&
         _lastTapPosition != null &&
         (pos - _lastTapPosition!).distance < 40.0) {
       // Double-tap detected: cancel pending single-tap and trigger double-tap
@@ -194,11 +199,11 @@ class PosterTouchHandlerState extends State<PosterTouchHandler>
       _lastTapPosition = null;
       widget.onDoubleTap?.call();
     } else {
-      // First tap: start brief debounce timer before navigation
+      // First tap: snappier 210ms debounce window before navigation
       _lastTapTime = now;
       _lastTapPosition = pos;
       _singleTapTimer?.cancel();
-      _singleTapTimer = Timer(const Duration(milliseconds: 280), () {
+      _singleTapTimer = Timer(const Duration(milliseconds: 210), () {
         _lastTapTime = null;
         _lastTapPosition = null;
         if (!mounted || _isScrolling) return;

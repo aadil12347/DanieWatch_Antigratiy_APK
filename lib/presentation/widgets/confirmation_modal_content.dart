@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:google_fonts/google_fonts.dart';
 import 'package:daniewatch_app/core/theme/app_theme.dart';
 import 'liquid_tap_effect.dart';
 
@@ -21,7 +22,8 @@ class ConfirmationModalContent extends StatefulWidget {
   });
 
   @override
-  State<ConfirmationModalContent> createState() => _ConfirmationModalContentState();
+  State<ConfirmationModalContent> createState() =>
+      _ConfirmationModalContentState();
 }
 
 class _ConfirmationModalContentState extends State<ConfirmationModalContent> {
@@ -30,72 +32,145 @@ class _ConfirmationModalContentState extends State<ConfirmationModalContent> {
   @override
   Widget build(BuildContext context) {
     return Container(
-      padding: const EdgeInsets.all(24),
+      padding: const EdgeInsets.all(22),
       child: Column(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Row(
             children: [
-              const Icon(Icons.warning_amber_rounded,
-                  color: Colors.amber, size: 28),
+              Container(
+                width: 38,
+                height: 38,
+                decoration: BoxDecoration(
+                  color: AppColors.warning.withValues(alpha: 0.14),
+                  shape: BoxShape.circle,
+                  border: Border.all(
+                    color: AppColors.warning.withValues(alpha: 0.30),
+                  ),
+                ),
+                child: const Icon(
+                  Icons.warning_amber_rounded,
+                  color: AppColors.warning,
+                  size: 20,
+                ),
+              ),
               const SizedBox(width: 12),
               Expanded(
                 child: Text(
                   widget.title,
-                  style: const TextStyle(
-                      color: Colors.white,
-                      fontSize: 20,
-                      fontWeight: FontWeight.bold),
+                  style: GoogleFonts.plusJakartaSans(
+                    color: AppColors.textPrimary,
+                    fontSize: 18,
+                    fontWeight: FontWeight.w700,
+                    letterSpacing: -0.3,
+                  ),
                 ),
               ),
-              IconButton(
-                icon: const Icon(Icons.close, color: Colors.white54),
-                onPressed: widget.onCancel,
+              GestureDetector(
+                onTap: widget.onCancel,
+                behavior: HitTestBehavior.opaque,
+                child: Container(
+                  width: 32,
+                  height: 32,
+                  decoration: BoxDecoration(
+                    color: Colors.white.withValues(alpha: 0.06),
+                    shape: BoxShape.circle,
+                    border: Border.all(color: AppColors.rimSubtle),
+                  ),
+                  child: const Icon(
+                    Icons.close_rounded,
+                    color: AppColors.textSecondary,
+                    size: 17,
+                  ),
+                ),
               ),
             ],
           ),
-          const SizedBox(height: 16),
+          const SizedBox(height: 14),
           Text(
             widget.message,
-            style: const TextStyle(color: Colors.white70, fontSize: 15),
+            style: GoogleFonts.inter(
+              color: AppColors.textSecondary,
+              fontSize: 14,
+              height: 1.5,
+            ),
           ),
           if (widget.showDeviceDeleteToggle) ...[
             const SizedBox(height: 16),
-            InkWell(
+            GestureDetector(
               onTap: () => setState(() => _alsoDeleteFile = !_alsoDeleteFile),
-              child: Row(
-                children: [
-                  Checkbox(
-                    value: _alsoDeleteFile,
-                    onChanged: (v) => setState(() => _alsoDeleteFile = v ?? false),
-                    activeColor: Colors.white,
-                    side: const BorderSide(color: Colors.white24, width: 2),
-                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(4)),
+              behavior: HitTestBehavior.opaque,
+              child: Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                decoration: BoxDecoration(
+                  color: AppColors.surfaceElevated,
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(
+                    color: _alsoDeleteFile
+                        ? AppColors.primaryOnGlass.withValues(alpha: 0.45)
+                        : AppColors.rimSubtle,
                   ),
-                  const Text(
-                    'Also delete from device storage',
-                    style: TextStyle(color: Colors.white70, fontSize: 14),
-                  ),
-                ],
+                ),
+                child: Row(
+                  children: [
+                    SizedBox(
+                      width: 22,
+                      height: 22,
+                      child: Checkbox(
+                        value: _alsoDeleteFile,
+                        onChanged: (v) =>
+                            setState(() => _alsoDeleteFile = v ?? false),
+                        activeColor: AppColors.primary,
+                        checkColor: Colors.white,
+                        side: const BorderSide(
+                          color: AppColors.rimMedium,
+                          width: 1.5,
+                        ),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(5),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Text(
+                        'Also delete file from device storage',
+                        style: GoogleFonts.inter(
+                          color: AppColors.textPrimary,
+                          fontSize: 13,
+                          fontWeight: FontWeight.w500,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
               ),
             ),
           ],
-          const SizedBox(height: 24),
+          const SizedBox(height: 22),
           Row(
             children: [
               Expanded(
                 child: LiquidTapEffect(
                   onTap: widget.onCancel,
                   child: Container(
-                    padding: const EdgeInsets.symmetric(vertical: 16),
+                    height: 46,
                     decoration: BoxDecoration(
-                      borderRadius: BorderRadius.circular(12),
-                      border: Border.all(color: Colors.white10),
+                      color: AppColors.surfaceElevated,
+                      borderRadius: BorderRadius.circular(14),
+                      border: Border.all(color: AppColors.rimSubtle),
                     ),
                     alignment: Alignment.center,
-                    child: const Text('Cancel',
-                        style: TextStyle(color: Colors.white70)),
+                    child: Text(
+                      'Cancel',
+                      style: GoogleFonts.inter(
+                        color: AppColors.textSecondary,
+                        fontSize: 14,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
                   ),
                 ),
               ),
@@ -104,16 +179,23 @@ class _ConfirmationModalContentState extends State<ConfirmationModalContent> {
                 child: LiquidTapEffect(
                   onTap: () => widget.onConfirm(_alsoDeleteFile),
                   child: Container(
-                    padding: const EdgeInsets.symmetric(vertical: 16),
+                    height: 46,
                     decoration: BoxDecoration(
                       color: AppColors.primary,
-                      borderRadius: BorderRadius.circular(12),
+                      borderRadius: BorderRadius.circular(14),
+                      border: Border.all(
+                        color: Colors.white.withValues(alpha: 0.20),
+                      ),
                     ),
                     alignment: Alignment.center,
-                    child: Text(widget.confirmLabel,
-                        style: const TextStyle(
-                            color: Colors.white,
-                            fontWeight: FontWeight.bold)),
+                    child: Text(
+                      widget.confirmLabel,
+                      style: GoogleFonts.plusJakartaSans(
+                        color: Colors.white,
+                        fontSize: 14.5,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
                   ),
                 ),
               ),

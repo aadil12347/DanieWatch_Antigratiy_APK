@@ -75,12 +75,13 @@ class CategoryFilterChips extends ConsumerWidget {
                   onTap: () => _removeFilter(
                       activeFilterLabels[idx], searchState, ref),
                   child: Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+                    padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 6),
                     decoration: BoxDecoration(
-                      color: AppColors.primary.withValues(alpha: 0.15),
-                      borderRadius: BorderRadius.circular(12),
+                      color: AppColors.primary.withValues(alpha: 0.16),
+                      borderRadius: BorderRadius.circular(999),
                       border: Border.all(
-                          color: AppColors.primary.withValues(alpha: 0.3)),
+                        color: AppColors.primaryOnGlass.withValues(alpha: 0.35),
+                      ),
                     ),
                     child: Row(
                       mainAxisSize: MainAxisSize.min,
@@ -93,10 +94,12 @@ class CategoryFilterChips extends ConsumerWidget {
                             fontWeight: FontWeight.w600,
                           ),
                         ),
-                        const SizedBox(width: 6),
-                        Icon(Icons.close_rounded,
-                            color: AppColors.textPrimary.withValues(alpha: 0.7),
-                            size: 14),
+                        const SizedBox(width: 5),
+                        Icon(
+                          Icons.close_rounded,
+                          color: AppColors.textPrimary.withValues(alpha: 0.72),
+                          size: 14,
+                        ),
                       ],
                     ),
                   ),
@@ -114,9 +117,9 @@ class CategoryFilterChips extends ConsumerWidget {
                 child: Container(
                   padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
                   decoration: BoxDecoration(
-                    color: Colors.white.withValues(alpha: 0.05),
-                    borderRadius: BorderRadius.circular(12),
-                    border: Border.all(color: Colors.white.withValues(alpha: 0.1)),
+                    color: AppColors.surfaceElevated,
+                    borderRadius: BorderRadius.circular(999),
+                    border: Border.all(color: AppColors.rimSubtle),
                   ),
                   child: Row(
                     mainAxisSize: MainAxisSize.min,

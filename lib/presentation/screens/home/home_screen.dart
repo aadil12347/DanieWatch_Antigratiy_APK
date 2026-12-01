@@ -203,6 +203,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
           }
         },
         child: CustomAppBar(
+          extendBehindAppBar: true,
           child: RefreshIndicator(
             color: AppColors.primary,
             backgroundColor: AppColors.surfaceElevated,

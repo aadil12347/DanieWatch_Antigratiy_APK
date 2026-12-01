@@ -329,16 +329,17 @@ class _DownloadsScreenState extends ConsumerState<DownloadsScreen> {
           horizontal: Responsive(context).w(16),
           vertical: Responsive(context).h(6),
         ),
-        padding: EdgeInsets.all(Responsive(context).w(12)),
+        padding: EdgeInsets.all(Responsive(context).w(10)),
         decoration: BoxDecoration(
           color: isSelected
-              ? Colors.red.withValues(alpha: 0.08)
-              : Colors.white.withValues(alpha: 0.04),
-          borderRadius: BorderRadius.circular(12),
+              ? AppColors.primary.withValues(alpha: 0.12)
+              : AppColors.surface,
+          // Concentric radius: 10px inner poster + 10px padding = 20px outer card
+          borderRadius: BorderRadius.circular(20),
           border: Border.all(
             color: isSelected
-                ? Colors.red.withValues(alpha: 0.8)
-                : Colors.white.withValues(alpha: 0.06),
+                ? AppColors.primaryOnGlass.withValues(alpha: 0.65)
+                : AppColors.rimSubtle,
             width: 1.0,
           ),
         ),
@@ -348,13 +349,15 @@ class _DownloadsScreenState extends ConsumerState<DownloadsScreen> {
             SizedBox(
               width: isSelectionMode && isThisSection ? 32 : 0,
               child: AnimatedSwitcher(
-                duration: const Duration(milliseconds: 250),
+                duration: const Duration(milliseconds: 200),
                 child: isSelectionMode && isThisSection
                     ? Icon(
                         isSelected
                             ? Icons.check_circle_rounded
                             : Icons.radio_button_off_rounded,
-                        color: isSelected ? Colors.red : Colors.white24,
+                        color: isSelected
+                            ? AppColors.primaryOnGlass
+                            : Colors.white24,
                         size: 20,
                         key: const ValueKey('selected'),
                       )
@@ -362,14 +365,23 @@ class _DownloadsScreenState extends ConsumerState<DownloadsScreen> {
               ),
             ),
             if (isSelectionMode && isThisSection) const SizedBox(width: 4),
-            // Thumbnail
-            ClipRRect(
-              borderRadius: BorderRadius.circular(8),
+            // Thumbnail with 1px optical rim
+            Container(
+              width: 62,
+              height: 84,
+              foregroundDecoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(color: AppColors.rimSubtle, width: 1),
+              ),
+              clipBehavior: Clip.antiAlias,
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(10),
+              ),
               child: item.posterUrl != null
                   ? CachedNetworkImage(
                       imageUrl: item.posterUrl!,
-                      width: 60,
-                      height: 80,
+                      width: 62,
+                      height: 84,
                       memCacheWidth: 180,
                       memCacheHeight: 240,
                       fit: BoxFit.cover,
@@ -387,10 +399,11 @@ class _DownloadsScreenState extends ConsumerState<DownloadsScreen> {
                 children: [
                   Text(
                     item.displayName,
-                    style: const TextStyle(
-                      color: Colors.white,
-                      fontWeight: FontWeight.w600,
+                    style: GoogleFonts.plusJakartaSans(
+                      color: AppColors.textPrimary,
+                      fontWeight: FontWeight.w700,
                       fontSize: 14,
+                      letterSpacing: -0.2,
                     ),
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
@@ -401,44 +414,48 @@ class _DownloadsScreenState extends ConsumerState<DownloadsScreen> {
                         ? '${item.formattedSize} · ${item.qualityTag}'
                         : item.formattedSize,
                     style: GoogleFonts.inter(
-                      color: AppColors.primary,
-                      fontSize: 12,
-                      fontWeight: FontWeight.w800,
+                      color: AppColors.textSecondary,
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w600,
+                      fontFeatures: AppTheme.tabularNums,
                     ),
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                   ),
-                  const SizedBox(height: 8),
+                  const SizedBox(height: 9),
                   ClipRRect(
-                    borderRadius: BorderRadius.circular(4),
+                    borderRadius: BorderRadius.circular(999),
                     child: LinearProgressIndicator(
-                      value: (item.status == DownloadStatus.pending) ? null : item.progress,
-                      backgroundColor: AppColors.surface,
+                      value: (item.status == DownloadStatus.pending)
+                          ? null
+                          : item.progress.clamp(0.0, 1.0),
+                      backgroundColor: AppColors.surfaceElevated,
                       valueColor: AlwaysStoppedAnimation<Color>(
                         item.status == DownloadStatus.converting
-                            ? const Color(0xFFFF7043) // Warm coral-orange for saving
+                            ? const Color(0xFFFF7043)
                             : item.status == DownloadStatus.paused
-                                ? Colors.orange
+                                ? AppColors.warning
                                 : item.status == DownloadStatus.failed
-                                    ? Colors.red
+                                    ? AppColors.error
                                     : AppColors.primary,
                       ),
-                      minHeight: 6,
+                      minHeight: 5,
                     ),
                   ),
                   const SizedBox(height: 6),
                   Text(
                     _getProgressText(item, pct),
-                    style: TextStyle(
+                    style: GoogleFonts.inter(
                       color: item.status == DownloadStatus.converting
-                          ? const Color(0xFFFF7043) // Warm coral-orange for saving
+                          ? const Color(0xFFFF7043)
                           : item.status == DownloadStatus.paused
-                              ? Colors.orange
+                              ? AppColors.warning
                               : item.status == DownloadStatus.failed
-                                  ? Colors.red
-                                  : AppColors.primary,
+                                  ? AppColors.error
+                                  : AppColors.primaryOnGlass,
                       fontSize: 11,
                       fontWeight: FontWeight.w600,
+                      fontFeatures: AppTheme.tabularNums,
                     ),
                   ),
                 ],
@@ -447,7 +464,7 @@ class _DownloadsScreenState extends ConsumerState<DownloadsScreen> {
 
             // Controls Column
             if (!(isSelectionMode && isThisSection)) ...[
-              const SizedBox(width: 12),
+              const SizedBox(width: 10),
               Column(
                 mainAxisAlignment: MainAxisAlignment.center,
                 children: [
@@ -463,27 +480,47 @@ class _DownloadsScreenState extends ConsumerState<DownloadsScreen> {
                         }
                         setState(() {});
                       },
-                      child: Icon(
-                        item.status == DownloadStatus.paused ||
-                                item.status == DownloadStatus.failed
-                            ? Icons.play_circle_outline_rounded
-                            : Icons.pause_circle_outline_rounded,
-                        color: item.status == DownloadStatus.failed
-                            ? Colors.red
-                            : item.status == DownloadStatus.paused
-                                ? Colors.orange
-                                : AppColors.primary,
-                        size: 28,
+                      child: Container(
+                        width: 36,
+                        height: 36,
+                        decoration: BoxDecoration(
+                          color: AppColors.surfaceElevated,
+                          shape: BoxShape.circle,
+                          border: Border.all(color: AppColors.rimSubtle),
+                        ),
+                        child: Icon(
+                          item.status == DownloadStatus.paused ||
+                                  item.status == DownloadStatus.failed
+                              ? Icons.play_arrow_rounded
+                              : Icons.pause_rounded,
+                          color: item.status == DownloadStatus.failed
+                              ? AppColors.error
+                              : item.status == DownloadStatus.paused
+                                  ? AppColors.warning
+                                  : AppColors.textPrimary,
+                          size: 19,
+                        ),
                       ),
                     ),
-                    const SizedBox(height: 8),
+                    const SizedBox(height: 6),
                   ],
                   LiquidTapEffect(
                     onTap: () => _showDeleteConfirmation(item),
-                    child: const Icon(
-                      Icons.delete_outline_rounded,
-                      color: Colors.redAccent,
-                      size: 24,
+                    child: Container(
+                      width: 36,
+                      height: 36,
+                      decoration: BoxDecoration(
+                        color: AppColors.error.withValues(alpha: 0.10),
+                        shape: BoxShape.circle,
+                        border: Border.all(
+                          color: AppColors.error.withValues(alpha: 0.25),
+                        ),
+                      ),
+                      child: const Icon(
+                        Icons.delete_outline_rounded,
+                        color: AppColors.error,
+                        size: 18,
+                      ),
                     ),
                   ),
                 ],
@@ -543,16 +580,16 @@ class _DownloadsScreenState extends ConsumerState<DownloadsScreen> {
           horizontal: Responsive(context).w(16),
           vertical: Responsive(context).h(6),
         ),
-        padding: EdgeInsets.all(Responsive(context).w(12)),
+        padding: EdgeInsets.all(Responsive(context).w(10)),
         decoration: BoxDecoration(
           color: isSelected
-              ? Colors.red.withValues(alpha: 0.08)
-              : Colors.white.withValues(alpha: 0.04),
-          borderRadius: BorderRadius.circular(12),
+              ? AppColors.primary.withValues(alpha: 0.12)
+              : AppColors.surface,
+          borderRadius: BorderRadius.circular(20),
           border: Border.all(
             color: isSelected
-                ? Colors.red.withValues(alpha: 0.8)
-                : Colors.white.withValues(alpha: 0.06),
+                ? AppColors.primaryOnGlass.withValues(alpha: 0.65)
+                : AppColors.rimSubtle,
             width: 1.0,
           ),
         ),
@@ -560,27 +597,64 @@ class _DownloadsScreenState extends ConsumerState<DownloadsScreen> {
           children: [
             if (isSelectionMode && isThisSection) ...[
               Icon(
-                isSelected ? Icons.check_circle_rounded : Icons.radio_button_off_rounded,
-                color: isSelected ? Colors.red : Colors.white24,
+                isSelected
+                    ? Icons.check_circle_rounded
+                    : Icons.radio_button_off_rounded,
+                color: isSelected ? AppColors.primaryOnGlass : Colors.white24,
                 size: 20,
               ),
               const SizedBox(width: 12),
             ],
-            // Thumbnail
-            ClipRRect(
-              borderRadius: BorderRadius.circular(8),
-              child: item.posterUrl != null
-                  ? CachedNetworkImage(
-                      imageUrl: item.posterUrl!,
-                      width: 60,
-                      height: 80,
-                      memCacheWidth: 180,
-                      memCacheHeight: 240,
-                      fit: BoxFit.cover,
-                      placeholder: (_, __) => _buildPlaceholder(),
-                      errorWidget: (_, __, ___) => _buildPlaceholder(),
-                    )
-                  : _buildPlaceholder(),
+            // Thumbnail with optical rim + subtle play overlay
+            Container(
+              width: 62,
+              height: 84,
+              foregroundDecoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(color: AppColors.rimSubtle, width: 1),
+              ),
+              clipBehavior: Clip.antiAlias,
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(10),
+              ),
+              child: Stack(
+                fit: StackFit.expand,
+                children: [
+                  item.posterUrl != null
+                      ? CachedNetworkImage(
+                          imageUrl: item.posterUrl!,
+                          width: 62,
+                          height: 84,
+                          memCacheWidth: 180,
+                          memCacheHeight: 240,
+                          fit: BoxFit.cover,
+                          placeholder: (_, __) => _buildPlaceholder(),
+                          errorWidget: (_, __, ___) => _buildPlaceholder(),
+                        )
+                      : _buildPlaceholder(),
+                  Center(
+                    child: Container(
+                      width: 26,
+                      height: 26,
+                      decoration: BoxDecoration(
+                        color: const Color(0xB80B0C12),
+                        shape: BoxShape.circle,
+                        border: Border.all(
+                          color: Colors.white.withValues(alpha: 0.25),
+                        ),
+                      ),
+                      child: const Padding(
+                        padding: EdgeInsets.only(left: 1.5),
+                        child: Icon(
+                          Icons.play_arrow_rounded,
+                          color: Colors.white,
+                          size: 15,
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
             ),
             const SizedBox(width: 12),
 
@@ -591,25 +665,27 @@ class _DownloadsScreenState extends ConsumerState<DownloadsScreen> {
                 children: [
                   Text(
                     item.displayName,
-                    style: const TextStyle(
-                      color: Colors.white,
-                      fontWeight: FontWeight.w600,
+                    style: GoogleFonts.plusJakartaSans(
+                      color: AppColors.textPrimary,
+                      fontWeight: FontWeight.w700,
                       fontSize: 14,
+                      letterSpacing: -0.2,
                     ),
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                   ),
                   if (item.totalBytes > 0 || item.qualityTag.isNotEmpty) ...[
-                    const SizedBox(height: 4),
+                    const SizedBox(height: 5),
                     Text(
                       [
                         if (item.totalBytes > 0) item.formattedSize,
                         if (item.qualityTag.isNotEmpty) item.qualityTag,
                       ].join(' · '),
-                      style: const TextStyle(
-                        color: AppColors.primary,
-                        fontSize: 12,
+                      style: GoogleFonts.inter(
+                        color: AppColors.textSecondary,
+                        fontSize: 11.5,
                         fontWeight: FontWeight.w600,
+                        fontFeatures: AppTheme.tabularNums,
                       ),
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
@@ -621,19 +697,25 @@ class _DownloadsScreenState extends ConsumerState<DownloadsScreen> {
 
             // Controls Column
             if (!(isSelectionMode && isThisSection)) ...[
-              const SizedBox(width: 12),
-              Column(
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: [
-                  LiquidTapEffect(
-                    onTap: () => _showDeleteConfirmation(item),
-                    child: const Icon(
-                      Icons.delete_outline_rounded,
-                      color: Colors.redAccent,
-                      size: 24,
+              const SizedBox(width: 10),
+              LiquidTapEffect(
+                onTap: () => _showDeleteConfirmation(item),
+                child: Container(
+                  width: 36,
+                  height: 36,
+                  decoration: BoxDecoration(
+                    color: AppColors.error.withValues(alpha: 0.10),
+                    shape: BoxShape.circle,
+                    border: Border.all(
+                      color: AppColors.error.withValues(alpha: 0.25),
                     ),
                   ),
-                ],
+                  child: const Icon(
+                    Icons.delete_outline_rounded,
+                    color: AppColors.error,
+                    size: 18,
+                  ),
+                ),
               ),
             ],
           ],
@@ -671,8 +753,20 @@ class _DownloadsScreenState extends ConsumerState<DownloadsScreen> {
             _playableVideoExts.any((ext) => lowerPath.endsWith(ext));
         if (isPlayableVideo) {
           Navigator.of(context, rootNavigator: true).push(
-            MaterialPageRoute(
-              builder: (_) => VideoPlayerScreen(
+            PageRouteBuilder(
+              transitionDuration: const Duration(milliseconds: 180),
+              reverseTransitionDuration: const Duration(milliseconds: 150),
+              transitionsBuilder: (context, animation, _, child) {
+                if (MediaQuery.disableAnimationsOf(context)) return child;
+                return FadeTransition(
+                  opacity: CurvedAnimation(
+                    parent: animation,
+                    curve: Curves.easeOutCubic,
+                  ),
+                  child: child,
+                );
+              },
+              pageBuilder: (_, __, ___) => VideoPlayerScreen(
                 url: item.localPath!,
                 title: item.title,
                 tmdbId: item.tmdbId ?? 0,

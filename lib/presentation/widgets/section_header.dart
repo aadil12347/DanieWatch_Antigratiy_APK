@@ -27,7 +27,7 @@ class SectionHeader extends StatelessWidget {
   Widget build(BuildContext context) {
     final r = Responsive(context);
     return Padding(
-      padding: EdgeInsets.fromLTRB(r.w(16), r.h(20), r.w(16), r.h(12)),
+      padding: EdgeInsets.fromLTRB(r.w(16), r.h(22), r.w(16), r.h(12)),
       child: Row(
         mainAxisAlignment: MainAxisAlignment.spaceBetween,
         crossAxisAlignment: CrossAxisAlignment.center,
@@ -39,22 +39,37 @@ class SectionHeader extends StatelessWidget {
                   style: titleStyle ??
                       GoogleFonts.plusJakartaSans(
                         color: titleColor ?? AppColors.textPrimary,
-                        fontSize: r.f(22).clamp(18.0, 28.0),
+                        fontSize: r.f(20).clamp(17.5, 25.0),
                         fontWeight: FontWeight.w800,
-                        letterSpacing: -0.8,
+                        letterSpacing: -0.6,
                       ),
                 ),
           ),
           SizedBox(width: r.w(8)),
           if (showSeeAll && onSeeAll != null)
             GestureDetector(
+              behavior: HitTestBehavior.opaque,
               onTap: onSeeAll,
-              child: Text(
-                'See all',
-                style: GoogleFonts.inter(
-                  color: AppColors.primary,
-                  fontSize: r.f(14).clamp(11.0, 18.0),
-                  fontWeight: FontWeight.w600,
+              child: Padding(
+                padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 4),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      'See all',
+                      style: GoogleFonts.inter(
+                        color: AppColors.textSecondary,
+                        fontSize: r.f(13).clamp(11.5, 15.0),
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    const SizedBox(width: 2),
+                    const Icon(
+                      Icons.chevron_right_rounded,
+                      size: 17,
+                      color: AppColors.textSecondary,
+                    ),
+                  ],
                 ),
               ),
             ),
@@ -109,11 +124,11 @@ class TopTenTitle extends StatelessWidget {
             width: 245,
             child: Stack(
               children: [
-                _Letter('T', 0, baseStyle, outlinePaint),
-                _Letter('O', 40, baseStyle, outlinePaint),
-                _Letter('P', 96, baseStyle, outlinePaint), // Adjusted offset for perfect P feel
-                _Letter('1', 145, baseStyle, outlinePaint),
-                _Letter('0', 182, baseStyle, outlinePaint),
+                _buildLetter('T', 0, baseStyle, outlinePaint),
+                _buildLetter('O', 40, baseStyle, outlinePaint),
+                _buildLetter('P', 96, baseStyle, outlinePaint),
+                _buildLetter('1', 145, baseStyle, outlinePaint),
+                _buildLetter('0', 182, baseStyle, outlinePaint),
               ],
             ),
           ),
@@ -123,8 +138,8 @@ class TopTenTitle extends StatelessWidget {
             crossAxisAlignment: CrossAxisAlignment.start,
             mainAxisSize: MainAxisSize.min,
             children: [
-              _SubText(topText),
-              _SubText(bottomText),
+              _buildSubText(topText),
+              _buildSubText(bottomText),
             ],
           ),
         ],
@@ -132,7 +147,12 @@ class TopTenTitle extends StatelessWidget {
     );
   }
 
-  Widget _Letter(String char, double left, TextStyle style, Paint foreground) {
+  Widget _buildLetter(
+    String char,
+    double left,
+    TextStyle style,
+    Paint foreground,
+  ) {
     return Positioned(
       left: left,
       top: 0,
@@ -143,7 +163,7 @@ class TopTenTitle extends StatelessWidget {
     );
   }
 
-  Widget _SubText(String text) {
+  Widget _buildSubText(String text) {
     final double spacing = text.length > 7 ? 2.5 : 8.0;
     return Text(
       text,

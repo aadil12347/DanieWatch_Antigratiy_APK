@@ -82,11 +82,11 @@ class _VideoPlayerScreenState extends ConsumerState<VideoPlayerScreen>
   bool _isInPipMode = false;
 
   static final TextStyle _subtitleTextStyle = GoogleFonts.inter(
-    color: Colors.white,
-    fontSize: 14.0,
-    fontWeight: FontWeight.bold,
-    height: 1.25,
-    letterSpacing: 0.1,
+    color: const Color(0xFFF8F8FA),
+    fontSize: 15.0,
+    fontWeight: FontWeight.w600,
+    height: 1.35,
+    letterSpacing: 0.05,
     shadows: const [
       Shadow(
         color: Colors.black,
@@ -95,7 +95,7 @@ class _VideoPlayerScreenState extends ConsumerState<VideoPlayerScreen>
       ),
       Shadow(
         color: Colors.black87,
-        blurRadius: 6,
+        blurRadius: 8,
       ),
     ],
   );
@@ -355,8 +355,8 @@ class _VideoPlayerScreenState extends ConsumerState<VideoPlayerScreen>
                           scale: _controller.resizeMode == VideoResizeMode.fill
                               ? 1.02
                               : 1.0,
-                          duration: const Duration(milliseconds: 240),
-                          curve: Curves.easeOutBack,
+                          duration: const Duration(milliseconds: 220),
+                          curve: Curves.easeOutCubic,
                           child: BetterPlayer(
                             controller: bp,
                           ),
@@ -438,37 +438,50 @@ class _VideoPlayerScreenState extends ConsumerState<VideoPlayerScreen>
               ),
             ),
 
-            // 3. Back Button (Top Left)
+            // 3. Back Button (Top Left — Cinema Obsidian Disc)
             Positioned(
-              top: 16,
-              left: 16,
+              top: 14,
+              left: 18,
               child: SafeArea(
-                child: IconButton(
-                  onPressed: _handleBack,
-                  icon: const Icon(Icons.arrow_back_rounded, color: Colors.white, size: 24),
-                  style: IconButton.styleFrom(
-                    backgroundColor: Colors.black54,
-                    padding: const EdgeInsets.all(10),
+                child: Material(
+                  color: const Color(0xB30D0E15),
+                  shape: CircleBorder(
+                    side: BorderSide(
+                      color: Colors.white.withValues(alpha: 0.16),
+                      width: 1,
+                    ),
+                  ),
+                  child: InkWell(
+                    onTap: _handleBack,
+                    customBorder: const CircleBorder(),
+                    child: const SizedBox(
+                      width: 42,
+                      height: 42,
+                      child: Icon(
+                        Icons.arrow_back_ios_new_rounded,
+                        color: Colors.white,
+                        size: 18,
+                      ),
+                    ),
                   ),
                 ),
               ),
             ),
 
-            // 4. Content Area (Logo, Title fallback, Description, Red Spinner)
+            // 4. Content Area (Logo, Metadata Pills, Description, Status Capsule)
             Positioned(
               left: 36,
               right: 36,
-              bottom: 28,
+              bottom: 30,
               child: SafeArea(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    // Logo or single-line title fallback
                     if (logo != null && logo.isNotEmpty)
                       ConstrainedBox(
                         constraints: const BoxConstraints(
-                          maxHeight: 70,
+                          maxHeight: 68,
                           maxWidth: 280,
                         ),
                         child: CachedNetworkImage(
@@ -481,109 +494,192 @@ class _VideoPlayerScreenState extends ConsumerState<VideoPlayerScreen>
                     else
                       _buildTitleFallback(),
 
-                    // Episode badge if TV show
-                    if (widget.mediaType == 'tv' && widget.episode != null)
+                    // Metadata Pills Row (Episode / Year)
+                    if ((widget.mediaType == 'tv' && widget.episode != null) ||
+                        widget.year != null)
                       Padding(
-                        padding: const EdgeInsets.only(top: 6),
-                        child: Text(
-                          'Season ${widget.season ?? 1} • Episode ${widget.episode}',
-                          style: GoogleFonts.inter(
-                            color: AppColors.primary,
-                            fontSize: 13,
-                            fontWeight: FontWeight.w700,
-                            letterSpacing: 0.5,
-                          ),
+                        padding: const EdgeInsets.only(top: 10),
+                        child: Wrap(
+                          spacing: 8,
+                          runSpacing: 6,
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          children: [
+                            if (widget.mediaType == 'tv' &&
+                                widget.episode != null)
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 9,
+                                  vertical: 3.5,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: AppColors.primary.withValues(alpha: 0.22),
+                                  borderRadius: BorderRadius.circular(999),
+                                  border: Border.all(
+                                    color: AppColors.primaryOnGlass
+                                        .withValues(alpha: 0.45),
+                                  ),
+                                ),
+                                child: Text(
+                                  'S${(widget.season ?? 1).toString().padLeft(2, '0')} · E${widget.episode!.toString().padLeft(2, '0')}',
+                                  style: GoogleFonts.inter(
+                                    color: Colors.white,
+                                    fontSize: 11.5,
+                                    fontWeight: FontWeight.w700,
+                                    letterSpacing: 0.3,
+                                    fontFeatures: AppTheme.tabularNums,
+                                  ),
+                                ),
+                              ),
+                            if (widget.year != null)
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 9,
+                                  vertical: 3.5,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: Colors.white.withValues(alpha: 0.08),
+                                  borderRadius: BorderRadius.circular(999),
+                                  border: Border.all(
+                                    color: Colors.white.withValues(alpha: 0.14),
+                                  ),
+                                ),
+                                child: Text(
+                                  '${widget.year}',
+                                  style: GoogleFonts.inter(
+                                    color: Colors.white.withValues(alpha: 0.85),
+                                    fontSize: 11.5,
+                                    fontWeight: FontWeight.w600,
+                                    fontFeatures: AppTheme.tabularNums,
+                                  ),
+                                ),
+                              ),
+                          ],
                         ),
                       ),
 
-                    // Description below logo/title
-                    if (widget.description != null && widget.description!.isNotEmpty)
+                    // Description
+                    if (widget.description != null &&
+                        widget.description!.isNotEmpty)
                       Padding(
-                        padding: const EdgeInsets.only(top: 8),
+                        padding: const EdgeInsets.only(top: 10),
                         child: ConstrainedBox(
                           constraints: BoxConstraints(
-                            maxWidth: MediaQuery.of(context).size.width * 0.65,
+                            maxWidth: MediaQuery.sizeOf(context).width * 0.62,
                           ),
                           child: Text(
                             widget.description!,
                             maxLines: 2,
                             overflow: TextOverflow.ellipsis,
                             style: GoogleFonts.inter(
-                              color: Colors.white.withValues(alpha: 0.75),
+                              color: Colors.white.withValues(alpha: 0.72),
                               fontSize: 13,
-                              height: 1.4,
+                              height: 1.45,
                             ),
                           ),
                         ),
                       ),
 
-                    // Small Red Spinner Loader or Retryable Error
+                    // Status Capsule or Retryable Error Card
                     Padding(
                       padding: const EdgeInsets.only(top: 18),
                       child: _controller.errorMessage != null
-                          ? Row(
-                              children: [
-                                const Icon(
-                                  Icons.error_outline_rounded,
-                                  color: Colors.redAccent,
-                                  size: 20,
+                          ? Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 14,
+                                vertical: 10,
+                              ),
+                              decoration: BoxDecoration(
+                                color: const Color(0xE616141C),
+                                borderRadius: BorderRadius.circular(14),
+                                border: Border.all(
+                                  color: AppColors.error.withValues(alpha: 0.35),
                                 ),
-                                const SizedBox(width: 10),
-                                Flexible(
-                                  child: Text(
-                                    _controller.errorMessage!,
-                                    maxLines: 2,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: GoogleFonts.inter(
-                                      color: Colors.redAccent,
-                                      fontSize: 13,
-                                      fontWeight: FontWeight.w600,
+                              ),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  const Icon(
+                                    Icons.error_outline_rounded,
+                                    color: AppColors.error,
+                                    size: 20,
+                                  ),
+                                  const SizedBox(width: 10),
+                                  Flexible(
+                                    child: Text(
+                                      _controller.errorMessage!,
+                                      maxLines: 2,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: GoogleFonts.inter(
+                                        color: AppColors.textPrimary,
+                                        fontSize: 13,
+                                        fontWeight: FontWeight.w600,
+                                      ),
                                     ),
                                   ),
-                                ),
-                                const SizedBox(width: 14),
-                                ElevatedButton.icon(
-                                  onPressed: _controller.retry,
-                                  icon: const Icon(Icons.refresh_rounded, size: 16),
-                                  label: const Text('Retry'),
-                                  style: ElevatedButton.styleFrom(
-                                    backgroundColor: AppColors.primary,
-                                    foregroundColor: Colors.white,
-                                    minimumSize: const Size(0, 36),
-                                    padding: const EdgeInsets.symmetric(
-                                      horizontal: 14,
-                                      vertical: 8,
+                                  const SizedBox(width: 14),
+                                  ElevatedButton.icon(
+                                    onPressed: _controller.retry,
+                                    icon: const Icon(
+                                      Icons.refresh_rounded,
+                                      size: 15,
                                     ),
-                                    shape: RoundedRectangleBorder(
-                                      borderRadius: BorderRadius.circular(8),
+                                    label: const Text('Retry'),
+                                    style: ElevatedButton.styleFrom(
+                                      backgroundColor: AppColors.primary,
+                                      foregroundColor: Colors.white,
+                                      elevation: 0,
+                                      minimumSize: const Size(0, 36),
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 14,
+                                        vertical: 8,
+                                      ),
+                                      shape: RoundedRectangleBorder(
+                                        borderRadius: BorderRadius.circular(999),
+                                      ),
                                     ),
                                   ),
-                                ),
-                              ],
+                                ],
+                              ),
                             )
-                          : Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                const SizedBox(
-                                  width: 18,
-                                  height: 18,
-                                  child: CircularProgressIndicator(
-                                    strokeWidth: 2.2,
-                                    valueColor: AlwaysStoppedAnimation<Color>(AppColors.primary),
-                                  ),
+                          : Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 14,
+                                vertical: 8,
+                              ),
+                              decoration: BoxDecoration(
+                                color: const Color(0xCC12141E),
+                                borderRadius: BorderRadius.circular(999),
+                                border: Border.all(
+                                  color: Colors.white.withValues(alpha: 0.14),
                                 ),
-                                const SizedBox(width: 12),
-                                Text(
-                                  _controller.state == PlaybackState.extracting
-                                      ? 'Resolving stream link...'
-                                      : 'Connecting to video...',
-                                  style: GoogleFonts.inter(
-                                    color: Colors.white.withValues(alpha: 0.9),
-                                    fontSize: 13,
-                                    fontWeight: FontWeight.w600,
+                              ),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  const SizedBox(
+                                    width: 15,
+                                    height: 15,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2.0,
+                                      valueColor: AlwaysStoppedAnimation<Color>(
+                                        AppColors.primary,
+                                      ),
+                                    ),
                                   ),
-                                ),
-                              ],
+                                  const SizedBox(width: 10),
+                                  Text(
+                                    _controller.state == PlaybackState.extracting
+                                        ? 'Preparing cinema stream…'
+                                        : 'Connecting to video…',
+                                    style: GoogleFonts.inter(
+                                      color: Colors.white.withValues(alpha: 0.92),
+                                      fontSize: 12.5,
+                                      fontWeight: FontWeight.w600,
+                                      letterSpacing: -0.1,
+                                    ),
+                                  ),
+                                ],
+                              ),
                             ),
                     ),
                   ],
@@ -669,12 +765,16 @@ class _VideoPlayerScreenState extends ConsumerState<VideoPlayerScreen>
               child: Center(
                 child: Container(
                   padding: const EdgeInsets.symmetric(
-                    horizontal: 10,
-                    vertical: 3.5,
+                    horizontal: 14,
+                    vertical: 5,
                   ),
                   decoration: BoxDecoration(
-                    color: const Color(0x6614151F),
-                    borderRadius: BorderRadius.circular(4),
+                    color: const Color(0xB80B0C12),
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border.all(
+                      color: Colors.white.withValues(alpha: 0.08),
+                      width: 0.8,
+                    ),
                   ),
                   child: Column(
                     mainAxisSize: MainAxisSize.min,

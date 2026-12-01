@@ -142,33 +142,33 @@ class _VidstackSettingsPopoverState extends State<VidstackSettingsPopover>
             maxHeight: popoverMaxHeight,
           ),
           child: ClipRRect(
-            borderRadius: BorderRadius.circular(16),
+            borderRadius: BorderRadius.circular(18),
             child: Container(
               width: popoverWidth,
               decoration: BoxDecoration(
-                color: const Color(0xF710121C),
-                borderRadius: BorderRadius.circular(16),
+                color: VidstackTheme.surfaceElevate,
+                borderRadius: BorderRadius.circular(18),
                 border: Border.all(
-                  color: Colors.white.withValues(alpha: 0.14),
+                  color: VidstackTheme.borderMedium,
                   width: 1.0,
                 ),
                 boxShadow: const [
                   BoxShadow(
                     color: Colors.black87,
-                    blurRadius: 36,
-                    spreadRadius: 2,
+                    blurRadius: 32,
+                    spreadRadius: 1,
                     offset: Offset(0, 10),
                   ),
                 ],
               ),
               child: AnimatedSwitcher(
-                duration: const Duration(milliseconds: 200),
+                duration: const Duration(milliseconds: 180),
                 switchInCurve: Curves.easeOutCubic,
                 switchOutCurve: Curves.easeInCubic,
                 transitionBuilder: (child, animation) {
                   final inOffset = _isForward
-                      ? const Offset(0.12, 0.0)
-                      : const Offset(-0.12, 0.0);
+                      ? const Offset(0.08, 0.0)
+                      : const Offset(-0.08, 0.0);
                   return SlideTransition(
                     position: Tween<Offset>(begin: inOffset, end: Offset.zero)
                         .animate(animation),
@@ -186,8 +186,8 @@ class _VidstackSettingsPopoverState extends State<VidstackSettingsPopover>
           child: const CustomPaint(
             size: Size(14, 7),
             painter: _CaretPainter(
-              color: Color(0xF710121C),
-              borderColor: Color(0x28FFFFFF),
+              color: VidstackTheme.surfaceElevate,
+              borderColor: VidstackTheme.borderMedium,
             ),
           ),
         ),
@@ -741,48 +741,69 @@ class _VidstackSettingsPopoverState extends State<VidstackSettingsPopover>
     required bool isSelected,
     required VoidCallback onTap,
   }) {
-    return InkWell(
-      onTap: onTap,
-      splashColor: Colors.white10,
-      highlightColor: Colors.white.withValues(alpha: 0.05),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 9),
-        child: Row(
-          children: [
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Text(
-                    title,
-                    style: GoogleFonts.inter(
-                      color: isSelected ? Colors.white : VidstackTheme.textSecondary,
-                      fontSize: 13,
-                      fontWeight: isSelected ? FontWeight.w700 : FontWeight.w500,
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
+      child: Material(
+        color: isSelected ? VidstackTheme.brandSubtle : Colors.transparent,
+        borderRadius: BorderRadius.circular(10),
+        child: InkWell(
+          onTap: onTap,
+          borderRadius: BorderRadius.circular(10),
+          splashColor: Colors.white10,
+          highlightColor: Colors.white.withValues(alpha: 0.05),
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+            decoration: isSelected
+                ? BoxDecoration(
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(
+                      color: VidstackTheme.brandBright.withValues(alpha: 0.35),
+                      width: 1,
                     ),
-                  ),
-                  if (subtitle != null) ...[
-                    const SizedBox(height: 2),
-                    Text(
-                      subtitle,
-                      style: GoogleFonts.inter(
-                        color: VidstackTheme.textMuted,
-                        fontSize: 11,
+                  )
+                : null,
+            child: Row(
+              children: [
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        title,
+                        style: GoogleFonts.inter(
+                          color: isSelected
+                              ? Colors.white
+                              : VidstackTheme.textSecondary,
+                          fontSize: 13,
+                          fontWeight:
+                              isSelected ? FontWeight.w700 : FontWeight.w500,
+                          fontFeatures: VidstackTheme.tabularNums,
+                        ),
                       ),
-                    ),
-                  ],
-                ],
-              ),
+                      if (subtitle != null) ...[
+                        const SizedBox(height: 1.5),
+                        Text(
+                          subtitle,
+                          style: GoogleFonts.inter(
+                            color: VidstackTheme.textMuted,
+                            fontSize: 11,
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+                if (isSelected)
+                  VidstackIcon.check(
+                    size: 15,
+                    color: VidstackTheme.brandBright,
+                  )
+                else
+                  const SizedBox(width: 15),
+              ],
             ),
-            if (isSelected)
-              VidstackIcon.check(
-                size: 15,
-                color: VidstackTheme.brand,
-              )
-            else
-              const SizedBox(width: 15),
-          ],
+          ),
         ),
       ),
     );

@@ -1,11 +1,12 @@
-import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:google_fonts/google_fonts.dart';
 
-/// Liquid glass navbar — no pill, no ripple lines.
-/// Active tab gets a white glow behind the icon.
-/// Tapped icon does a water-drop bounce (scale wobble).
+import '../../core/theme/app_theme.dart';
+
+/// High-craft Cinema Bottom Navigation Bar.
+/// Uses a crisp optical pill indicator and tactile inward press response
+/// with zero multi-pass blur shadows or idle tickers for 60fps low-end performance.
 class LiquidNavBarContent extends StatefulWidget {
   final int currentIndex;
   final double navHeight;
@@ -30,14 +31,8 @@ class LiquidNavBarContent extends StatefulWidget {
   State<LiquidNavBarContent> createState() => _LiquidNavBarContentState();
 }
 
-class _LiquidNavBarContentState extends State<LiquidNavBarContent>
-    with TickerProviderStateMixin {
-  // Per-tab glow controllers
-  final List<AnimationController> _glowCtrls = [];
-  // Per-tab water-tap bounce controllers
-  final List<AnimationController> _bounceCtrls = [];
-  // PERF: Cache merged listenable — was creating new merge of 8 controllers every build
-  late Listenable _mergedListenable;
+class _LiquidNavBarContentState extends State<LiquidNavBarContent> {
+  int? _pressedIndex;
 
   static const _icons = [
     Icons.home_outlined,
@@ -53,47 +48,6 @@ class _LiquidNavBarContentState extends State<LiquidNavBarContent>
   ];
   static const _labels = ['Home', 'Explore', 'Favourite', 'Downloads'];
 
-  @override
-  void initState() {
-    super.initState();
-    for (int i = 0; i < 4; i++) {
-      final glow = AnimationController(
-        vsync: this,
-        duration: const Duration(milliseconds: 350),
-      );
-      if (i == widget.currentIndex) glow.value = 1.0;
-      _glowCtrls.add(glow);
-
-      _bounceCtrls.add(AnimationController(
-        vsync: this,
-        duration: const Duration(milliseconds: 600),
-      ));
-    }
-    // PERF: Cache merged listenable once
-    _mergedListenable = Listenable.merge([..._glowCtrls, ..._bounceCtrls]);
-  }
-
-  @override
-  void didUpdateWidget(covariant LiquidNavBarContent oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (oldWidget.currentIndex != widget.currentIndex) {
-      _glowCtrls[oldWidget.currentIndex].reverse();
-      _glowCtrls[widget.currentIndex].forward();
-      _bounceCtrls[widget.currentIndex].forward(from: 0);
-    }
-  }
-
-  @override
-  void dispose() {
-    for (final c in _glowCtrls) {
-      c.dispose();
-    }
-    for (final c in _bounceCtrls) {
-      c.dispose();
-    }
-    super.dispose();
-  }
-
   void _handleTap(int index) {
     HapticFeedback.selectionClick();
     widget.onTap(index);
@@ -103,34 +57,24 @@ class _LiquidNavBarContentState extends State<LiquidNavBarContent>
   Widget build(BuildContext context) {
     return RepaintBoundary(
       child: SizedBox(
-      height: widget.navHeight,
-      child: AnimatedBuilder(
-        // PERF: Use cached listenable instead of creating new merge every build
-        animation: _mergedListenable,
-        builder: (context, _) {
-          return Padding(
-            padding: EdgeInsets.symmetric(horizontal: widget.horizontalPad),
-            child: Row(
-              mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-              children: List.generate(4, (i) => _buildTab(i)),
-            ),
-          );
-        },
-      ),
+        height: widget.navHeight,
+        child: Padding(
+          padding: EdgeInsets.symmetric(horizontal: widget.horizontalPad),
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+            children: List.generate(4, (i) => _buildTab(context, i)),
+          ),
+        ),
       ),
     );
   }
 
-  Widget _buildTab(int index) {
+  Widget _buildTab(BuildContext context, int index) {
     final isSelected = widget.currentIndex == index;
-    final glowValue = _glowCtrls[index].value;
-    final bounceVal = _bounceCtrls[index].value;
-
-    // Water-tap bounce: quick dip down then spring up with overshoot
-    // sin(t * 3pi) gives: down → up → settle
-    final bounce = bounceVal > 0
-        ? 1.0 + math.sin(bounceVal * math.pi * 3) * (1.0 - bounceVal) * 0.12
-        : 1.0;
+    final isPressed = _pressedIndex == index;
+    final reduceMotion = MediaQuery.disableAnimationsOf(context);
+    final animDuration =
+        reduceMotion ? Duration.zero : const Duration(milliseconds: 180);
 
     return Expanded(
       child: Semantics(
@@ -138,74 +82,76 @@ class _LiquidNavBarContentState extends State<LiquidNavBarContent>
         selected: isSelected,
         label: _labels[index],
         child: GestureDetector(
-          onTap: () => _handleTap(index),
           behavior: HitTestBehavior.opaque,
+          onTapDown: (_) => setState(() => _pressedIndex = index),
+          onTapUp: (_) {
+            if (_pressedIndex == index) {
+              setState(() => _pressedIndex = null);
+            }
+          },
+          onTapCancel: () {
+            if (_pressedIndex == index) {
+              setState(() => _pressedIndex = null);
+            }
+          },
+          onTap: () => _handleTap(index),
           child: SizedBox(
             height: widget.navHeight,
-            child: Transform.scale(
-              scale: bounce,
+            child: AnimatedScale(
+              scale: (isPressed && !reduceMotion) ? 0.92 : 1.0,
+              duration: reduceMotion
+                  ? Duration.zero
+                  : const Duration(milliseconds: 110),
+              curve: Curves.easeOutCubic,
               child: Column(
                 mainAxisAlignment: MainAxisAlignment.center,
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  // Icon with glow behind it — glow is painted via
-                  // boxShadow on an empty container, positioned so it
-                  // doesn't affect layout.
-                  SizedBox(
-                    width: widget.iconSize,
-                    height: widget.iconSize,
-                    child: Stack(
-                      clipBehavior: Clip.none,
-                      alignment: Alignment.center,
-                      children: [
-                        if (glowValue > 0)
-                          Positioned.fill(
-                            child: Center(
-                              child: Container(
-                                width: widget.iconSize * 2,
-                                height: widget.iconSize * 2,
-                                decoration: BoxDecoration(
-                                  shape: BoxShape.circle,
-                                  boxShadow: [
-                                    BoxShadow(
-                                      color: Colors.white.withValues(
-                                          alpha: 0.50 * glowValue),
-                                      blurRadius: 22 * glowValue,
-                                      spreadRadius: 6 * glowValue,
-                                    ),
-                                    BoxShadow(
-                                      color: Colors.white.withValues(
-                                          alpha: 0.18 * glowValue),
-                                      blurRadius: 38 * glowValue,
-                                      spreadRadius: 12 * glowValue,
-                                    ),
-                                  ],
-                                ),
-                              ),
-                            ),
-                          ),
-                        Icon(
-                          isSelected ? _activeIcons[index] : _icons[index],
-                          color: isSelected
-                              ? Colors.white
-                              : Colors.white.withValues(alpha: 0.45),
-                          size: widget.iconSize,
-                        ),
-                      ],
+                  AnimatedContainer(
+                    duration: animDuration,
+                    curve: AppMotion.easeOut,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 14,
+                      vertical: 3.5,
+                    ),
+                    decoration: BoxDecoration(
+                      color: isSelected
+                          ? AppColors.primary.withValues(alpha: 0.18)
+                          : Colors.transparent,
+                      borderRadius: BorderRadius.circular(999),
+                      border: Border.all(
+                        color: isSelected
+                            ? AppColors.primaryOnGlass.withValues(alpha: 0.36)
+                            : Colors.transparent,
+                        width: 1,
+                      ),
+                    ),
+                    child: Icon(
+                      isSelected ? _activeIcons[index] : _icons[index],
+                      color: isSelected
+                          ? Colors.white
+                          : Colors.white.withValues(alpha: 0.50),
+                      size: widget.iconSize - 1,
                     ),
                   ),
-                  const SizedBox(height: 2),
+                  const SizedBox(height: 2.5),
                   ExcludeSemantics(
-                    child: Text(
-                      _labels[index],
-                      maxLines: 1,
+                    child: AnimatedDefaultTextStyle(
+                      duration: animDuration,
+                      curve: AppMotion.easeOut,
                       style: GoogleFonts.inter(
                         color: isSelected
-                            ? Colors.white
-                            : Colors.white.withValues(alpha: 0.40),
+                            ? AppColors.textPrimary
+                            : Colors.white.withValues(alpha: 0.46),
                         fontSize: widget.labelSize,
-                        fontWeight: isSelected ? FontWeight.w600 : FontWeight.w400,
-                        letterSpacing: -0.2,
+                        fontWeight:
+                            isSelected ? FontWeight.w700 : FontWeight.w500,
+                        letterSpacing: -0.1,
+                      ),
+                      child: Text(
+                        _labels[index],
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
                       ),
                     ),
                   ),

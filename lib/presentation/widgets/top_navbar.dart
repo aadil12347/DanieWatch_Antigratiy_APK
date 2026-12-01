@@ -105,15 +105,16 @@ class _TopNavbarState extends State<TopNavbar> {
         indicator: const UnderlineGlowIndicator(),
         indicatorSize: TabBarIndicatorSize.label,
         labelColor: Colors.white,
-        unselectedLabelColor: Colors.white.withValues(alpha: 0.5),
-        // Use default label styles as fallback (TabBar needs these for layout)
-        labelStyle: GoogleFonts.inter(
-          fontSize: 17,
-          fontWeight: FontWeight.bold,
+        unselectedLabelColor: Colors.white.withValues(alpha: 0.52),
+        labelStyle: GoogleFonts.plusJakartaSans(
+          fontSize: 15.5,
+          fontWeight: FontWeight.w700,
+          letterSpacing: -0.25,
         ),
-        unselectedLabelStyle: GoogleFonts.inter(
-          fontSize: 15,
+        unselectedLabelStyle: GoogleFonts.plusJakartaSans(
+          fontSize: 15.0,
           fontWeight: FontWeight.w500,
+          letterSpacing: -0.2,
         ),
         tabs: List.generate(TopNavbar.items.length, (index) {
           final isSelected = _currentIndex == index;
@@ -126,24 +127,28 @@ class _TopNavbarState extends State<TopNavbar> {
                 if (isSearch) ...[
                   Icon(
                     Icons.search_rounded,
-                    size: isSelected ? 18 : 16,
-                    color: isSelected ? Colors.white : Colors.white.withValues(alpha: 0.5),
+                    size: 17,
+                    color: isSelected
+                        ? Colors.white
+                        : Colors.white.withValues(alpha: 0.52),
                   ),
                   const SizedBox(width: 5),
                 ],
                 AnimatedDefaultTextStyle(
-                  duration: const Duration(milliseconds: 250),
+                  duration: const Duration(milliseconds: 200),
                   curve: Curves.easeOutCubic,
                   style: isSelected
-                      ? GoogleFonts.inter(
-                          fontSize: 17,
-                          fontWeight: FontWeight.bold,
+                      ? GoogleFonts.plusJakartaSans(
+                          fontSize: 15.5,
+                          fontWeight: FontWeight.w700,
+                          letterSpacing: -0.25,
                           color: Colors.white,
                         )
-                      : GoogleFonts.inter(
-                          fontSize: 15,
+                      : GoogleFonts.plusJakartaSans(
+                          fontSize: 15.0,
                           fontWeight: FontWeight.w500,
-                          color: Colors.white.withValues(alpha: 0.5),
+                          letterSpacing: -0.2,
+                          color: Colors.white.withValues(alpha: 0.52),
                         ),
                   child: Text(label),
                 ),

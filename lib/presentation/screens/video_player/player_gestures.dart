@@ -317,40 +317,58 @@ class _PlayerGesturesState extends State<PlayerGestures>
             ),
           ),
 
-        // 2X Speed subtle minimal indicator (top center)
+        // 2X Speed Cinema Capsule (top center)
         if (_isLongPressing)
           Positioned(
-            top: 16,
+            top: 18,
             left: 0,
             right: 0,
-            child: Center(
-              child: FadeTransition(
-                opacity: _speedPillAnim,
-                child: Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-                  decoration: BoxDecoration(
-                    color: Colors.black.withValues(alpha: 0.75),
-                    borderRadius: BorderRadius.circular(16),
-                    border: Border.all(
-                      color: Colors.white.withValues(alpha: 0.15),
-                      width: 0.5,
+            child: SafeArea(
+              bottom: false,
+              child: Center(
+                child: FadeTransition(
+                  opacity: _speedPillAnim,
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 14,
+                      vertical: 6,
                     ),
-                  ),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      const Icon(Icons.fast_forward_rounded, color: Colors.white70, size: 12),
-                      const SizedBox(width: 4),
-                      Text(
-                        '2x',
-                        style: GoogleFonts.inter(
-                          color: Colors.white70,
-                          fontSize: 11,
-                          fontWeight: FontWeight.w600,
-                          letterSpacing: 0.2,
-                        ),
+                    decoration: BoxDecoration(
+                      color: const Color(0xF012141E),
+                      borderRadius: BorderRadius.circular(999),
+                      border: Border.all(
+                        color: Colors.white.withValues(alpha: 0.20),
+                        width: 1,
                       ),
-                    ],
+                      boxShadow: const [
+                        BoxShadow(
+                          color: Colors.black54,
+                          blurRadius: 14,
+                          offset: Offset(0, 4),
+                        ),
+                      ],
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        const Icon(
+                          Icons.fast_forward_rounded,
+                          color: AppColors.primaryOnGlass,
+                          size: 15,
+                        ),
+                        const SizedBox(width: 5),
+                        Text(
+                          '2.0× Speed',
+                          style: GoogleFonts.inter(
+                            color: Colors.white,
+                            fontSize: 12,
+                            fontWeight: FontWeight.w700,
+                            letterSpacing: 0.1,
+                            fontFeatures: AppTheme.tabularNums,
+                          ),
+                        ),
+                      ],
+                    ),
                   ),
                 ),
               ),
@@ -436,51 +454,102 @@ class _PlayerGesturesState extends State<PlayerGestures>
     final diff = previewPos - _seekStartPosition;
     final isForward = diff.inMilliseconds >= 0;
     final diffSeconds = (diff.inMilliseconds.abs() / 1000).round();
-    final diffText = isForward ? '+$diffSeconds s' : '-$diffSeconds s';
+    final diffText = isForward ? '+${diffSeconds}s' : '-${diffSeconds}s';
+    final totalMs = widget.controller.duration.inMilliseconds;
+    final previewProgress = totalMs > 0
+        ? (previewPos.inMilliseconds / totalMs).clamp(0.0, 1.0)
+        : 0.0;
 
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 16),
+      constraints: const BoxConstraints(minWidth: 176),
+      padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 14),
       decoration: BoxDecoration(
-        color: Colors.black.withValues(alpha: 0.85),
-        borderRadius: BorderRadius.circular(20),
-        border: Border.all(color: Colors.white.withValues(alpha: 0.15)),
+        color: const Color(0xF212141E),
+        borderRadius: BorderRadius.circular(18),
+        border: Border.all(color: Colors.white.withValues(alpha: 0.16), width: 1),
         boxShadow: const [
           BoxShadow(
-            color: Colors.black54,
-            blurRadius: 20,
-            spreadRadius: 4,
+            color: Colors.black87,
+            blurRadius: 24,
+            offset: Offset(0, 8),
           ),
         ],
       ),
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
+            decoration: BoxDecoration(
+              color: AppColors.primary.withValues(alpha: 0.20),
+              borderRadius: BorderRadius.circular(999),
+              border: Border.all(
+                color: AppColors.primaryOnGlass.withValues(alpha: 0.35),
+              ),
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(
+                  isForward
+                      ? Icons.fast_forward_rounded
+                      : Icons.fast_rewind_rounded,
+                  color: AppColors.primaryOnGlass,
+                  size: 15,
+                ),
+                const SizedBox(width: 4),
+                Text(
+                  diffText,
+                  style: GoogleFonts.inter(
+                    color: Colors.white,
+                    fontSize: 12,
+                    fontWeight: FontWeight.w700,
+                    fontFeatures: AppTheme.tabularNums,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 10),
           Row(
             mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.baseline,
+            textBaseline: TextBaseline.alphabetic,
             children: [
-              Icon(
-                isForward ? Icons.fast_forward_rounded : Icons.fast_rewind_rounded,
-                color: isForward ? const Color(0xFF00E5FF) : AppColors.primary,
-                size: 26,
-              ),
-              const SizedBox(width: 8),
               Text(
-                diffText,
+                _formatDuration(previewPos),
                 style: GoogleFonts.plusJakartaSans(
-                  color: isForward ? const Color(0xFF00E5FF) : AppColors.primary,
-                  fontSize: 22,
+                  color: Colors.white,
+                  fontSize: 19,
                   fontWeight: FontWeight.w800,
+                  letterSpacing: -0.3,
+                  fontFeatures: AppTheme.tabularNums,
+                ),
+              ),
+              Text(
+                '  /  ${_formatDuration(widget.controller.duration)}',
+                style: GoogleFonts.inter(
+                  color: Colors.white.withValues(alpha: 0.55),
+                  fontSize: 13,
+                  fontWeight: FontWeight.w600,
+                  fontFeatures: AppTheme.tabularNums,
                 ),
               ),
             ],
           ),
-          const SizedBox(height: 8),
-          Text(
-            '${_formatDuration(previewPos)} / ${_formatDuration(widget.controller.duration)}',
-            style: GoogleFonts.plusJakartaSans(
-              color: Colors.white,
-              fontSize: 16,
-              fontWeight: FontWeight.w600,
+          const SizedBox(height: 10),
+          SizedBox(
+            width: 148,
+            height: 3.5,
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(999),
+              child: LinearProgressIndicator(
+                value: previewProgress,
+                backgroundColor: Colors.white.withValues(alpha: 0.16),
+                valueColor: const AlwaysStoppedAnimation<Color>(
+                  AppColors.primary,
+                ),
+              ),
             ),
           ),
         ],
@@ -802,42 +871,59 @@ class _SeekRipple extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return FadeTransition(
-      opacity: Tween<double>(begin: 0.85, end: 0.0).animate(
-        CurvedAnimation(parent: animation, curve: Curves.easeOut),
+      opacity: Tween<double>(begin: 0.90, end: 0.0).animate(
+        CurvedAnimation(parent: animation, curve: Curves.easeOutCubic),
       ),
       child: Container(
         decoration: BoxDecoration(
-          gradient: LinearGradient(
-            begin: isForward ? Alignment.centerRight : Alignment.centerLeft,
-            end: isForward ? Alignment.centerLeft : Alignment.centerRight,
+          gradient: RadialGradient(
+            center: isForward
+                ? const Alignment(0.65, 0.0)
+                : const Alignment(-0.65, 0.0),
+            radius: 0.95,
             colors: [
-              AppColors.primary.withValues(alpha: 0.25),
+              Colors.white.withValues(alpha: 0.16),
+              AppColors.primary.withValues(alpha: 0.10),
               Colors.transparent,
             ],
+            stops: const [0.0, 0.45, 1.0],
           ),
-          borderRadius: isForward
-              ? const BorderRadius.only(
-                  topLeft: Radius.circular(240),
-                  bottomLeft: Radius.circular(240))
-              : const BorderRadius.only(
-                  topRight: Radius.circular(240),
-                  bottomRight: Radius.circular(240)),
         ),
         child: Column(
           mainAxisAlignment: MainAxisAlignment.center,
           children: [
-            Icon(
-              isForward ? Icons.fast_forward_rounded : Icons.fast_rewind_rounded,
-              color: Colors.white,
-              size: 44,
-            ),
-            const SizedBox(height: 6),
-            Text(
-              '${seconds}s',
-              style: GoogleFonts.plusJakartaSans(
+            Container(
+              width: 52,
+              height: 52,
+              decoration: BoxDecoration(
+                color: const Color(0xCC12141E),
+                shape: BoxShape.circle,
+                border: Border.all(color: Colors.white.withValues(alpha: 0.22)),
+              ),
+              child: Icon(
+                isForward
+                    ? Icons.fast_forward_rounded
+                    : Icons.fast_rewind_rounded,
                 color: Colors.white,
-                fontSize: 16,
-                fontWeight: FontWeight.w800,
+                size: 28,
+              ),
+            ),
+            const SizedBox(height: 8),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
+              decoration: BoxDecoration(
+                color: const Color(0xCC12141E),
+                borderRadius: BorderRadius.circular(999),
+                border: Border.all(color: Colors.white.withValues(alpha: 0.16)),
+              ),
+              child: Text(
+                '${isForward ? '+' : '-'}${seconds}s',
+                style: GoogleFonts.inter(
+                  color: Colors.white,
+                  fontSize: 13,
+                  fontWeight: FontWeight.w700,
+                  fontFeatures: AppTheme.tabularNums,
+                ),
               ),
             ),
           ],
@@ -867,34 +953,33 @@ class _VerticalIndicator extends StatelessWidget {
     final clampedValue = value.clamp(0.0, 1.0);
 
     return Container(
-      width: 48,
-      height: 190,
-      padding: const EdgeInsets.symmetric(vertical: 14),
+      width: 44,
+      height: 176,
+      padding: const EdgeInsets.symmetric(vertical: 13),
       decoration: BoxDecoration(
-        color: Colors.black.withValues(alpha: 0.85),
-        borderRadius: BorderRadius.circular(24),
-        border: Border.all(color: Colors.white.withValues(alpha: 0.15)),
+        color: const Color(0xF012141E),
+        borderRadius: BorderRadius.circular(999),
+        border: Border.all(color: Colors.white.withValues(alpha: 0.16), width: 1),
         boxShadow: [
           BoxShadow(
-            color: Colors.black.withValues(alpha: 0.6),
+            color: Colors.black.withValues(alpha: 0.55),
             blurRadius: 18,
-            spreadRadius: 2,
+            offset: const Offset(0, 6),
           ),
         ],
       ),
       child: Column(
         mainAxisAlignment: MainAxisAlignment.spaceBetween,
         children: [
-          Icon(icon, color: Colors.white, size: 22),
-          // Vertical fill bar
+          Icon(icon, color: Colors.white, size: 19),
           Expanded(
             child: Padding(
-              padding: const EdgeInsets.symmetric(vertical: 12),
+              padding: const EdgeInsets.symmetric(vertical: 11),
               child: Container(
-                width: 6,
+                width: 5,
                 decoration: BoxDecoration(
-                  color: Colors.white.withValues(alpha: 0.15),
-                  borderRadius: BorderRadius.circular(3),
+                  color: Colors.white.withValues(alpha: 0.16),
+                  borderRadius: BorderRadius.circular(999),
                 ),
                 alignment: Alignment.bottomCenter,
                 child: FractionallySizedBox(
@@ -906,10 +991,10 @@ class _VerticalIndicator extends StatelessWidget {
                         end: Alignment.topCenter,
                         colors: [
                           AppColors.primary,
-                          Color(0xFFFF5252),
+                          Color(0xFFFF4D5A),
                         ],
                       ),
-                      borderRadius: BorderRadius.circular(3),
+                      borderRadius: BorderRadius.circular(999),
                     ),
                   ),
                 ),
@@ -918,10 +1003,11 @@ class _VerticalIndicator extends StatelessWidget {
           ),
           Text(
             label,
-            style: GoogleFonts.plusJakartaSans(
+            style: GoogleFonts.inter(
               color: Colors.white,
-              fontSize: 11,
+              fontSize: 10.5,
               fontWeight: FontWeight.w700,
+              fontFeatures: AppTheme.tabularNums,
             ),
           ),
         ],

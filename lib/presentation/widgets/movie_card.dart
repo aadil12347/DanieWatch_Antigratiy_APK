@@ -286,62 +286,93 @@ class _MovieCardState extends ConsumerState<MovieCard>
                   child: _RankNumber(rank: widget.rank!),
                 ),
 
-              // 2. Main Poster Stack (Image + Overlays)
+              // 2. Main Poster Stack (Image + Optical Rim + Overlays)
               Positioned.fill(
-                child: RepaintBoundary(child: Container(
-                      decoration: BoxDecoration(
-                        borderRadius: BorderRadius.circular(20),
-                        border: Border.all(
-                          color: Colors.white.withValues(alpha: 0.04),
-                          width: 0.5,
+                child: RepaintBoundary(
+                  child: Container(
+                    decoration: BoxDecoration(
+                      color: AppColors.surfaceElevated,
+                      borderRadius: BorderRadius.circular(16),
+                      boxShadow: [
+                        BoxShadow(
+                          color: Colors.black.withValues(alpha: 0.28),
+                          blurRadius: 10,
+                          offset: const Offset(0, 4),
                         ),
-                        boxShadow: [
-                          BoxShadow(
-                            color: Colors.black.withValues(alpha: 0.08),
-                            blurRadius: 2.0,
-                            offset: const Offset(0, 1.0),
+                      ],
+                    ),
+                    // 1px inner optical rim over the clipped poster so dark posters
+                    // maintain crisp separation against OLED backgrounds (0 GPU blur cost)
+                    foregroundDecoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(16),
+                      border: Border.all(
+                        color: AppColors.rimSubtle,
+                        width: 1.0,
+                      ),
+                    ),
+                    clipBehavior: Clip.antiAlias,
+                    child: Stack(
+                      fit: StackFit.expand,
+                      children: [
+                        // Base Poster
+                        _PosterImage(
+                          itemId: item.id.toString(),
+                          mediaType: item.mediaType,
+                          initialPosterUrl: item.posterUrl,
+                        ),
+
+                        // Subtle bottom vignette so bottom badges & save button stay legible
+                        const Positioned(
+                          left: 0,
+                          right: 0,
+                          bottom: 0,
+                          height: 54,
+                          child: IgnorePointer(
+                            child: DecoratedBox(
+                              decoration: BoxDecoration(
+                                gradient: LinearGradient(
+                                  begin: Alignment.bottomCenter,
+                                  end: Alignment.topCenter,
+                                  colors: [
+                                    Color(0x99000000),
+                                    Color(0x00000000),
+                                  ],
+                                ),
+                              ),
+                            ),
                           ),
-                        ],
-                      ),
-                      clipBehavior: Clip.antiAlias,
-                      child: Stack(
-                    fit: StackFit.expand,
-                    children: [
-                      // Base Poster
-                      _PosterImage(
-                        itemId: item.id.toString(),
-                        mediaType: item.mediaType,
-                        initialPosterUrl: item.posterUrl,
-                      ),
-
-                      // Language Badge (top-left)
-                      if (item.displayLanguage.isNotEmpty)
-                        Positioned(
-                          top: 6,
-                          left: 6,
-                          child: _LanguageBadge(text: item.displayLanguage),
                         ),
 
-                      // Season & Episode Added Badge (bottom-left)
-                      if (item.seasonDetail != null && item.seasonDetail!.isNotEmpty)
-                        Positioned(
-                          bottom: 6,
-                          left: 6,
-                          child: _SeasonBadge(text: item.seasonDetail!),
-                        ),
-                    ],
+                        // Language Badge (top-left)
+                        if (item.displayLanguage.isNotEmpty)
+                          Positioned(
+                            top: 7,
+                            left: 7,
+                            child: _CardLanguageBadge(text: item.displayLanguage),
+                          ),
+
+                        // Season & Episode Added Badge (bottom-left)
+                        if (item.seasonDetail != null &&
+                            item.seasonDetail!.isNotEmpty)
+                          Positioned(
+                            bottom: 7,
+                            left: 7,
+                            child: _CardSeasonBadge(text: item.seasonDetail!),
+                          ),
+                      ],
+                    ),
                   ),
                 ),
-              )),
+              ),
             ],
           ),
         ),
 
-        const SizedBox(height: 10),
+        const SizedBox(height: 9),
 
         // ── Text Labels (Outside Poster) ──
         Padding(
-          padding: const EdgeInsets.only(left: 4, right: 8),
+          padding: const EdgeInsets.only(left: 2, right: 6),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
@@ -349,11 +380,12 @@ class _MovieCardState extends ConsumerState<MovieCard>
                 item.cleanTitle,
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
-                style: GoogleFonts.inter(
-                  color: Colors.white,
-                  fontSize: 13,
+                style: GoogleFonts.plusJakartaSans(
+                  color: AppColors.textPrimary,
+                  fontSize: 13.5,
                   fontWeight: FontWeight.w700,
-                  letterSpacing: -0.2,
+                  letterSpacing: -0.25,
+                  height: 1.2,
                 ),
               ),
               const SizedBox(height: 3),
@@ -361,10 +393,15 @@ class _MovieCardState extends ConsumerState<MovieCard>
                 children: [
                   _MovieYearWidget(item: item),
                   const Padding(
-                    padding: EdgeInsets.symmetric(horizontal: 6),
-                    child: Text('•',
-                        style: TextStyle(
-                            color: AppColors.textMuted, fontSize: 10)),
+                    padding: EdgeInsets.symmetric(horizontal: 5),
+                    child: Text(
+                      '·',
+                      style: TextStyle(
+                        color: AppColors.textMuted,
+                        fontSize: 11,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
                   ),
                   Flexible(
                     child: Text(
@@ -373,7 +410,7 @@ class _MovieCardState extends ConsumerState<MovieCard>
                       overflow: TextOverflow.ellipsis,
                       style: GoogleFonts.inter(
                         color: AppColors.textSecondary,
-                        fontSize: 11,
+                        fontSize: 11.5,
                         fontWeight: FontWeight.w500,
                       ),
                     ),
@@ -383,7 +420,7 @@ class _MovieCardState extends ConsumerState<MovieCard>
             ],
           ),
         ),
-        const SizedBox(height: 6),
+        const SizedBox(height: 4),
       ],
     );
   }
@@ -401,8 +438,9 @@ class _MovieYearWidget extends ConsumerWidget {
         '$direct',
         style: GoogleFonts.inter(
           color: AppColors.textSecondary,
-          fontSize: 11,
+          fontSize: 11.5,
           fontWeight: FontWeight.w500,
+          fontFeatures: AppTheme.tabularNums,
         ),
       );
     }
@@ -417,8 +455,9 @@ class _MovieYearWidget extends ConsumerWidget {
             '$yr',
             style: GoogleFonts.inter(
               color: AppColors.textSecondary,
-              fontSize: 11,
+              fontSize: 11.5,
               fontWeight: FontWeight.w500,
+              fontFeatures: AppTheme.tabularNums,
             ),
           );
         }
@@ -517,19 +556,26 @@ class _SaveButtonState extends ConsumerState<_SaveButton>
           child: Padding(
             padding: const EdgeInsets.all(4),
             child: Container(
-              padding: const EdgeInsets.all(6),
+              width: 30,
+              height: 30,
               decoration: BoxDecoration(
-                color: Colors.black.withValues(alpha: 0.4),
+                color: isInWatchlist
+                    ? AppColors.primary.withValues(alpha: 0.22)
+                    : const Color(0xB80B0C12),
                 shape: BoxShape.circle,
                 border: Border.all(
-                  color: isInWatchlist ? AppColors.primary : Colors.white24,
+                  color: isInWatchlist
+                      ? AppColors.primaryOnGlass.withValues(alpha: 0.65)
+                      : AppColors.rimMedium,
                   width: 1,
                 ),
               ),
               child: Icon(
-                isInWatchlist ? Icons.bookmark : Icons.bookmark_outline,
-                size: 18,
-                color: isInWatchlist ? AppColors.primary : Colors.white,
+                isInWatchlist
+                    ? Icons.bookmark_rounded
+                    : Icons.bookmark_border_rounded,
+                size: 16,
+                color: isInWatchlist ? AppColors.primaryOnGlass : Colors.white,
               ),
             ),
           ),
@@ -623,8 +669,74 @@ class SeasonBadge extends StatelessWidget {
   }
 }
 
-typedef _LanguageBadge = LanguageBadge;
-typedef _SeasonBadge = SeasonBadge;
+class _CardLanguageBadge extends StatelessWidget {
+  final String text;
+  const _CardLanguageBadge({required this.text});
+
+  @override
+  Widget build(BuildContext context) {
+    if (text.isEmpty) return const SizedBox.shrink();
+    return Container(
+      constraints: const BoxConstraints(maxWidth: 88),
+      padding: const EdgeInsets.symmetric(horizontal: 6.5, vertical: 2.5),
+      decoration: BoxDecoration(
+        color: const Color(0xD90D0E14),
+        borderRadius: BorderRadius.circular(6),
+        border: Border.all(
+          color: AppColors.primaryOnGlass.withValues(alpha: 0.45),
+          width: 0.8,
+        ),
+      ),
+      child: Text(
+        text.toUpperCase(),
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: GoogleFonts.inter(
+          color: Colors.white,
+          fontSize: 8.5,
+          fontWeight: FontWeight.w800,
+          letterSpacing: 0.4,
+          height: 1.15,
+        ),
+      ),
+    );
+  }
+}
+
+class _CardSeasonBadge extends StatelessWidget {
+  final String text;
+  const _CardSeasonBadge({required this.text});
+
+  @override
+  Widget build(BuildContext context) {
+    if (text.isEmpty) return const SizedBox.shrink();
+    return Container(
+      constraints: const BoxConstraints(maxWidth: 108),
+      padding: const EdgeInsets.symmetric(horizontal: 6.5, vertical: 2.5),
+      decoration: BoxDecoration(
+        color: AppColors.primary.withValues(alpha: 0.90),
+        borderRadius: BorderRadius.circular(6),
+        border: Border.all(
+          color: Colors.white.withValues(alpha: 0.22),
+          width: 0.6,
+        ),
+      ),
+      child: Text(
+        text,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: GoogleFonts.inter(
+          color: Colors.white,
+          fontSize: 8.5,
+          fontWeight: FontWeight.w800,
+          letterSpacing: 0.3,
+          height: 1.15,
+          fontFeatures: AppTheme.tabularNums,
+        ),
+      ),
+    );
+  }
+}
 
 /// Poster image with automatic TMDB fallback for unsupported formats (.avif etc).
 /// Poster image with automatic TMDB/OMDb fallback and caching.

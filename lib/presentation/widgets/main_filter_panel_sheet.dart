@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:google_fonts/google_fonts.dart';
 import 'package:daniewatch_app/core/theme/app_theme.dart';
 import '../providers/search_provider.dart';
 import '../providers/filter_modal_provider.dart';
@@ -85,52 +87,59 @@ class _MainFilterPanelContentState
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         Padding(
-          padding: const EdgeInsets.only(bottom: 12),
+          padding: const EdgeInsets.only(bottom: 10),
           child: Text(
             title,
-            style: const TextStyle(
-              color: Colors.white,
-              fontSize: 16,
-              fontWeight: FontWeight.bold,
+            style: GoogleFonts.plusJakartaSans(
+              color: AppColors.textPrimary,
+              fontSize: 15,
+              fontWeight: FontWeight.w700,
+              letterSpacing: -0.2,
             ),
           ),
         ),
         SizedBox(
-          height: 42,
+          height: 38,
           child: ListView.separated(
             scrollDirection: Axis.horizontal,
+            physics: const BouncingScrollPhysics(),
             itemCount: options.length,
-            separatorBuilder: (_, __) => const SizedBox(width: 10),
+            separatorBuilder: (_, __) => const SizedBox(width: 8),
             itemBuilder: (context, idx) {
               final option = options[idx];
               final isSelected = selectedValues.contains(option);
               return GestureDetector(
-                onTap: () => onToggle(option),
+                onTap: () {
+                  HapticFeedback.selectionClick();
+                  onToggle(option);
+                },
                 child: AnimatedContainer(
-                  duration: const Duration(milliseconds: 200),
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 18, vertical: 10),
+                  duration: AppMotion.fast,
+                  curve: AppMotion.easeOut,
+                  padding: const EdgeInsets.symmetric(horizontal: 16),
+                  alignment: Alignment.center,
                   decoration: BoxDecoration(
                     color: isSelected
-                        ? AppColors.primary.withValues(alpha: 0.25)
-                        : Colors.transparent,
-                    borderRadius: BorderRadius.circular(20),
+                        ? AppColors.primary.withValues(alpha: 0.20)
+                        : AppColors.surfaceElevated,
+                    borderRadius: BorderRadius.circular(999),
                     border: Border.all(
                       color: isSelected
-                          ? AppColors.primary.withValues(alpha: 0.8)
-                          : Colors.white.withValues(alpha: 0.2),
-                      width: isSelected ? 1.8 : 1.2,
+                          ? AppColors.primaryOnGlass.withValues(alpha: 0.55)
+                          : AppColors.rimSubtle,
+                      width: 1.0,
                     ),
                   ),
                   child: Text(
                     option,
-                    style: TextStyle(
+                    style: GoogleFonts.inter(
                       color: isSelected
                           ? Colors.white
-                          : Colors.white.withValues(alpha: 0.6),
+                          : AppColors.textSecondary,
                       fontSize: 13,
                       fontWeight:
                           isSelected ? FontWeight.w700 : FontWeight.w500,
+                      fontFeatures: AppTheme.tabularNums,
                     ),
                   ),
                 ),
@@ -138,7 +147,7 @@ class _MainFilterPanelContentState
             },
           ),
         ),
-        const SizedBox(height: 20),
+        const SizedBox(height: 18),
       ],
     );
   }
@@ -149,49 +158,55 @@ class _MainFilterPanelContentState
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         Padding(
-          padding: const EdgeInsets.only(bottom: 12),
+          padding: const EdgeInsets.only(bottom: 10),
           child: Text(
             title,
-            style: const TextStyle(
-              color: Colors.white,
-              fontSize: 16,
-              fontWeight: FontWeight.bold,
+            style: GoogleFonts.plusJakartaSans(
+              color: AppColors.textPrimary,
+              fontSize: 15,
+              fontWeight: FontWeight.w700,
+              letterSpacing: -0.2,
             ),
           ),
         ),
         SizedBox(
-          height: 42,
+          height: 38,
           child: ListView.separated(
             scrollDirection: Axis.horizontal,
+            physics: const BouncingScrollPhysics(),
             itemCount: options.length,
-            separatorBuilder: (_, __) => const SizedBox(width: 10),
+            separatorBuilder: (_, __) => const SizedBox(width: 8),
             itemBuilder: (context, idx) {
               final option = options[idx];
               final isSelected = option == selectedValue;
               return GestureDetector(
-                onTap: () => onTap(option),
+                onTap: () {
+                  HapticFeedback.selectionClick();
+                  onTap(option);
+                },
                 child: AnimatedContainer(
-                  duration: const Duration(milliseconds: 200),
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 18, vertical: 10),
+                  duration: AppMotion.fast,
+                  curve: AppMotion.easeOut,
+                  padding: const EdgeInsets.symmetric(horizontal: 16),
+                  alignment: Alignment.center,
                   decoration: BoxDecoration(
                     color: isSelected
-                        ? AppColors.primary.withValues(alpha: 0.25)
-                        : Colors.transparent,
-                    borderRadius: BorderRadius.circular(20),
+                        ? AppColors.primary.withValues(alpha: 0.20)
+                        : AppColors.surfaceElevated,
+                    borderRadius: BorderRadius.circular(999),
                     border: Border.all(
                       color: isSelected
-                          ? AppColors.primary.withValues(alpha: 0.8)
-                          : Colors.white.withValues(alpha: 0.2),
-                      width: isSelected ? 1.8 : 1.2,
+                          ? AppColors.primaryOnGlass.withValues(alpha: 0.55)
+                          : AppColors.rimSubtle,
+                      width: 1.0,
                     ),
                   ),
                   child: Text(
                     option,
-                    style: TextStyle(
+                    style: GoogleFonts.inter(
                       color: isSelected
                           ? Colors.white
-                          : Colors.white.withValues(alpha: 0.6),
+                          : AppColors.textSecondary,
                       fontSize: 13,
                       fontWeight:
                           isSelected ? FontWeight.w700 : FontWeight.w500,
@@ -202,7 +217,7 @@ class _MainFilterPanelContentState
             },
           ),
         ),
-        const SizedBox(height: 20),
+        const SizedBox(height: 18),
       ],
     );
   }
@@ -237,14 +252,15 @@ class _MainFilterPanelContentState
           ),
 
           // ── Title ──
-          const Padding(
-            padding: EdgeInsets.only(bottom: 20),
+          Padding(
+            padding: const EdgeInsets.only(bottom: 18),
             child: Text(
               'Sort & Filter',
-              style: TextStyle(
-                color: Colors.white,
-                fontSize: 20,
-                fontWeight: FontWeight.bold,
+              style: GoogleFonts.plusJakartaSans(
+                color: AppColors.textPrimary,
+                fontSize: 19,
+                fontWeight: FontWeight.w700,
+                letterSpacing: -0.4,
               ),
             ),
           ),
@@ -362,42 +378,48 @@ class _MainFilterPanelContentState
 
           // ── Reset + Apply buttons ──
           Padding(
-            padding: const EdgeInsets.fromLTRB(20, 12, 20, 0),
+            padding: const EdgeInsets.fromLTRB(20, 14, 20, 4),
             child: Row(
               children: [
                 // Reset
                 Expanded(
                   child: SizedBox(
-                    height: 52,
+                    height: 48,
                     child: OutlinedButton(
                       onPressed: () {
+                        HapticFeedback.lightImpact();
                         setState(() {
                           _pendingFilters = const SearchFilters();
                         });
                       },
                       style: OutlinedButton.styleFrom(
-                        foregroundColor: Colors.white,
-                        side: BorderSide(
-                            color: Colors.white.withValues(alpha: 0.2)),
+                        backgroundColor: AppColors.surfaceElevated,
+                        foregroundColor: AppColors.textPrimary,
+                        side: const BorderSide(color: AppColors.rimSubtle),
                         shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(28)),
+                          borderRadius: BorderRadius.circular(14),
+                        ),
                       ),
-                      child: const Text(
+                      child: Text(
                         'Reset',
-                        style: TextStyle(
-                            fontWeight: FontWeight.bold, fontSize: 16),
+                        style: GoogleFonts.inter(
+                          fontWeight: FontWeight.w600,
+                          fontSize: 14.5,
+                        ),
                       ),
                     ),
                   ),
                 ),
-                const SizedBox(width: 16),
+                const SizedBox(width: 12),
                 // Apply
                 Expanded(
                   child: SizedBox(
-                    height: 52,
+                    height: 48,
                     child: ElevatedButton(
                       onPressed: () {
-                        final contextId = ref.read(filterModalProvider).contextId;
+                        HapticFeedback.mediumImpact();
+                        final contextId =
+                            ref.read(filterModalProvider).contextId;
                         ref
                             .read(searchProvider(contextId).notifier)
                             .updateFilters(_pendingFilters);
@@ -405,16 +427,19 @@ class _MainFilterPanelContentState
                             const FilterModalState(view: FilterView.none);
                       },
                       style: ElevatedButton.styleFrom(
-                        backgroundColor: Colors.white,
-                        foregroundColor: Colors.black,
+                        backgroundColor: AppColors.primary,
+                        foregroundColor: Colors.white,
                         shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(28)),
+                          borderRadius: BorderRadius.circular(14),
+                        ),
                         elevation: 0,
                       ),
-                      child: const Text(
-                        'Apply',
-                        style: TextStyle(
-                            fontWeight: FontWeight.bold, fontSize: 16),
+                      child: Text(
+                        'Apply Filters',
+                        style: GoogleFonts.plusJakartaSans(
+                          fontWeight: FontWeight.w700,
+                          fontSize: 14.5,
+                        ),
                       ),
                     ),
                   ),

@@ -50,12 +50,15 @@ class _VidstackSliderState extends State<VidstackSlider>
       reverseDuration: const Duration(milliseconds: 220),
     );
 
-    _trackHeight = Tween<double>(begin: 3.5, end: 6.0).animate(
+    _trackHeight = Tween<double>(begin: 4.0, end: 7.0).animate(
       CurvedAnimation(parent: _expandAnim, curve: Curves.easeOutCubic),
     );
 
-    _thumbScale = Tween<double>(begin: 0.7, end: 1.25).animate(
-      CurvedAnimation(parent: _expandAnim, curve: Curves.easeOutBack),
+    _thumbScale = Tween<double>(begin: 0.85, end: 1.25).animate(
+      CurvedAnimation(
+        parent: _expandAnim,
+        curve: const Cubic(0.2, 0.0, 0.0, 1.0),
+      ),
     );
   }
 
@@ -173,24 +176,30 @@ class _VidstackSliderState extends State<VidstackSlider>
                       ),
                     ),
 
-                    // 3. Played Progress Track
+                    // 3. Played Progress Track (Luminous Cinema Crimson Gradient)
                     Container(
                       width: totalWidth * effectiveProgress,
                       height: th,
                       decoration: BoxDecoration(
-                        color: VidstackTheme.trackProgress,
+                        gradient: const LinearGradient(
+                          colors: [
+                            VidstackTheme.brand,
+                            VidstackTheme.brandBright,
+                          ],
+                        ),
                         borderRadius: BorderRadius.circular(th / 2),
                         boxShadow: [
                           BoxShadow(
-                            color: VidstackTheme.brand.withValues(alpha: 0.45),
-                            blurRadius: isDragging ? 8 : 4,
-                            spreadRadius: isDragging ? 1 : 0,
+                            color: VidstackTheme.brand.withValues(
+                              alpha: isDragging ? 0.55 : 0.35,
+                            ),
+                            blurRadius: isDragging ? 10 : 5,
                           ),
                         ],
                       ),
                     ),
 
-                    // 4. Elastic Scrubber Thumb
+                    // 4. Precision Scrubber Thumb
                     Positioned(
                       left: (totalWidth * effectiveProgress - (7 * ts))
                           .clamp(0.0, math.max(0.0, totalWidth - (14 * ts))),
@@ -200,19 +209,17 @@ class _VidstackSliderState extends State<VidstackSlider>
                           width: 14,
                           height: 14,
                           decoration: BoxDecoration(
-                            color: VidstackTheme.brand,
+                            color: Colors.white,
                             shape: BoxShape.circle,
-                            border: Border.all(color: Colors.white, width: 2.2),
+                            border: Border.all(
+                              color: VidstackTheme.brandBright,
+                              width: isDragging ? 2.8 : 2.2,
+                            ),
                             boxShadow: [
                               BoxShadow(
-                                color: Colors.black.withValues(alpha: 0.6),
-                                blurRadius: 4,
+                                color: Colors.black.withValues(alpha: 0.55),
+                                blurRadius: 6,
                                 offset: const Offset(0, 1),
-                              ),
-                              BoxShadow(
-                                color: VidstackTheme.brand.withValues(alpha: 0.5),
-                                blurRadius: 8,
-                                spreadRadius: 1,
                               ),
                             ],
                           ),
@@ -220,12 +227,12 @@ class _VidstackSliderState extends State<VidstackSlider>
                       ),
                     ),
 
-                    // 5. Vidstack Floating Timestamp Bubble Tooltip
+                    // 5. Floating Cinema Timestamp Capsule Tooltip
                     if (isDragging && totalWidth >= 80)
                       Positioned(
-                        left: (totalWidth * effectiveProgress - 32)
-                            .clamp(8.0, math.max(8.0, totalWidth - 72.0)),
-                        top: -34,
+                        left: (totalWidth * effectiveProgress - 36)
+                            .clamp(8.0, math.max(8.0, totalWidth - 76.0)),
+                        top: -36,
                         child: _VidstackScrubTooltip(
                           timeText: _formatDuration(seekPosition),
                         ),
@@ -241,7 +248,7 @@ class _VidstackSliderState extends State<VidstackSlider>
   }
 }
 
-/// Floating scrub tooltip with caret pointing down.
+/// Floating scrub tooltip capsule with caret pointing down.
 class _VidstackScrubTooltip extends StatelessWidget {
   final String timeText;
 
@@ -253,12 +260,11 @@ class _VidstackScrubTooltip extends StatelessWidget {
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.center,
       children: [
-        // Bubble
         Container(
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+          padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 4.5),
           decoration: BoxDecoration(
             color: VidstackTheme.surfaceElevate,
-            borderRadius: BorderRadius.circular(6),
+            borderRadius: BorderRadius.circular(999),
             border: Border.all(color: VidstackTheme.borderMedium, width: 1),
             boxShadow: const [
               BoxShadow(
@@ -271,15 +277,14 @@ class _VidstackScrubTooltip extends StatelessWidget {
           child: Text(
             timeText,
             style: GoogleFonts.inter(
-              color: Colors.white,
+              color: VidstackTheme.textPrimary,
               fontSize: 12,
               fontWeight: FontWeight.w700,
-              letterSpacing: -0.2,
+              letterSpacing: -0.1,
+              fontFeatures: VidstackTheme.tabularNums,
             ),
           ),
         ),
-
-        // Caret pointing down
         CustomPaint(
           size: const Size(8, 4),
           painter: _CaretPainter(),

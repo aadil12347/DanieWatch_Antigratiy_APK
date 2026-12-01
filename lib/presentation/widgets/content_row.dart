@@ -129,15 +129,15 @@ class _ContentRowState extends ConsumerState<ContentRow> {
         itemCount: totalCount,
         separatorBuilder: (_, __) => SizedBox(width: spacing),
         itemBuilder: (context, index) {
-          // Empty placeholder card — dark rounded rectangle
+          // Empty placeholder card — concentric 16px optical surface
           if (showPlaceholders) {
             return Container(
               width: cardWidth,
-              height: rowHeight - 40,
+              height: rowHeight - 44,
               decoration: BoxDecoration(
-                color: const Color(0xFF1A1A1A),
-                borderRadius: BorderRadius.circular(12),
-                border: Border.all(color: Colors.white.withValues(alpha: 0.04)),
+                color: AppColors.surfaceElevated,
+                borderRadius: BorderRadius.circular(16),
+                border: Border.all(color: AppColors.rimSubtle, width: 1),
               ),
             );
           }

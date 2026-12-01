@@ -171,33 +171,33 @@ class _VidstackVolumeControlState extends State<VidstackVolumeControl> {
                         alignment: Alignment.centerLeft,
                         children: [
                           Container(
-                            height: 3.5,
+                            height: 4.0,
                             width: totalWidth,
                             decoration: BoxDecoration(
                               color: VidstackTheme.trackBackground,
-                              borderRadius: BorderRadius.circular(2),
+                              borderRadius: BorderRadius.circular(999),
                             ),
                           ),
                           Container(
-                            height: 3.5,
+                            height: 4.0,
                             width: totalWidth * _volume,
                             decoration: BoxDecoration(
-                              color: Colors.white,
-                              borderRadius: BorderRadius.circular(2),
+                              color: VidstackTheme.textPrimary,
+                              borderRadius: BorderRadius.circular(999),
                             ),
                           ),
                           Positioned(
-                            left: (totalWidth * _volume - 5)
-                                .clamp(0.0, math.max(0.0, totalWidth - 10)),
+                            left: (totalWidth * _volume - 5.5)
+                                .clamp(0.0, math.max(0.0, totalWidth - 11)),
                             child: Container(
-                              width: 10,
-                              height: 10,
+                              width: 11,
+                              height: 11,
                               decoration: const BoxDecoration(
                                 color: Colors.white,
                                 shape: BoxShape.circle,
                                 boxShadow: [
                                   BoxShadow(
-                                    color: Colors.black45,
+                                    color: Colors.black54,
                                     blurRadius: 4,
                                   ),
                                 ],

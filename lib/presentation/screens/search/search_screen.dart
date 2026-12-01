@@ -224,46 +224,39 @@ class _SearchScreenState extends ConsumerState<SearchScreen>
       margin: const EdgeInsets.fromLTRB(16, 6, 16, 10),
       child: RepaintBoundary(
         child: AnimatedContainer(
-          duration: const Duration(milliseconds: 200),
-          curve: Curves.easeOutCubic,
-          padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 3),
+          duration: AppMotion.normal,
+          curve: AppMotion.easeOut,
+          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
           decoration: BoxDecoration(
-            color: isActive
-                ? const Color(0xFF1E1E24)
-                : const Color(0xFF16151A),
-            borderRadius: BorderRadius.circular(35),
+            color: isActive ? AppColors.surfaceElevated : AppColors.surface,
+            borderRadius: BorderRadius.circular(999),
             border: Border.all(
-              color: isActive
-                  ? AppColors.primary
-                  : Colors.white.withValues(alpha: 0.12),
-              width: isActive ? 1.8 : 1.2,
+              color: isActive ? AppColors.primary : AppColors.rimSubtle,
+              width: isActive ? 1.4 : 1.0,
             ),
             boxShadow: [
               BoxShadow(
-                color: Colors.black.withValues(alpha: 0.45),
+                color: Colors.black.withValues(alpha: 0.32),
                 blurRadius: 10,
                 offset: const Offset(0, 4),
               ),
               if (isActive)
                 BoxShadow(
-                  color: AppColors.primary.withValues(alpha: 0.35),
-                  blurRadius: 18,
-                  spreadRadius: 1,
-                  offset: const Offset(0, 2),
+                  color: AppColors.primary.withValues(alpha: 0.22),
+                  blurRadius: 16,
+                  spreadRadius: -2,
                 ),
             ],
           ),
           child: Row(
             children: [
-              const SizedBox(width: 14),
-              AnimatedScale(
-                scale: isActive ? 1.15 : 1.0,
-                duration: const Duration(milliseconds: 180),
-                child: Icon(
-                  Icons.search_rounded,
-                  color: isActive ? AppColors.primary : Colors.white.withValues(alpha: 0.45),
-                  size: 22,
-                ),
+              const SizedBox(width: 12),
+              Icon(
+                Icons.search_rounded,
+                color: isActive
+                    ? AppColors.primaryOnGlass
+                    : AppColors.textSecondary,
+                size: 20,
               ),
               const SizedBox(width: 10),
               Expanded(
@@ -272,22 +265,23 @@ class _SearchScreenState extends ConsumerState<SearchScreen>
                   focusNode: _searchFocus,
                   textAlignVertical: TextAlignVertical.center,
                   style: GoogleFonts.inter(
-                    color: Colors.white,
-                    fontSize: 15,
-                    fontWeight: FontWeight.w600,
+                    color: AppColors.textPrimary,
+                    fontSize: 14.5,
+                    fontWeight: FontWeight.w500,
                   ),
                   decoration: InputDecoration(
-                    hintText: 'Search movies & series...',
+                    hintText: 'Search movies & series…',
                     hintStyle: GoogleFonts.inter(
-                      color: Colors.white.withValues(alpha: 0.35),
+                      color: AppColors.textMuted,
                       fontSize: 14,
                       fontWeight: FontWeight.w400,
                     ),
+                    filled: false,
                     border: InputBorder.none,
                     enabledBorder: InputBorder.none,
                     focusedBorder: InputBorder.none,
                     isDense: true,
-                    contentPadding: const EdgeInsets.symmetric(vertical: 12),
+                    contentPadding: const EdgeInsets.symmetric(vertical: 11),
                   ),
                   textInputAction: TextInputAction.search,
                   onSubmitted: (val) {
@@ -310,16 +304,18 @@ class _SearchScreenState extends ConsumerState<SearchScreen>
                   },
                   behavior: HitTestBehavior.opaque,
                   child: Container(
-                    margin: const EdgeInsets.only(right: 4),
-                    padding: const EdgeInsets.all(10),
+                    margin: const EdgeInsets.only(right: 2),
+                    width: 34,
+                    height: 34,
                     decoration: BoxDecoration(
-                      color: Colors.white.withValues(alpha: 0.12),
+                      color: Colors.white.withValues(alpha: 0.08),
                       shape: BoxShape.circle,
+                      border: Border.all(color: AppColors.rimSubtle),
                     ),
                     child: const Icon(
                       Icons.close_rounded,
-                      color: Colors.white,
-                      size: 18,
+                      color: AppColors.textPrimary,
+                      size: 16,
                     ),
                   ),
                 )
@@ -335,24 +331,26 @@ class _SearchScreenState extends ConsumerState<SearchScreen>
                   },
                   behavior: HitTestBehavior.opaque,
                   child: Container(
-                    margin: const EdgeInsets.only(right: 4),
-                    padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+                    margin: const EdgeInsets.only(right: 2),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 15,
+                      vertical: 9,
+                    ),
                     decoration: BoxDecoration(
-                      color: AppColors.primary,
-                      borderRadius: BorderRadius.circular(28),
-                      border: Border.all(color: Colors.white.withValues(alpha: 0.2)),
-                      boxShadow: [
-                        BoxShadow(
-                          color: Colors.black.withValues(alpha: 0.3),
-                          blurRadius: 4,
-                          offset: const Offset(0, 2),
-                        ),
-                      ],
+                      gradient: const LinearGradient(
+                        begin: Alignment.topLeft,
+                        end: Alignment.bottomRight,
+                        colors: [Color(0xFFFF3846), AppColors.primary],
+                      ),
+                      borderRadius: BorderRadius.circular(999),
+                      border: Border.all(
+                        color: Colors.white.withValues(alpha: 0.22),
+                      ),
                     ),
                     child: const Icon(
                       Icons.search_rounded,
                       color: Colors.white,
-                      size: 20,
+                      size: 18,
                     ),
                   ),
                 ),
@@ -1033,60 +1031,63 @@ class _SearchLandingView extends StatelessWidget {
             mainAxisAlignment: MainAxisAlignment.center,
             mainAxisSize: MainAxisSize.min,
             children: [
-              // Subtle circular icon matching Watchlist & Downloads EmptyResultsView
+              // Concentric Optical Ring Icon Badge
               Container(
-                padding: const EdgeInsets.all(24),
+                width: 84,
+                height: 84,
                 decoration: BoxDecoration(
-                  color: Colors.white.withValues(alpha: 0.03),
+                  color: AppColors.surfaceElevated,
                   shape: BoxShape.circle,
+                  border: Border.all(color: AppColors.rimSubtle, width: 1),
                 ),
-                child: Icon(
-                  Icons.search_rounded,
-                  size: 64,
-                  color: Colors.white.withValues(alpha: 0.15),
+                alignment: Alignment.center,
+                child: Container(
+                  width: 58,
+                  height: 58,
+                  decoration: BoxDecoration(
+                    color: AppColors.primary.withValues(alpha: 0.10),
+                    shape: BoxShape.circle,
+                    border: Border.all(
+                      color: AppColors.primary.withValues(alpha: 0.22),
+                      width: 1,
+                    ),
+                  ),
+                  child: Icon(
+                    Icons.search_rounded,
+                    size: 28,
+                    color: AppColors.primaryOnGlass.withValues(alpha: 0.85),
+                  ),
                 ),
               ),
-              const SizedBox(height: 32),
+              const SizedBox(height: 24),
 
-              // Title matching Watchlist / Downloads empty state
+              // Unified Plus Jakarta Sans Display Heading
               Text(
                 'Search Movies & Series',
                 textAlign: TextAlign.center,
-                style: GoogleFonts.lora(
+                style: GoogleFonts.plusJakartaSans(
                   color: AppColors.textPrimary,
-                  fontSize: 24,
-                  fontWeight: FontWeight.w600,
-                  letterSpacing: -0.5,
+                  fontSize: 20,
+                  fontWeight: FontWeight.w700,
+                  letterSpacing: -0.4,
                 ),
               ),
-              const SizedBox(height: 12),
+              const SizedBox(height: 8),
 
               // Subtitle
               Text(
                 'Search across Vegamovies & Rogmovies in real-time',
                 textAlign: TextAlign.center,
                 style: GoogleFonts.inter(
-                  color: Colors.white.withValues(alpha: 0.4),
-                  fontSize: 14,
-                  height: 1.6,
-                  letterSpacing: 0.1,
-                ),
-              ),
-
-              // Minimalist Red Accent Dash
-              const SizedBox(height: 32),
-              Container(
-                width: 24,
-                height: 2,
-                decoration: BoxDecoration(
-                  color: AppColors.primary.withValues(alpha: 0.3),
-                  borderRadius: BorderRadius.circular(1),
+                  color: AppColors.textSecondary,
+                  fontSize: 13.5,
+                  height: 1.55,
                 ),
               ),
 
               // Recent Searches: Up to 6 recent searches. If none, show NOTHING!
               if (recentSearches.isNotEmpty) ...[
-                const SizedBox(height: 36),
+                const SizedBox(height: 32),
                 Padding(
                   padding: const EdgeInsets.symmetric(horizontal: 4),
                   child: Row(
@@ -1095,10 +1096,10 @@ class _SearchLandingView extends StatelessWidget {
                       Text(
                         'RECENT SEARCHES',
                         style: GoogleFonts.inter(
-                          color: Colors.white.withValues(alpha: 0.4),
+                          color: AppColors.textMuted,
                           fontSize: 11,
-                          fontWeight: FontWeight.w800,
-                          letterSpacing: 1.1,
+                          fontWeight: FontWeight.w700,
+                          letterSpacing: 0.9,
                         ),
                       ),
                       GestureDetector(
@@ -1107,9 +1108,9 @@ class _SearchLandingView extends StatelessWidget {
                         child: Text(
                           'Clear all',
                           style: GoogleFonts.inter(
-                            color: Colors.white.withValues(alpha: 0.3),
-                            fontSize: 11,
-                            fontWeight: FontWeight.w500,
+                            color: AppColors.textSecondary,
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w600,
                           ),
                         ),
                       ),
@@ -1125,33 +1126,31 @@ class _SearchLandingView extends StatelessWidget {
                     children: recentSearches.take(6).map((term) {
                       return Container(
                         decoration: BoxDecoration(
-                          color: Colors.white.withValues(alpha: 0.05),
-                          borderRadius: BorderRadius.circular(16),
-                          border: Border.all(
-                            color: Colors.white.withValues(alpha: 0.08),
-                          ),
+                          color: AppColors.surfaceElevated,
+                          borderRadius: BorderRadius.circular(999),
+                          border: Border.all(color: AppColors.rimSubtle),
                         ),
                         child: Material(
                           color: Colors.transparent,
                           child: InkWell(
-                            borderRadius: BorderRadius.circular(16),
+                            borderRadius: BorderRadius.circular(999),
                             onTap: () => onTagSelected(term),
                             child: Padding(
                               padding: const EdgeInsets.symmetric(
-                                  horizontal: 12, vertical: 7),
+                                  horizontal: 13, vertical: 7),
                               child: Row(
                                 mainAxisSize: MainAxisSize.min,
                                 children: [
-                                  Icon(
+                                  const Icon(
                                     Icons.history_rounded,
                                     size: 14,
-                                    color: Colors.white.withValues(alpha: 0.4),
+                                    color: AppColors.textMuted,
                                   ),
                                   const SizedBox(width: 6),
                                   Text(
                                     term,
                                     style: GoogleFonts.inter(
-                                      color: Colors.white.withValues(alpha: 0.85),
+                                      color: AppColors.textPrimary,
                                       fontSize: 13,
                                       fontWeight: FontWeight.w500,
                                     ),
@@ -1160,10 +1159,10 @@ class _SearchLandingView extends StatelessWidget {
                                   GestureDetector(
                                     onTap: () => onRemoveRecent(term),
                                     behavior: HitTestBehavior.opaque,
-                                    child: Icon(
+                                    child: const Icon(
                                       Icons.close_rounded,
                                       size: 14,
-                                      color: Colors.white.withValues(alpha: 0.35),
+                                      color: AppColors.textMuted,
                                     ),
                                   ),
                                 ],

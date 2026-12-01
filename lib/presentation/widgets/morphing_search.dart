@@ -135,15 +135,16 @@ class _MorphingSearchHeaderRowState
   void initState() {
     super.initState();
     _morphCtrl = AnimationController(
-        vsync: this, duration: const Duration(milliseconds: 200));
+        vsync: this, duration: const Duration(milliseconds: 120));
     _expandCtrl = AnimationController(
-        vsync: this, duration: const Duration(milliseconds: 400));
+        vsync: this, duration: const Duration(milliseconds: 240));
     _closeCtrl = AnimationController(
-        vsync: this, duration: const Duration(milliseconds: 400));
+        vsync: this, duration: const Duration(milliseconds: 200));
+    // Static focus transition (no infinite repeat loop -> 0% idle GPU drain while typing)
     _glowCtrl = AnimationController(
-        vsync: this, duration: const Duration(milliseconds: 1800));
-    _glowAnim = Tween<double>(begin: 0.15, end: 0.4)
-        .animate(CurvedAnimation(parent: _glowCtrl, curve: Curves.easeInOut));
+        vsync: this, duration: const Duration(milliseconds: 180));
+    _glowAnim = Tween<double>(begin: 0.0, end: 0.24)
+        .animate(CurvedAnimation(parent: _glowCtrl, curve: Curves.easeOutCubic));
 
     // If title is 'Search' or already has text, open immediately
     if (widget.title == 'Search' || widget.searchController.text.isNotEmpty) {
@@ -182,10 +183,9 @@ class _MorphingSearchHeaderRowState
     if (!mounted) return;
     ref.read(searchFocusProvider.notifier).state = widget.searchFocus.hasFocus;
     if (widget.searchFocus.hasFocus) {
-      _glowCtrl.repeat(reverse: true);
+      _glowCtrl.forward();
     } else {
-      _glowCtrl.stop();
-      _glowCtrl.value = 0;
+      _glowCtrl.reverse();
     }
     // Auto-close when unfocused and empty (unless title is 'Search')
     if (!widget.searchFocus.hasFocus && _isOpen && widget.title != 'Search') {
@@ -202,18 +202,14 @@ class _MorphingSearchHeaderRowState
     setState(() => _isOpen = true);
     ref.read(searchBarOpenProvider.notifier).state = true;
 
-    // Phase 1: Handle disappears (backin curve)
-    await _morphCtrl.animateTo(1.0, curve: Curves.easeInBack);
+    await _morphCtrl.animateTo(1.0, curve: Curves.easeOutCubic);
     if (!mounted) return;
-    // Phase 2: Expand to full bar
-    await _expandCtrl.animateTo(1.0, curve: Curves.easeInOutCubic);
+    await _expandCtrl.animateTo(1.0, curve: AppMotion.springOut);
     if (!mounted) return;
-    // Show close X
     _closeCtrl.forward();
 
     _animating = false;
     setState(() {});
-    // Don't auto-focus keyboard — user must tap the field
   }
 
   Future<void> _closeSearch() async {
@@ -221,19 +217,13 @@ class _MorphingSearchHeaderRowState
     _animating = true;
 
     widget.searchFocus.unfocus();
-    _glowCtrl.stop();
-    _glowCtrl.value = 0;
+    _glowCtrl.reverse();
 
-    // Hide close X
-    _closeCtrl.reverse();
-    // Brief delay
-    await Future.delayed(const Duration(milliseconds: 300));
+    await _closeCtrl.reverse();
     if (!mounted) return;
-    // Phase 1: Shrink bar → circle
-    await _expandCtrl.animateTo(0.0, curve: Curves.easeInOutCubic);
+    await _expandCtrl.animateTo(0.0, curve: AppMotion.easeOut);
     if (!mounted) return;
-    // Phase 2: Handle reappears
-    await _morphCtrl.animateTo(0.0, curve: Curves.easeInOut);
+    await _morphCtrl.animateTo(0.0, curve: Curves.easeOutCubic);
 
     if (mounted) {
       setState(() => _isOpen = false);
@@ -336,14 +326,13 @@ class _MorphingSearchHeaderRowState
       double circleSize, double morphT, double expandT) {
     final focused = widget.searchFocus.hasFocus;
     final expanded = expandT > 0.95;
-    final radius = r.w(12);
+    final radius = r.w(13);
 
-    // Glassmorphism-style decoration
     final borderCol = focused && expanded
-        ? AppColors.primary.withValues(alpha: 0.55)
+        ? AppColors.primary.withValues(alpha: 0.70)
         : Colors.white
-            .withValues(alpha: lerpDouble(0.08, 0.06, expandT) ?? 0.07);
-    final bw = focused && expanded ? 1.2 : 0.8;
+            .withValues(alpha: lerpDouble(0.11, 0.08, expandT) ?? 0.09);
+    final bw = focused && expanded ? 1.2 : 1.0;
 
     return GestureDetector(
       onTap: !_isOpen ? _openSearch : null,
@@ -351,40 +340,24 @@ class _MorphingSearchHeaderRowState
         width: w,
         height: h,
         decoration: BoxDecoration(
-          gradient: LinearGradient(
-            begin: Alignment.topLeft,
-            end: Alignment.bottomRight,
-            colors: [
-              Color.lerp(
-                  const Color(0xFF222226), const Color(0xFF1E1E22), expandT)!,
-              Color.lerp(
-                  const Color(0xFF1C1C20), const Color(0xFF1A1A1E), expandT)!,
-              focused && expanded
-                  ? AppColors.primary.withValues(alpha: 0.05)
-                  : Color.lerp(const Color(0xFF1C1C20),
-                      const Color(0xFF18181C), expandT)!,
-            ],
+          color: Color.lerp(
+            AppColors.surfaceElevated,
+            AppColors.input,
+            expandT,
           ),
           borderRadius: BorderRadius.circular(radius),
-          // Rounded square matching filter button
           border: Border.all(color: borderCol, width: bw),
-          boxShadow: focused && expanded
+          boxShadow: focused && expanded && _glowAnim.value > 0.01
               ? [
                   BoxShadow(
-                    color:
-                        AppColors.primary.withValues(alpha: _glowAnim.value),
-                    blurRadius: 20,
+                    color: AppColors.primary.withValues(alpha: _glowAnim.value),
+                    blurRadius: 14,
                     spreadRadius: -2,
-                  ),
-                  BoxShadow(
-                    color: AppColors.primary.withValues(alpha: 0.06),
-                    blurRadius: 40,
-                    spreadRadius: 2,
                   ),
                 ]
               : [
                   BoxShadow(
-                    color: Colors.black.withValues(alpha: 0.3),
+                    color: Colors.black.withValues(alpha: 0.25),
                     blurRadius: 8,
                     offset: const Offset(0, 2),
                   ),
@@ -491,6 +464,10 @@ class _MorphingSearchHeaderRowState
   }
 
   Widget _buildFilterBtn(Responsive r, double size) {
+    final hasActiveFilters = ref.watch(
+      searchProvider(widget.contextId).select((s) => s.filters.hasActiveFilters),
+    );
+
     return GestureDetector(
       onTap: () {
         widget.searchFocus.unfocus();
@@ -505,26 +482,52 @@ class _MorphingSearchHeaderRowState
           );
         }
       },
-      child: Container(
-        height: size,
-        width: size,
-        decoration: BoxDecoration(
-          gradient: const LinearGradient(
-            begin: Alignment.topLeft,
-            end: Alignment.bottomRight,
-            colors: [Color(0xFFD42A30), AppColors.primary, Color(0xFF8E1519)],
-          ),
-          borderRadius: BorderRadius.circular(r.w(12)),
-          boxShadow: [
-            BoxShadow(
-              color: AppColors.primary.withValues(alpha: 0.3),
-              blurRadius: 10,
-              offset: const Offset(0, 3),
+      child: Stack(
+        clipBehavior: Clip.none,
+        children: [
+          Container(
+            height: size,
+            width: size,
+            decoration: BoxDecoration(
+              gradient: const LinearGradient(
+                begin: Alignment.topLeft,
+                end: Alignment.bottomRight,
+                colors: [Color(0xFFFF3846), AppColors.primary],
+              ),
+              borderRadius: BorderRadius.circular(r.w(13)),
+              border: Border.all(
+                color: Colors.white.withValues(alpha: 0.22),
+                width: 1,
+              ),
+              boxShadow: [
+                BoxShadow(
+                  color: AppColors.primary.withValues(alpha: 0.28),
+                  blurRadius: 10,
+                  offset: const Offset(0, 3),
+                ),
+              ],
             ),
-          ],
-        ),
-        child: Icon(Icons.tune_rounded,
-            color: Colors.white, size: r.d(20).clamp(18.0, 24.0)),
+            child: Icon(
+              Icons.tune_rounded,
+              color: Colors.white,
+              size: r.d(19).clamp(17.0, 22.0),
+            ),
+          ),
+          if (hasActiveFilters)
+            Positioned(
+              top: -2,
+              right: -2,
+              child: Container(
+                width: 9,
+                height: 9,
+                decoration: BoxDecoration(
+                  color: Colors.white,
+                  shape: BoxShape.circle,
+                  border: Border.all(color: AppColors.background, width: 1.5),
+                ),
+              ),
+            ),
+        ],
       ),
     );
   }

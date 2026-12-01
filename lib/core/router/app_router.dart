@@ -27,6 +27,7 @@ import '../../presentation/screens/requests/create_request_screen.dart';
 import '../../presentation/screens/requests/request_chat_screen.dart';
 import '../../presentation/providers/auth_provider.dart';
 import '../../presentation/providers/admin_provider.dart';
+import '../theme/app_theme.dart';
 
 import '../../main.dart' show hasPersistedSession;
 
@@ -34,21 +35,30 @@ class AppRouter {
   static GlobalKey<NavigatorState> rootNavKey = GlobalKey<NavigatorState>();
 }
 
-/// Unified fast transition — subtle slide-up + fade for all pages.
-/// Keeps the app feeling snappy and consistent across every navigation path.
+/// Unified GPU-cheap page transition — subtle vertical arrival + fade.
+/// Respects system reduced-motion settings and exits faster than it enters.
 CustomTransitionPage<void> _quickPage(Widget child, GoRouterState state) {
   return CustomTransitionPage<void>(
     key: state.pageKey,
     child: ShellPopScope(child: child),
-    transitionDuration: const Duration(milliseconds: 200),
-    reverseTransitionDuration: const Duration(milliseconds: 150),
+    transitionDuration: AppMotion.normal,
+    reverseTransitionDuration: const Duration(milliseconds: 160),
     transitionsBuilder: (context, animation, secondaryAnimation, child) {
-      final slide = Tween<Offset>(begin: const Offset(0, 0.03), end: Offset.zero)
-          .chain(CurveTween(curve: Curves.easeOutCubic)).animate(animation);
-      final fade = CurveTween(curve: Curves.easeOutCubic).animate(animation);
+      if (MediaQuery.disableAnimationsOf(context)) {
+        return child;
+      }
+      final curved = CurvedAnimation(
+        parent: animation,
+        curve: AppMotion.easeOut,
+        reverseCurve: AppMotion.easeIn,
+      );
+      final slide = Tween<Offset>(
+        begin: const Offset(0, 0.022),
+        end: Offset.zero,
+      ).animate(curved);
 
       return FadeTransition(
-        opacity: fade,
+        opacity: curved,
         child: SlideTransition(position: slide, child: child),
       );
     },
@@ -364,40 +374,69 @@ final routerProvider = Provider<GoRouter>((ref) {
         context.go('/home');
       },
       child: Scaffold(
-        backgroundColor: const Color(0xFF0F0F1E),
+        backgroundColor: AppColors.background,
         body: Center(
-          child: Column(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              const Icon(Icons.error_outline, color: Colors.redAccent, size: 64),
-              const SizedBox(height: 16),
-              const Text(
-                'Page Not Found',
-                style: TextStyle(color: Colors.white, fontSize: 20, fontWeight: FontWeight.bold),
-              ),
-              const SizedBox(height: 8),
-              Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 24),
-                child: Text(
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 28),
+            child: Column(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                Container(
+                  width: 68,
+                  height: 68,
+                  decoration: BoxDecoration(
+                    color: AppColors.error.withValues(alpha: 0.12),
+                    shape: BoxShape.circle,
+                    border: Border.all(
+                      color: AppColors.error.withValues(alpha: 0.25),
+                    ),
+                  ),
+                  child: const Icon(
+                    Icons.error_outline_rounded,
+                    color: AppColors.error,
+                    size: 32,
+                  ),
+                ),
+                const SizedBox(height: 18),
+                const Text(
+                  'Page Not Found',
+                  style: TextStyle(
+                    color: AppColors.textPrimary,
+                    fontSize: 20,
+                    fontWeight: FontWeight.w700,
+                    letterSpacing: -0.4,
+                  ),
+                ),
+                const SizedBox(height: 8),
+                Text(
                   kDebugMode
                       ? state.error.toString()
                       : 'The page you requested could not be opened.',
                   textAlign: TextAlign.center,
-                  style: TextStyle(color: Colors.white.withValues(alpha: 0.6), fontSize: 14),
+                  style: const TextStyle(
+                    color: AppColors.textSecondary,
+                    fontSize: 14,
+                    height: 1.5,
+                  ),
                 ),
-              ),
-              const SizedBox(height: 32),
-              ElevatedButton(
-                onPressed: () => context.go('/home'),
-                style: ElevatedButton.styleFrom(
-                  backgroundColor: const Color(0xFFE91E63),
-                  foregroundColor: Colors.white,
-                  padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 12),
-                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                const SizedBox(height: 28),
+                ElevatedButton(
+                  onPressed: () => context.go('/home'),
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: AppColors.primary,
+                    foregroundColor: Colors.white,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 28,
+                      vertical: 14,
+                    ),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(14),
+                    ),
+                  ),
+                  child: const Text('Back to Home'),
                 ),
-                child: const Text('Go to Home'),
-              ),
-            ],
+              ],
+            ),
           ),
         ),
       ),

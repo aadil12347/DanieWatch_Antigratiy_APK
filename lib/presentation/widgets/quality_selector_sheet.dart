@@ -586,10 +586,11 @@ class _QualitySelectorContentState
                         children: [
                           Text(
                             widget.title,
-                            style: GoogleFonts.lora(
+                            style: GoogleFonts.plusJakartaSans(
                               color: AppColors.textPrimary,
-                              fontSize: 18,
-                              fontWeight: FontWeight.w600,
+                              fontSize: 17,
+                              fontWeight: FontWeight.w700,
+                              letterSpacing: -0.3,
                             ),
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
@@ -838,53 +839,48 @@ class _QualitySelectorContentState
               modalState.onSelectResolution?.call(res);
             },
       child: AnimatedContainer(
-        duration: const Duration(milliseconds: 200),
+        duration: AppMotion.fast,
+        curve: AppMotion.easeOut,
         margin: const EdgeInsets.symmetric(horizontal: 20, vertical: 5),
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 13),
         decoration: BoxDecoration(
           color: isExtracting
-              ? AppColors.primary.withValues(alpha: 0.12)
-              : const Color(0xFF181A22),
-          borderRadius: BorderRadius.circular(14),
+              ? AppColors.primary.withValues(alpha: 0.14)
+              : AppColors.surfaceElevated,
+          borderRadius: BorderRadius.circular(16),
           border: Border.all(
-            color: isExtracting
-                ? AppColors.primary
-                : Colors.white.withValues(alpha: 0.08),
-            width: isExtracting ? 1.5 : 1.0,
+            color: isExtracting ? AppColors.primary : AppColors.rimSubtle,
+            width: isExtracting ? 1.4 : 1.0,
           ),
-          boxShadow: [
-            BoxShadow(
-              color: Colors.black.withValues(alpha: 0.2),
-              blurRadius: 6,
-              offset: const Offset(0, 2),
-            ),
-          ],
         ),
         child: Row(
           children: [
             // Quality (e.g. 480p, 720p, 1080p)
             Text(
               qualityLabel,
-              style: GoogleFonts.outfit(
-                color: isExtracting ? AppColors.primary : Colors.white,
-                fontSize: 16,
+              style: GoogleFonts.plusJakartaSans(
+                color: isExtracting
+                    ? AppColors.primaryOnGlass
+                    : AppColors.textPrimary,
+                fontSize: 15.5,
                 fontWeight: FontWeight.w700,
-                letterSpacing: 0.3,
+                letterSpacing: -0.2,
+                fontFeatures: AppTheme.tabularNums,
               ),
             ),
             const Spacer(),
             // Exact Size Pill
             Container(
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5.5),
               decoration: BoxDecoration(
                 color: isExact
                     ? Colors.white.withValues(alpha: 0.08)
                     : Colors.white.withValues(alpha: 0.04),
-                borderRadius: BorderRadius.circular(10),
+                borderRadius: BorderRadius.circular(999),
                 border: Border.all(
                   color: isExact
-                      ? AppColors.primary.withValues(alpha: 0.35)
-                      : Colors.white.withValues(alpha: 0.06),
+                      ? AppColors.primaryOnGlass.withValues(alpha: 0.35)
+                      : AppColors.rimSubtle,
                   width: 1,
                 ),
               ),
@@ -892,18 +888,24 @@ class _QualitySelectorContentState
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   Icon(
-                    isExact ? Icons.sd_storage_rounded : Icons.data_usage_rounded,
-                    color: isExact ? AppColors.primary : Colors.white38,
+                    isExact
+                        ? Icons.sd_storage_rounded
+                        : Icons.data_usage_rounded,
+                    color: isExact
+                        ? AppColors.primaryOnGlass
+                        : AppColors.textMuted,
                     size: 13,
                   ),
                   const SizedBox(width: 5),
                   Text(
                     displaySize,
-                    style: GoogleFonts.outfit(
-                      color: isExact ? Colors.white : Colors.white60,
-                      fontSize: 12.5,
+                    style: GoogleFonts.inter(
+                      color: isExact
+                          ? AppColors.textPrimary
+                          : AppColors.textSecondary,
+                      fontSize: 12,
                       fontWeight: FontWeight.w700,
-                      letterSpacing: 0.2,
+                      fontFeatures: AppTheme.tabularNums,
                     ),
                   ),
                 ],

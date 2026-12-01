@@ -20,59 +20,65 @@ class EmptyResultsView extends StatelessWidget {
       child: SingleChildScrollView(
         physics: const NeverScrollableScrollPhysics(),
         child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 40),
+          padding: const EdgeInsets.symmetric(horizontal: 36),
           child: Column(
             mainAxisAlignment: MainAxisAlignment.center,
             mainAxisSize: MainAxisSize.min,
             children: [
-              // Subtle Premium Icon
+              // Concentric Optical Ring Icon Badge
               Container(
-                padding: const EdgeInsets.all(24),
+                width: 84,
+                height: 84,
                 decoration: BoxDecoration(
-                  color: Colors.white.withValues(alpha: 0.03),
+                  color: AppColors.surfaceElevated,
                   shape: BoxShape.circle,
+                  border: Border.all(color: AppColors.rimSubtle, width: 1),
                 ),
-                child: Icon(
-                  icon,
-                  size: 64,
-                  color: Colors.white.withValues(alpha: 0.15),
+                alignment: Alignment.center,
+                child: Container(
+                  width: 58,
+                  height: 58,
+                  decoration: BoxDecoration(
+                    color: AppColors.primary.withValues(alpha: 0.10),
+                    shape: BoxShape.circle,
+                    border: Border.all(
+                      color: AppColors.primary.withValues(alpha: 0.22),
+                      width: 1,
+                    ),
+                  ),
+                  child: Icon(
+                    icon,
+                    size: 28,
+                    color: AppColors.primaryOnGlass.withValues(alpha: 0.85),
+                  ),
                 ),
               ),
-              const SizedBox(height: 32),
-              
-              // Beautifully Styled Heading
+              const SizedBox(height: 24),
+
+              // Unified Plus Jakarta Sans Display Heading
               Text(
                 title,
                 textAlign: TextAlign.center,
-                style: GoogleFonts.lora(
+                style: GoogleFonts.plusJakartaSans(
                   color: AppColors.textPrimary,
-                  fontSize: 24,
-                  fontWeight: FontWeight.w600,
-                  letterSpacing: -0.5,
+                  fontSize: 20,
+                  fontWeight: FontWeight.w700,
+                  letterSpacing: -0.4,
                 ),
               ),
-              const SizedBox(height: 12),
-              
-              // Short matching sub-message
-              Text(
-                message,
-                textAlign: TextAlign.center,
-                style: GoogleFonts.inter(
-                  color: Colors.white.withValues(alpha: 0.4),
-                  fontSize: 14,
-                  height: 1.6,
-                  letterSpacing: 0.1,
-                ),
-              ),
-              
-              // Minimalist Red Accent Dash
-              const SizedBox(height: 32),
-              Container(
-                width: 24,
-                height: 2,
-                decoration: BoxDecoration(
-                  color: AppColors.primary.withValues(alpha: 0.3),
-                  borderRadius: BorderRadius.circular(1),
+              const SizedBox(height: 8),
+
+              // Supporting Copy
+              ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 300),
+                child: Text(
+                  message,
+                  textAlign: TextAlign.center,
+                  style: GoogleFonts.inter(
+                    color: AppColors.textSecondary,
+                    fontSize: 13.5,
+                    height: 1.55,
+                  ),
                 ),
               ),
             ],
