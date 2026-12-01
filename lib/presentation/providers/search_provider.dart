@@ -1,6 +1,9 @@
 import 'dart:async';
+import 'dart:isolate';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+
 import '../../core/utils/search_utils.dart';
 import '../../domain/models/manifest_item.dart';
 import '../../services/extraction/movie_site_scraper_service.dart';
@@ -111,9 +114,8 @@ class SearchState {
       results: results ?? this.results,
       isSearching: isSearching ?? this.isSearching,
       filters: filters ?? this.filters,
-      navCategory: navCategoryOverride != null
-          ? navCategoryOverride()
-          : navCategory,
+      navCategory:
+          navCategoryOverride != null ? navCategoryOverride() : navCategory,
     );
   }
 }
@@ -122,7 +124,7 @@ class SearchNotifier extends StateNotifier<SearchState> {
   final Ref ref;
   Timer? _debounce;
   int _searchSeq = 0;
-  List<ManifestItem> _unfilteredResults = [];
+  List<ManifestItem> _unfilteredResults = const [];
 
   SearchNotifier(this.ref) : super(const SearchState());
 
@@ -132,7 +134,7 @@ class SearchNotifier extends StateNotifier<SearchState> {
     super.dispose();
   }
 
-  List<ManifestItem> _applyCurrentFilters(List<ManifestItem> rawResults) {
+  List<ManifestItem> _applyCurrentFiltersSync(List<ManifestItem> rawResults) {
     if (!state.filters.hasActiveFilters && state.navCategory == null) {
       return rawResults;
     }
@@ -143,90 +145,156 @@ class SearchNotifier extends StateNotifier<SearchState> {
     );
   }
 
-  void search(String query, {bool immediate = false}) {
-    _debounce?.cancel();
-    final seq = ++_searchSeq;
+  Future<List<ManifestItem>> _applyCurrentFiltersAsync(
+    List<ManifestItem> rawResults,
+  ) async {
+    if (!state.filters.hasActiveFilters && state.navCategory == null) {
+      return rawResults;
+    }
+    if (rawResults.length <= 80) {
+      return _applyCurrentFiltersSync(rawResults);
+    }
+    final snapState = state.copyWith(results: rawResults);
+    final navCat = state.navCategory;
+    return Isolate.run(() => FilterUtils.getFilteredItems(
+          allItems: rawResults,
+          searchState: snapState,
+          enforceCategory: navCat,
+        ));
+  }
 
-    // Instant clear for empty/whitespace query
-    if (query.trim().isEmpty) {
-      _unfilteredResults = [];
-      state = state.copyWith(
-        query: '',
-        results: [],
-        isSearching: false,
-      );
-      return;
+  Future<void> _executeSearchInternal(
+    String query,
+    int seq, {
+    required bool showLoadingIndicator,
+  }) async {
+    if (!mounted || seq != _searchSeq) return;
+
+    if (showLoadingIndicator) {
+      state = state.copyWith(isSearching: true);
     }
 
-    state = state.copyWith(query: query);
+    try {
+      final trimmed = query.trim();
+      final localMap = ref.read(localManifestMapProvider);
+      final liveResults = await MovieSiteScraperService.instance.searchBothSites(
+        trimmed,
+        localMap: localMap,
+      );
 
-    Future<void> executeSearch() async {
       if (!mounted || seq != _searchSeq) return;
 
-      state = state.copyWith(isSearching: true);
-
-      try {
-        final localMap = ref.read(localManifestMapProvider);
-        // Live search across both Vegamovies and Rogmovies sorted by query relevance
-        final liveResults =
-            await MovieSiteScraperService.instance.searchBothSites(
-          query.trim(),
-          localMap: localMap,
+      if (liveResults.isNotEmpty) {
+        _unfilteredResults = liveResults;
+        final filtered = await _applyCurrentFiltersAsync(liveResults);
+        if (!mounted || seq != _searchSeq) return;
+        state = state.copyWith(
+          results: filtered,
+          isSearching: false,
         );
+        return;
+      }
 
-        if (!mounted || seq != _searchSeq) return;
+      // Fallback: local index search offloaded to Isolate.run (never blocks UI on 20k items)
+      final sortedItems = await ref.read(sortedManifestItemsProvider.future);
+      if (!mounted || seq != _searchSeq) return;
 
-        if (liveResults.isNotEmpty) {
-          _unfilteredResults = liveResults;
-          state = state.copyWith(
-            results: _applyCurrentFilters(liveResults),
-            isSearching: false,
-          );
-          return;
-        }
-
-        // Fallback: local index search if live search had 0 hits or offline
-        final sortedItems = await ref.read(sortedManifestItemsProvider.future);
-        if (!mounted || seq != _searchSeq) return;
-
-        final q = query.trim().toLowerCase();
-        final matched = sortedItems.where((item) {
+      final matched = await Isolate.run(() {
+        final q = trimmed.toLowerCase();
+        final hits = sortedItems.where((item) {
           final titleMatch = item.title.toLowerCase().contains(q);
           final overviewMatch =
               item.overview?.toLowerCase().contains(q) ?? false;
           return titleMatch || overviewMatch;
         }).toList();
 
-        // Sort fallback matched items by query relevance as well
-        matched.sort((a, b) {
-          final scoreA = MovieSiteScraperService.instance
-              .computeRelevanceScore(a.title, query);
-          final scoreB = MovieSiteScraperService.instance
-              .computeRelevanceScore(b.title, query);
+        final scores = <int, int>{
+          for (final item in hits)
+            item.id: MovieSiteScraperService.computeRelevanceScoreStatic(
+              item.title,
+              trimmed,
+            ),
+        };
+
+        hits.sort((a, b) {
+          final scoreA = scores[a.id] ?? 0;
+          final scoreB = scores[b.id] ?? 0;
           if (scoreA != scoreB) return scoreB.compareTo(scoreA);
           return (b.releaseYear ?? 0).compareTo(a.releaseYear ?? 0);
         });
+        return List<ManifestItem>.unmodifiable(hits);
+      });
 
-        if (mounted && seq == _searchSeq) {
-          _unfilteredResults = matched;
-          state = state.copyWith(
-            results: _applyCurrentFilters(matched),
-            isSearching: false,
-          );
-        }
-      } catch (e) {
-        if (mounted && seq == _searchSeq) {
-          state = state.copyWith(results: [], isSearching: false);
-        }
+      if (!mounted || seq != _searchSeq) return;
+      final filtered = await _applyCurrentFiltersAsync(matched);
+      if (mounted && seq == _searchSeq) {
+        _unfilteredResults = matched;
+        state = state.copyWith(
+          results: filtered,
+          isSearching: false,
+        );
       }
+    } catch (_) {
+      if (mounted && seq == _searchSeq) {
+        state = state.copyWith(
+          results: showLoadingIndicator ? const [] : state.results,
+          isSearching: false,
+        );
+      }
+    }
+  }
+
+  void search(String query, {bool immediate = false}) {
+    _debounce?.cancel();
+    final seq = ++_searchSeq;
+
+    if (query.trim().isEmpty) {
+      _unfilteredResults = const [];
+      if (state.query.isNotEmpty ||
+          state.results.isNotEmpty ||
+          state.isSearching) {
+        state = state.copyWith(
+          query: '',
+          results: const [],
+          isSearching: false,
+        );
+      }
+      return;
+    }
+
+    if (state.query != query) {
+      state = state.copyWith(query: query);
     }
 
     if (immediate) {
-      executeSearch();
+      unawaited(_executeSearchInternal(
+        query,
+        seq,
+        showLoadingIndicator: true,
+      ));
     } else {
-      // Responsive 400ms debounce instead of sluggish 1500ms
-      _debounce = Timer(const Duration(milliseconds: 400), executeSearch);
+      _debounce = Timer(const Duration(milliseconds: 400), () {
+        unawaited(_executeSearchInternal(
+          query,
+          seq,
+          showLoadingIndicator: true,
+        ));
+      });
     }
+  }
+
+  /// Non-blocking refresh for pull-to-refresh on SearchScreen: awaits fresh
+  /// results while keeping current search results visible (no shimmer flash).
+  Future<void> refreshSearch() async {
+    final q = state.query.trim();
+    if (q.isEmpty) return;
+    _debounce?.cancel();
+    final seq = ++_searchSeq;
+    await _executeSearchInternal(
+      q,
+      seq,
+      showLoadingIndicator: state.results.isEmpty,
+    );
   }
 
   void updateFilters(SearchFilters newFilters) {
@@ -236,7 +304,7 @@ class SearchNotifier extends StateNotifier<SearchState> {
     if (state.query.trim().isNotEmpty) {
       if (_unfilteredResults.isNotEmpty) {
         state = state.copyWith(
-          results: _applyCurrentFilters(_unfilteredResults),
+          results: _applyCurrentFiltersSync(_unfilteredResults),
         );
       } else {
         search(state.query, immediate: true);
@@ -246,6 +314,9 @@ class SearchNotifier extends StateNotifier<SearchState> {
 
   void setNavCategory(String? category) {
     if (category == null || category == 'Explore' || category == 'Search') {
+      if (state.filters == const SearchFilters() && state.navCategory == null) {
+        return;
+      }
       state = state.copyWith(
         filters: const SearchFilters(),
         navCategoryOverride: () => null,
@@ -277,8 +348,12 @@ class SearchNotifier extends StateNotifier<SearchState> {
         'Pakistani': 'Pakistani',
       };
       final filterCat = categoryMap[category] ?? category;
+      final nextFilters = SearchFilters(categories: {filterCat});
+      if (state.filters == nextFilters && state.navCategory == filterCat) {
+        return;
+      }
       state = state.copyWith(
-        filters: SearchFilters(categories: {filterCat}),
+        filters: nextFilters,
         navCategoryOverride: () => filterCat,
       );
     }
@@ -286,7 +361,7 @@ class SearchNotifier extends StateNotifier<SearchState> {
     if (state.query.trim().isNotEmpty) {
       if (_unfilteredResults.isNotEmpty) {
         state = state.copyWith(
-          results: _applyCurrentFilters(_unfilteredResults),
+          results: _applyCurrentFiltersSync(_unfilteredResults),
         );
       } else if (category == 'Search') {
         search(state.query, immediate: true);
@@ -301,14 +376,14 @@ class SearchNotifier extends StateNotifier<SearchState> {
   void clear() {
     _debounce?.cancel();
     _searchSeq++;
-    _unfilteredResults = [];
+    _unfilteredResults = const [];
     state = const SearchState();
   }
 
   void clearAll() {
     _debounce?.cancel();
     _searchSeq++;
-    _unfilteredResults = [];
+    _unfilteredResults = const [];
     state = const SearchState(
       query: '',
       results: [],
@@ -322,6 +397,9 @@ class SearchNotifier extends StateNotifier<SearchState> {
   void setLocalQuery(String query) {
     _debounce?.cancel();
     _searchSeq++;
+    if (state.query == query && !state.isSearching && state.results.isEmpty) {
+      return;
+    }
     state = state.copyWith(
       query: query,
       results: const [],
@@ -335,22 +413,31 @@ class SearchNotifier extends StateNotifier<SearchState> {
     state = state.copyWith(query: query);
 
     if (query.trim().isEmpty) {
-      _unfilteredResults = [];
-      state = state.copyWith(results: [], isSearching: false);
+      _unfilteredResults = const [];
+      state = state.copyWith(results: const [], isSearching: false);
       return;
     }
 
-    _debounce = Timer(const Duration(milliseconds: 250), () {
+    _debounce = Timer(const Duration(milliseconds: 250), () async {
       if (!mounted || seq != _searchSeq) return;
       state = state.copyWith(isSearching: true);
 
       final q = query.trim().toLowerCase();
-      final results =
-          items.where((item) => item.title.toLowerCase().contains(q)).toList();
+      final results = items.length > 100
+          ? await Isolate.run(() => items
+              .where((item) => item.title.toLowerCase().contains(q))
+              .toList())
+          : items
+              .where((item) => item.title.toLowerCase().contains(q))
+              .toList();
+      if (!mounted || seq != _searchSeq) return;
+
       _unfilteredResults = results;
+      final filtered = await _applyCurrentFiltersAsync(results);
+      if (!mounted || seq != _searchSeq) return;
 
       state = state.copyWith(
-        results: _applyCurrentFilters(results),
+        results: filtered,
         isSearching: false,
       );
     });

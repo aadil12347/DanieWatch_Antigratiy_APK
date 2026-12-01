@@ -1,23 +1,23 @@
+import 'package:daniewatch_app/core/theme/app_theme.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
-import 'package:shimmer/shimmer.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
-import 'package:daniewatch_app/core/theme/app_theme.dart';
 import '../../../core/utils/responsive.dart';
-import '../../../domain/models/manifest_item.dart';
 import '../../../core/utils/search_utils.dart';
+import '../../../domain/models/manifest_item.dart';
+import '../../../services/extraction/movie_site_scraper_service.dart';
 import '../../providers/manifest_provider.dart';
+import '../../providers/scroll_provider.dart';
 import '../../providers/search_provider.dart';
-import '../../widgets/movie_card.dart';
 import '../../widgets/category_header.dart';
 import '../../widgets/empty_results_view.dart';
-import '../../widgets/top_navbar.dart';
+import '../../widgets/movie_card.dart';
 import '../../widgets/page_drawer_scrubber.dart';
-import '../../../services/extraction/movie_site_scraper_service.dart';
-import '../../providers/scroll_provider.dart';
+import '../../widgets/shimmer_loading.dart';
+import '../../widgets/top_navbar.dart';
 
 class SearchScreen extends ConsumerStatefulWidget {
   const SearchScreen({super.key});
@@ -36,13 +36,10 @@ class _SearchScreenState extends ConsumerState<SearchScreen>
 
   late TabController _tabController;
 
-  /// Tracks whether we are programmatically changing tabs (to avoid circular updates)
   bool _isProgrammatic = false;
-
-  /// Tracks the last tab index we synced to filters, to avoid redundant updates
   int _lastSyncedTabIndex = 0;
+  bool _hasSearchText = false;
 
-  /// Persisted recent searches (up to 6)
   List<String> _recentSearches = [];
 
   @override
@@ -57,23 +54,21 @@ class _SearchScreenState extends ConsumerState<SearchScreen>
       length: TopNavbar.items.length,
       vsync: this,
       initialIndex: 0,
-      animationDuration: const Duration(milliseconds: 300), // Smooth red line slide
+      animationDuration: const Duration(milliseconds: 300),
     );
 
-    // Sync tab changes → update search provider filters & rebuild header
     _tabController.addListener(_onTabChanged);
 
     final currentQuery = ref.read(searchProvider('explore')).query;
     if (currentQuery.isNotEmpty) {
       _searchController.text = currentQuery;
+      _hasSearchText = currentQuery.trim().isNotEmpty;
     }
     _searchFocus.addListener(_onFocusChange);
 
-    // Register outer scroll controller for scroll-to-top (Explore = bottom nav index 1)
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       _scrollManager.register(1, _outerScrollController);
-      // Handle initial sync from external navigation (e.g. Home "See All")
       _syncTabToFiltersOnce();
     });
   }
@@ -134,7 +129,6 @@ class _SearchScreenState extends ConsumerState<SearchScreen>
     } catch (_) {}
   }
 
-  /// One-time sync on init for external filter changes (e.g. Home "See All")
   void _syncTabToFiltersOnce() {
     final searchState = ref.read(searchProvider('explore'));
     final cats = searchState.filters.categories;
@@ -172,14 +166,13 @@ class _SearchScreenState extends ConsumerState<SearchScreen>
         _syncFiltersToTab(newIndex);
       }
     } else {
-      // User tapped a tab header; if switching between Search (0) and category tabs (>0), update header once
-      if ((newIndex == 0 && _lastSyncedTabIndex != 0) || (newIndex != 0 && _lastSyncedTabIndex == 0)) {
+      if ((newIndex == 0 && _lastSyncedTabIndex != 0) ||
+          (newIndex != 0 && _lastSyncedTabIndex == 0)) {
         if (mounted) setState(() {});
       }
     }
   }
 
-  /// Update search provider filters based on the currently active tab
   void _syncFiltersToTab(int index) {
     final label = TopNavbar.items[index];
     ref.read(searchProvider('explore').notifier).setNavCategory(label);
@@ -205,7 +198,8 @@ class _SearchScreenState extends ConsumerState<SearchScreen>
   }
 
   void _onSearchChanged(String query, {bool immediate = false}) {
-    if (query.trim().isNotEmpty && _tabController.index != 0) {
+    final nextHasText = query.trim().isNotEmpty;
+    if (nextHasText && _tabController.index != 0) {
       _isProgrammatic = true;
       _tabController.animateTo(0);
       _lastSyncedTabIndex = 0;
@@ -213,12 +207,18 @@ class _SearchScreenState extends ConsumerState<SearchScreen>
         _isProgrammatic = false;
       });
     }
-    ref.read(searchProvider('explore').notifier).search(query, immediate: immediate);
+    if (nextHasText != _hasSearchText && mounted) {
+      setState(() {
+        _hasSearchText = nextHasText;
+      });
+    }
+    ref
+        .read(searchProvider('explore').notifier)
+        .search(query, immediate: immediate);
   }
 
   Widget _buildDedicatedSearchBar(Responsive r) {
     final isActive = _searchFocus.hasFocus;
-    final hasText = _searchController.text.isNotEmpty;
 
     return Container(
       margin: const EdgeInsets.fromLTRB(16, 6, 16, 10),
@@ -289,71 +289,73 @@ class _SearchScreenState extends ConsumerState<SearchScreen>
                     _onSearchChanged(val, immediate: true);
                     _searchFocus.unfocus();
                   },
-                  onChanged: (val) {
-                    _onSearchChanged(val);
-                    if (mounted) setState(() {});
-                  },
+                  onChanged: _onSearchChanged,
                 ),
               ),
-              if (hasText)
-                GestureDetector(
-                  onTap: () {
-                    _searchController.clear();
-                    _onSearchChanged('', immediate: true);
-                    if (mounted) setState(() {});
-                  },
-                  behavior: HitTestBehavior.opaque,
-                  child: Container(
-                    margin: const EdgeInsets.only(right: 2),
-                    width: 34,
-                    height: 34,
-                    decoration: BoxDecoration(
-                      color: Colors.white.withValues(alpha: 0.08),
-                      shape: BoxShape.circle,
-                      border: Border.all(color: AppColors.rimSubtle),
-                    ),
-                    child: const Icon(
-                      Icons.close_rounded,
-                      color: AppColors.textPrimary,
-                      size: 16,
-                    ),
-                  ),
-                )
-              else
-                GestureDetector(
-                  onTap: () {
-                    final q = _searchController.text.trim();
-                    if (q.isNotEmpty) {
-                      _saveRecentSearch(q);
-                      _onSearchChanged(q, immediate: true);
-                      _searchFocus.unfocus();
-                    }
-                  },
-                  behavior: HitTestBehavior.opaque,
-                  child: Container(
-                    margin: const EdgeInsets.only(right: 2),
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 15,
-                      vertical: 9,
-                    ),
-                    decoration: BoxDecoration(
-                      gradient: const LinearGradient(
-                        begin: Alignment.topLeft,
-                        end: Alignment.bottomRight,
-                        colors: [Color(0xFFFF3846), AppColors.primary],
+              // Scoped trailing icon listener so typing never rebuilds TabBarView
+              ValueListenableBuilder<TextEditingValue>(
+                valueListenable: _searchController,
+                builder: (context, value, _) {
+                  if (value.text.isNotEmpty) {
+                    return GestureDetector(
+                      onTap: () {
+                        _searchController.clear();
+                        _onSearchChanged('', immediate: true);
+                      },
+                      behavior: HitTestBehavior.opaque,
+                      child: Container(
+                        margin: const EdgeInsets.only(right: 2),
+                        width: 34,
+                        height: 34,
+                        decoration: BoxDecoration(
+                          color: Colors.white.withValues(alpha: 0.08),
+                          shape: BoxShape.circle,
+                          border: Border.all(color: AppColors.rimSubtle),
+                        ),
+                        child: const Icon(
+                          Icons.close_rounded,
+                          color: AppColors.textPrimary,
+                          size: 16,
+                        ),
                       ),
-                      borderRadius: BorderRadius.circular(999),
-                      border: Border.all(
-                        color: Colors.white.withValues(alpha: 0.22),
+                    );
+                  }
+                  return GestureDetector(
+                    onTap: () {
+                      final q = _searchController.text.trim();
+                      if (q.isNotEmpty) {
+                        _saveRecentSearch(q);
+                        _onSearchChanged(q, immediate: true);
+                        _searchFocus.unfocus();
+                      }
+                    },
+                    behavior: HitTestBehavior.opaque,
+                    child: Container(
+                      margin: const EdgeInsets.only(right: 2),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 15,
+                        vertical: 9,
+                      ),
+                      decoration: BoxDecoration(
+                        gradient: const LinearGradient(
+                          begin: Alignment.topLeft,
+                          end: Alignment.bottomRight,
+                          colors: [Color(0xFFFF3846), AppColors.primary],
+                        ),
+                        borderRadius: BorderRadius.circular(999),
+                        border: Border.all(
+                          color: Colors.white.withValues(alpha: 0.22),
+                        ),
+                      ),
+                      child: const Icon(
+                        Icons.search_rounded,
+                        color: Colors.white,
+                        size: 18,
                       ),
                     ),
-                    child: const Icon(
-                      Icons.search_rounded,
-                      color: Colors.white,
-                      size: 18,
-                    ),
-                  ),
-                ),
+                  );
+                },
+              ),
             ],
           ),
         ),
@@ -365,22 +367,23 @@ class _SearchScreenState extends ConsumerState<SearchScreen>
   Widget build(BuildContext context) {
     final r = Responsive(context);
 
-    // Listen for external filter updates (e.g. from Home See All)
-    ref.listen(searchProvider('explore'), (previous, next) {
-      if (previous?.filters != next.filters) {
-        _syncTabToFiltersOnce();
-      }
-    });
+    ref.listen(
+      searchProvider('explore').select((s) => s.filters),
+      (previous, next) {
+        if (previous != next) {
+          _syncTabToFiltersOnce();
+        }
+      },
+    );
 
     final isSearchTab = _tabController.index == 0;
-    final bool isSearchActive = isSearchTab &&
-        (_searchFocus.hasFocus || _searchController.text.isNotEmpty);
+    final bool isSearchActive =
+        isSearchTab && (_searchFocus.hasFocus || _hasSearchText);
 
     return PopScope(
       canPop: !isSearchActive,
       onPopInvokedWithResult: (didPop, result) {
         if (!didPop && isSearchActive) {
-          // Close search instead of navigating back
           _searchController.clear();
           _onSearchChanged('');
           _searchFocus.unfocus();
@@ -396,7 +399,6 @@ class _SearchScreenState extends ConsumerState<SearchScreen>
               children: [
                 Column(
                   children: [
-                    // Fixed top tab switcher — permanently fixed and always visible regardless of scrolling
                     TopNavbar(
                       tabController: _tabController,
                       onTabReselected: (index) {
@@ -404,38 +406,38 @@ class _SearchScreenState extends ConsumerState<SearchScreen>
                         if (label == 'Search') {
                           final query = _searchController.text.trim();
                           if (query.isNotEmpty) {
-                            ref.read(searchProvider('explore').notifier).search(query, immediate: true);
+                            ref
+                                .read(searchProvider('explore').notifier)
+                                .refreshSearch();
                           } else {
-                            ref.read(paginatedCategoryProvider('explore').notifier).refresh(forceRefresh: true);
+                            ref
+                                .read(paginatedCategoryProvider('explore').notifier)
+                                .refresh(forceRefresh: true);
                           }
                         } else {
                           final slug = categoryLabelToSlug(label);
-                          ref.read(paginatedCategoryProvider(slug).notifier).refresh(forceRefresh: true);
+                          ref
+                              .read(paginatedCategoryProvider(slug).notifier)
+                              .refresh(forceRefresh: true);
                         }
                       },
                     ),
-
-                    // ── Scrollable content: search bar or filter chips and grid ──
                     Expanded(
                       child: NestedScrollView(
                         controller: _outerScrollController,
                         headerSliverBuilder: (context, innerBoxIsScrolled) => [
-                          // Dedicated search bar on Search tab — BELOW the top tab slider!
                           if (isSearchTab)
                             SliverToBoxAdapter(
                               child: _buildDedicatedSearchBar(r),
                             ),
-                          // Filter chips — visible on category tabs AND when an active search query is entered
-                          if (!isSearchTab || _searchController.text.trim().isNotEmpty)
+                          if (!isSearchTab || _hasSearchText)
                             const SliverToBoxAdapter(
                               child: CategoryFilterChips(),
                             ),
-                          // Small gap between navbar area and grid content
                           const SliverToBoxAdapter(
                             child: SizedBox(height: 6),
                           ),
                         ],
-                        // Smooth tab swipe enabled
                         body: TabBarView(
                           controller: _tabController,
                           physics: const BouncingScrollPhysics(
@@ -460,7 +462,7 @@ class _SearchScreenState extends ConsumerState<SearchScreen>
                   ],
                 ),
 
-                // Fast page scrubber on the right edge of SearchScreen (visible on content tabs)
+                // Fast page scrubber watching ONLY currentPage via .select
                 Positioned(
                   right: 0,
                   top: 0,
@@ -468,26 +470,35 @@ class _SearchScreenState extends ConsumerState<SearchScreen>
                   width: 48,
                   child: Consumer(
                     builder: (context, ref, _) {
-                      final isSearchTab = _tabController.index == 0;
-                      if (isSearchTab) return const SizedBox.shrink();
+                      if (_tabController.index == 0) {
+                        return const SizedBox.shrink();
+                      }
 
                       final activeLabel = TopNavbar.items[_tabController.index];
                       final slug = categoryLabelToSlug(activeLabel);
-                      final totalPages = MovieSiteScraperService.instance.getTotalPages(slug);
-                      final pagState = ref.watch(paginatedCategoryProvider(slug)).valueOrNull;
-                      final currentPage = pagState?.currentPage ?? 1;
+                      final totalPages =
+                          MovieSiteScraperService.instance.getTotalPages(slug);
+                      final currentPage = ref.watch(
+                        paginatedCategoryProvider(slug).select(
+                          (asyncVal) => asyncVal.valueOrNull?.currentPage ?? 1,
+                        ),
+                      );
 
                       if (totalPages <= 1) {
                         return const SizedBox.shrink();
                       }
 
-                      return PageDrawerScrubber(
-                        key: ValueKey('scrubber_$slug'),
-                        totalPages: totalPages,
-                        currentPage: currentPage,
-                        onPageSelected: (selectedPage) {
-                          ref.read(paginatedCategoryProvider(slug).notifier).jumpToPage(selectedPage);
-                        },
+                      return RepaintBoundary(
+                        child: PageDrawerScrubber(
+                          key: ValueKey('scrubber_$slug'),
+                          totalPages: totalPages,
+                          currentPage: currentPage,
+                          onPageSelected: (selectedPage) {
+                            ref
+                                .read(paginatedCategoryProvider(slug).notifier)
+                                .jumpToPage(selectedPage);
+                          },
+                        ),
                       );
                     },
                   ),
@@ -501,8 +512,6 @@ class _SearchScreenState extends ConsumerState<SearchScreen>
   }
 }
 
-/// Individual content page for each category tab.
-/// Supports infinite scroll — loads more pages as user scrolls down.
 class _CategoryPage extends ConsumerStatefulWidget {
   final String categoryLabel;
   final TextEditingController searchController;
@@ -533,7 +542,12 @@ class _CategoryPageState extends ConsumerState<_CategoryPage> {
   late final ScrollController _scrollController;
   late final ScrollControllerManager _scrollManager;
 
-  /// The catalog slug for this category tab.
+  // Memoized filter cache to avoid re-running FilterUtils on every scroll frame
+  List<ManifestItem>? _lastRawItemsRef;
+  SearchFilters? _lastFilters;
+  String? _lastNavCat;
+  List<ManifestItem> _cachedFilteredItems = const [];
+
   String get _slug => categoryLabelToSlug(widget.categoryLabel);
 
   @override
@@ -541,12 +555,13 @@ class _CategoryPageState extends ConsumerState<_CategoryPage> {
     super.initState();
     _scrollController = ScrollController();
     _scrollManager = ref.read(scrollProvider);
-    // Trigger lazy load only when this content tab is built (visited).
     if (widget.categoryLabel != 'Search') {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) {
           _scrollManager.register(1, _scrollController);
-          ref.read(paginatedCategoryProvider(_slug).notifier).ensureInitialized();
+          ref
+              .read(paginatedCategoryProvider(_slug).notifier)
+              .ensureInitialized();
         }
       });
     }
@@ -559,52 +574,101 @@ class _CategoryPageState extends ConsumerState<_CategoryPage> {
     super.dispose();
   }
 
-  /// Trigger loading the next page when scroll is near the bottom,
-  /// or previous page when scroll is near the top (e.g. from page 100 -> 99).
   bool _onScrollNotification(ScrollNotification notification) {
     if (notification is ScrollUpdateNotification) {
       final metrics = notification.metrics;
-      // Downward scroll near bottom -> load next page (e.g. 101)
       if (metrics.pixels >= metrics.maxScrollExtent - 600 &&
           notification.scrollDelta != null &&
           notification.scrollDelta! > 0) {
         ref.read(paginatedCategoryProvider(_slug).notifier).loadNextPage();
       }
-      // Upward scroll near top -> load previous page (e.g. 99)
       if (metrics.pixels <= 180 &&
           notification.scrollDelta != null &&
           notification.scrollDelta! < 0) {
         ref.read(paginatedCategoryProvider(_slug).notifier).loadPreviousPage();
       }
-    } else if (notification is OverscrollNotification && notification.overscroll < 0) {
-      // User pulled down past the top -> load previous page
+    } else if (notification is OverscrollNotification &&
+        notification.overscroll < 0) {
       ref.read(paginatedCategoryProvider(_slug).notifier).loadPreviousPage();
     }
     return false;
   }
 
+  List<ManifestItem> _resolveFilteredItems(
+    List<ManifestItem> effectiveItems,
+    SearchState searchState,
+  ) {
+    if (identical(effectiveItems, _lastRawItemsRef) &&
+        _lastFilters == searchState.filters &&
+        _lastNavCat == searchState.navCategory) {
+      return _cachedFilteredItems;
+    }
+
+    String? enforceCategory;
+    const categoryPages = {
+      'Action',
+      'Korean',
+      'K-Drama',
+      'Chinese',
+      'Anime',
+      'Comedy',
+      'Thriller',
+      'Horror',
+      'Sci-Fi',
+      'Romance',
+      'Indian',
+      'Bollywood',
+      'Hollywood',
+      'Punjabi',
+      'Pakistani',
+      'Dual Audio',
+      'Adventure',
+      'Crime',
+      'Drama',
+      'Mystery',
+      'Fantasy',
+      'Animation',
+    };
+    final filterCat = searchState.filters.categories;
+    if (filterCat.isNotEmpty && categoryPages.contains(filterCat.first)) {
+      enforceCategory = filterCat.first;
+    }
+
+    final filtered = FilterUtils.getFilteredItems(
+      allItems: effectiveItems,
+      searchState: searchState,
+      enforceCategory: enforceCategory,
+    );
+    _lastRawItemsRef = effectiveItems;
+    _lastFilters = searchState.filters;
+    _lastNavCat = searchState.navCategory;
+    _cachedFilteredItems = filtered;
+    return filtered;
+  }
+
   @override
   Widget build(BuildContext context) {
-    // ── Dedicated Search Tab Landing & Results ──
     if (widget.categoryLabel == 'Search') {
       final searchState = ref.watch(searchProvider('explore'));
       final hasSearch = searchState.query.trim().isNotEmpty;
 
-      if (searchState.isSearching) {
+      if (searchState.isSearching && searchState.results.isEmpty) {
         return CustomScrollView(
           physics: const AlwaysScrollableScrollPhysics(),
+          cacheExtent: 250,
           slivers: [_buildShimmerGrid()],
         );
       }
 
       if (!hasSearch) {
-        // Landing state: clean empty landing matching save & download empty pages with recent searches
         return RefreshIndicator(
           color: AppColors.primary,
           backgroundColor: AppColors.surface,
           displacement: 20,
           onRefresh: () async {
-            await ref.read(paginatedCategoryProvider('explore').notifier).refresh(forceRefresh: true);
+            await ref
+                .read(paginatedCategoryProvider('explore').notifier)
+                .refresh(forceRefresh: true);
           },
           child: CustomScrollView(
             physics: const AlwaysScrollableScrollPhysics(),
@@ -632,9 +696,8 @@ class _CategoryPageState extends ConsumerState<_CategoryPage> {
           color: AppColors.primary,
           backgroundColor: AppColors.surface,
           displacement: 20,
-          onRefresh: () async {
-            ref.read(searchProvider('explore').notifier).search(searchState.query, immediate: true);
-          },
+          onRefresh: () =>
+              ref.read(searchProvider('explore').notifier).refreshSearch(),
           child: const CustomScrollView(
             physics: AlwaysScrollableScrollPhysics(),
             slivers: [
@@ -651,12 +714,12 @@ class _CategoryPageState extends ConsumerState<_CategoryPage> {
         color: AppColors.primary,
         backgroundColor: AppColors.surface,
         displacement: 20,
-        onRefresh: () async {
-          ref.read(searchProvider('explore').notifier).search(searchState.query, immediate: true);
-        },
+        onRefresh: () =>
+            ref.read(searchProvider('explore').notifier).refreshSearch(),
         child: CustomScrollView(
           key: const PageStorageKey('scroll_search_results'),
           physics: const AlwaysScrollableScrollPhysics(),
+          cacheExtent: 300,
           slivers: [
             _buildResultsGrid(searchState.results),
           ],
@@ -673,26 +736,24 @@ class _CategoryPageState extends ConsumerState<_CategoryPage> {
         final nextVal = next.valueOrNull;
 
         if (nextVal != null && nextVal.items.isNotEmpty) {
-          final justFinishedJump = prevVal != null && prevVal.isJumping && !nextVal.isJumping;
+          final justFinishedJump =
+              prevVal != null && prevVal.isJumping && !nextVal.isJumping;
 
           if (justFinishedJump) {
             if (nextVal.scrollToBottomOnLoad) {
-              // User moved backwards/up to a lower page (e.g. 8 -> 7):
-              // Position at the BOTTOM of the page so they see bottom posts first!
               WidgetsBinding.instance.addPostFrameCallback((_) {
                 if (_scrollController.hasClients) {
-                  _scrollController.jumpTo(_scrollController.position.maxScrollExtent);
-                  // Ensure secondary layout pass also anchors to the bottom
+                  _scrollController
+                      .jumpTo(_scrollController.position.maxScrollExtent);
                   WidgetsBinding.instance.addPostFrameCallback((_) {
                     if (_scrollController.hasClients) {
-                      _scrollController.jumpTo(_scrollController.position.maxScrollExtent);
+                      _scrollController
+                          .jumpTo(_scrollController.position.maxScrollExtent);
                     }
                   });
                 }
               });
             } else {
-              // User moved forwards/down to a higher page (e.g. 1 -> 5):
-              // Position at the TOP of the page!
               WidgetsBinding.instance.addPostFrameCallback((_) {
                 if (_scrollController.hasClients) {
                   _scrollController.jumpTo(0.0);
@@ -704,9 +765,8 @@ class _CategoryPageState extends ConsumerState<_CategoryPage> {
       },
     );
 
-    // Efficiently watch only whether search or custom filters are active on explore
-    // This prevents all 17 kept-alive category tabs from rebuilding when user swipes between tabs
-    final isSearching = ref.watch(searchProvider('explore').select((s) => s.isSearching));
+    final isSearching =
+        ref.watch(searchProvider('explore').select((s) => s.isSearching));
     final hasUserFilters = ref.watch(searchProvider('explore').select((s) {
       final f = s.filters;
       return f.regions.isNotEmpty ||
@@ -714,7 +774,8 @@ class _CategoryPageState extends ConsumerState<_CategoryPage> {
           f.genres.isNotEmpty ||
           f.years.isNotEmpty ||
           f.sortBy != 'Popularity' ||
-          f.categories.any((c) => c != s.navCategory && c != widget.categoryLabel);
+          f.categories
+              .any((c) => c != s.navCategory && c != widget.categoryLabel);
     }));
 
     return paginatedState.when(
@@ -722,6 +783,7 @@ class _CategoryPageState extends ConsumerState<_CategoryPage> {
         return CustomScrollView(
           key: PageStorageKey('scroll_${widget.categoryLabel}'),
           physics: const AlwaysScrollableScrollPhysics(),
+          cacheExtent: 250,
           slivers: [_buildShimmerGrid()],
         );
       },
@@ -731,7 +793,9 @@ class _CategoryPageState extends ConsumerState<_CategoryPage> {
           backgroundColor: AppColors.surface,
           displacement: 20,
           onRefresh: () async {
-            await ref.read(paginatedCategoryProvider(_slug).notifier).refresh(forceRefresh: true);
+            await ref
+                .read(paginatedCategoryProvider(_slug).notifier)
+                .refresh(forceRefresh: true);
           },
           child: CustomScrollView(
             key: PageStorageKey('scroll_${widget.categoryLabel}'),
@@ -744,7 +808,8 @@ class _CategoryPageState extends ConsumerState<_CategoryPage> {
                     child: Text(
                       'Unable to load items: $err\nPull down to retry',
                       textAlign: TextAlign.center,
-                      style: TextStyle(color: Colors.white.withValues(alpha: 0.5)),
+                      style:
+                          TextStyle(color: Colors.white.withValues(alpha: 0.5)),
                     ),
                   ),
                 ),
@@ -759,23 +824,7 @@ class _CategoryPageState extends ConsumerState<_CategoryPage> {
         final List<ManifestItem> itemsToDisplay;
         if (hasUserFilters) {
           final searchState = ref.watch(searchProvider('explore'));
-          String? enforceCategory;
-          const categoryPages = {
-            'Action', 'Korean', 'K-Drama', 'Chinese', 'Anime', 'Comedy',
-            'Thriller', 'Horror', 'Sci-Fi', 'Romance', 'Indian', 'Bollywood',
-            'Hollywood', 'Punjabi', 'Pakistani', 'Dual Audio', 'Adventure',
-            'Crime', 'Drama', 'Mystery', 'Fantasy', 'Animation',
-          };
-          final filterCat = searchState.filters.categories;
-          if (filterCat.isNotEmpty && categoryPages.contains(filterCat.first)) {
-            enforceCategory = filterCat.first;
-          }
-
-          itemsToDisplay = FilterUtils.getFilteredItems(
-            allItems: effectiveItems,
-            searchState: searchState,
-            enforceCategory: enforceCategory,
-          );
+          itemsToDisplay = _resolveFilteredItems(effectiveItems, searchState);
         } else {
           itemsToDisplay = effectiveItems;
         }
@@ -785,7 +834,9 @@ class _CategoryPageState extends ConsumerState<_CategoryPage> {
           backgroundColor: AppColors.surface,
           displacement: 20,
           onRefresh: () async {
-            await ref.read(paginatedCategoryProvider(_slug).notifier).refresh(forceRefresh: true);
+            await ref
+                .read(paginatedCategoryProvider(_slug).notifier)
+                .refresh(forceRefresh: true);
           },
           child: NotificationListener<ScrollNotification>(
             onNotification: _onScrollNotification,
@@ -793,12 +844,11 @@ class _CategoryPageState extends ConsumerState<_CategoryPage> {
               key: PageStorageKey('scroll_${widget.categoryLabel}'),
               controller: _scrollController,
               physics: const AlwaysScrollableScrollPhysics(),
+              cacheExtent: 300,
               slivers: _buildContentSlivers(
                 isSearching,
-                false,
                 hasUserFilters,
                 itemsToDisplay,
-                effectiveItems,
                 pagState,
               ),
             ),
@@ -810,18 +860,14 @@ class _CategoryPageState extends ConsumerState<_CategoryPage> {
 
   List<Widget> _buildContentSlivers(
     bool isSearching,
-    bool hasSearch,
     bool showResults,
     List<ManifestItem> itemsToDisplay,
-    List<ManifestItem> allItems,
     PaginatedCategoryState pagState,
   ) {
-    // Searching shimmer
-    if (isSearching) {
+    if (isSearching && itemsToDisplay.isEmpty) {
       return [_buildShimmerGrid()];
     }
 
-    // Filters or search active but no matching results
     if (showResults && itemsToDisplay.isEmpty) {
       return [
         const SliverFillRemaining(
@@ -831,7 +877,6 @@ class _CategoryPageState extends ConsumerState<_CategoryPage> {
       ];
     }
 
-    // Active search or filter with results → show ONLY filtered items
     if (showResults && itemsToDisplay.isNotEmpty) {
       return [_buildResultsGrid(itemsToDisplay)];
     }
@@ -848,9 +893,7 @@ class _CategoryPageState extends ConsumerState<_CategoryPage> {
       ];
     }
 
-    // No search or filter active → grid of items + loading indicator
     return [
-      // Top loading indicator when user swipes up to load previous page (e.g. from 100 to 99)
       if (pagState.isLoadingPrevious)
         const SliverToBoxAdapter(
           child: Padding(
@@ -867,8 +910,6 @@ class _CategoryPageState extends ConsumerState<_CategoryPage> {
             ),
           ),
         ),
-
-      // Subtle jumping banner when jumping directly to page (retains current posts smoothly)
       if (pagState.isJumping)
         SliverToBoxAdapter(
           child: Container(
@@ -877,7 +918,8 @@ class _CategoryPageState extends ConsumerState<_CategoryPage> {
             decoration: BoxDecoration(
               color: AppColors.primary.withValues(alpha: 0.15),
               borderRadius: BorderRadius.circular(20),
-              border: Border.all(color: AppColors.primary.withValues(alpha: 0.35)),
+              border:
+                  Border.all(color: AppColors.primary.withValues(alpha: 0.35)),
             ),
             child: Row(
               mainAxisSize: MainAxisSize.min,
@@ -886,7 +928,10 @@ class _CategoryPageState extends ConsumerState<_CategoryPage> {
                 const SizedBox(
                   width: 14,
                   height: 14,
-                  child: CircularProgressIndicator(strokeWidth: 2, color: AppColors.primary),
+                  child: CircularProgressIndicator(
+                    strokeWidth: 2,
+                    color: AppColors.primary,
+                  ),
                 ),
                 const SizedBox(width: 10),
                 Text(
@@ -901,10 +946,7 @@ class _CategoryPageState extends ConsumerState<_CategoryPage> {
             ),
           ),
         ),
-
       _buildResultsGrid(itemsToDisplay),
-
-      // Loading indicator for infinite scroll (next page)
       if (pagState.isLoadingMore && !pagState.isJumping)
         const SliverToBoxAdapter(
           child: Padding(
@@ -921,9 +963,10 @@ class _CategoryPageState extends ConsumerState<_CategoryPage> {
             ),
           ),
         ),
-
-      // "No more items" indicator
-      if (!pagState.hasMore && itemsToDisplay.isNotEmpty && !pagState.isLoadingMore && !pagState.isJumping)
+      if (!pagState.hasMore &&
+          itemsToDisplay.isNotEmpty &&
+          !pagState.isLoadingMore &&
+          !pagState.isJumping)
         SliverToBoxAdapter(
           child: Padding(
             padding: const EdgeInsets.only(top: 8, bottom: 24),
@@ -948,7 +991,11 @@ class _CategoryPageState extends ConsumerState<_CategoryPage> {
     final gridSpacing = r.w(28).clamp(16.0, 36.0);
     return SliverPadding(
       padding: EdgeInsets.fromLTRB(
-          gridPad, r.h(4), gridPad, MediaQuery.paddingOf(context).bottom + r.h(100)),
+        gridPad,
+        r.h(4),
+        gridPad,
+        MediaQuery.paddingOf(context).bottom + r.h(100),
+      ),
       sliver: SliverGrid(
         gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
           crossAxisCount: r.gridColumns,
@@ -963,12 +1010,12 @@ class _CategoryPageState extends ConsumerState<_CategoryPage> {
               item: items[idx],
               onTap: () {
                 widget.onSaveRecentSearch(widget.searchController.text);
-                context
-                    .push('/details/${items[idx].mediaType}/${items[idx].id}');
+                context.push('/details/${items[idx].mediaType}/${items[idx].id}');
               },
             );
           },
           childCount: items.length,
+          addAutomaticKeepAlives: false,
         ),
       ),
     );
@@ -978,35 +1025,35 @@ class _CategoryPageState extends ConsumerState<_CategoryPage> {
     final r = Responsive(context);
     final gridPad = r.w(28).clamp(16.0, 40.0);
     final gridSpacing = r.w(28).clamp(16.0, 36.0);
-    return SliverPadding(
-      padding: EdgeInsets.fromLTRB(gridPad, r.h(4), gridPad, r.h(24)),
-      sliver: SliverGrid(
-        gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-          crossAxisCount: r.gridColumns,
-          childAspectRatio: 0.55,
-          crossAxisSpacing: gridSpacing,
-          mainAxisSpacing: gridSpacing,
-        ),
-        delegate: SliverChildBuilderDelegate(
-          (context, index) => Shimmer.fromColors(
-            baseColor: AppColors.surface,
-            highlightColor: AppColors.surfaceElevated.withAlpha(100),
-            child: Container(
-              decoration: BoxDecoration(
-                color: AppColors.surface,
-                borderRadius: BorderRadius.circular(16),
+    // Single shared ShimmerGroup controller instead of 9 per-card controllers!
+    return SliverToBoxAdapter(
+      child: RepaintBoundary(
+        child: Padding(
+          padding: EdgeInsets.fromLTRB(gridPad, r.h(4), gridPad, r.h(24)),
+          child: ShimmerGroup(
+            child: GridView.builder(
+              shrinkWrap: true,
+              physics: const NeverScrollableScrollPhysics(),
+              gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                crossAxisCount: r.gridColumns,
+                childAspectRatio: 0.55,
+                crossAxisSpacing: gridSpacing,
+                mainAxisSpacing: gridSpacing,
+              ),
+              itemCount: 9,
+              itemBuilder: (_, __) => const ShimmerBox(
+                width: double.infinity,
+                height: double.infinity,
+                borderRadius: 16,
               ),
             ),
           ),
-          childCount: 9,
         ),
       ),
     );
   }
 }
 
-/// Clean, elegant landing state when user opens the Search tab with an empty query.
-/// Matches the design of the watchlist (save) and download empty pages.
 class _SearchLandingView extends StatelessWidget {
   final List<String> recentSearches;
   final ValueChanged<String> onTagSelected;
@@ -1031,7 +1078,6 @@ class _SearchLandingView extends StatelessWidget {
             mainAxisAlignment: MainAxisAlignment.center,
             mainAxisSize: MainAxisSize.min,
             children: [
-              // Concentric Optical Ring Icon Badge
               Container(
                 width: 84,
                 height: 84,
@@ -1060,8 +1106,6 @@ class _SearchLandingView extends StatelessWidget {
                 ),
               ),
               const SizedBox(height: 24),
-
-              // Unified Plus Jakarta Sans Display Heading
               Text(
                 'Search Movies & Series',
                 textAlign: TextAlign.center,
@@ -1073,8 +1117,6 @@ class _SearchLandingView extends StatelessWidget {
                 ),
               ),
               const SizedBox(height: 8),
-
-              // Subtitle
               Text(
                 'Search across Vegamovies & Rogmovies in real-time',
                 textAlign: TextAlign.center,
@@ -1084,8 +1126,6 @@ class _SearchLandingView extends StatelessWidget {
                   height: 1.55,
                 ),
               ),
-
-              // Recent Searches: Up to 6 recent searches. If none, show NOTHING!
               if (recentSearches.isNotEmpty) ...[
                 const SizedBox(height: 32),
                 Padding(
@@ -1137,7 +1177,9 @@ class _SearchLandingView extends StatelessWidget {
                             onTap: () => onTagSelected(term),
                             child: Padding(
                               padding: const EdgeInsets.symmetric(
-                                  horizontal: 13, vertical: 7),
+                                horizontal: 13,
+                                vertical: 7,
+                              ),
                               child: Row(
                                 mainAxisSize: MainAxisSize.min,
                                 children: [

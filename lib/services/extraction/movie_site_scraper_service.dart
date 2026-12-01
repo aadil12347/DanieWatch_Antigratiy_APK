@@ -1,15 +1,19 @@
 import 'dart:async';
-import 'dart:convert';
 import 'dart:collection';
+import 'dart:convert';
 import 'dart:developer' as dev;
 import 'dart:io';
+import 'dart:isolate';
+
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart' show rootBundle;
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
-import '../../domain/models/manifest_item.dart';
+
 import '../../data/clients/tmdb_client.dart';
+import '../../data/services/database_sync_service.dart';
+import '../../domain/models/manifest_item.dart';
 import 'dynamic_urls.dart';
 
 class ScrapedSiteCard {
@@ -51,7 +55,8 @@ class MovieSiteScraperService {
     maxRedirects: 5,
   ));
 
-  static const String edgeWorkerUrl = String.fromEnvironment('EDGE_WORKER_URL', defaultValue: '');
+  static const String edgeWorkerUrl =
+      String.fromEnvironment('EDGE_WORKER_URL', defaultValue: '');
   static const String _legacyDiskCacheKeyHome = 'daniewatch_scraped_home_v1';
   static const String _legacyDiskCacheKeyCategories = 'daniewatch_scraped_cats_v1';
   static const String _homeCacheFileName = 'scraped_home_v2.json';
@@ -64,15 +69,70 @@ class MovieSiteScraperService {
   static const int _maxPostImdbCacheSize = 500;
   static const int _maxCategoryPageCacheSize = 60;
 
+  // Pre-compiled regular expressions (avoids repeated compilation on low-end CPUs)
+  static final RegExp _excludedShowPatterns = RegExp(
+    r'roadies|bigg?\s*boss|dance\s*master|hustle|top\s*1\s*%|top\s*1\s*percent|sa\s*re\s*ga\s*ma|sare\s*gama|best\s*dancer|beat\s*dancer|khatron\s*ke\s*khiladi|got\s*latent|kapil\s*show|reality|tv-show|rise\s*and\s*fall|family\s*full\s*house|indian\s*idol|splitsvilla|super\s*singer|masterchef|voice\s*of\s*india|jhalak\s*dikhhla\s*jaa|nach\s*baliye|comedy\s*circus|laughter\s*challenge|fear\s*factor|lock\s*upp|temptation\s*island|talent\s*hunt|competition',
+    caseSensitive: false,
+  );
+  static final RegExp _ampNumRegex = RegExp(r'&#038;', caseSensitive: false);
+  static final RegExp _ampNamedRegex = RegExp(r'&amp;', caseSensitive: false);
+  static final RegExp _ndashEntityRegex = RegExp(r'&#8211;', caseSensitive: false);
+  static final RegExp _rsquoEntityRegex = RegExp(r'&#8217;', caseSensitive: false);
+  static final RegExp _quotEntityRegex = RegExp(r'&quot;', caseSensitive: false);
+  static final RegExp _htmlTagRegex = RegExp(r'<[^>]+>');
+  static final RegExp _multiSpaceRegex = RegExp(r'\s+');
+  static final RegExp _scriptBlockRegex =
+      RegExp(r'<script[\s\S]*?<\/script>', caseSensitive: false);
+  static final RegExp _styleBlockRegex =
+      RegExp(r'<style[\s\S]*?<\/style>', caseSensitive: false);
+  static final RegExp _cardBlockRegex = RegExp(
+    r'<div class="poster-card"[^>]*>([\s\S]*?)(?=<div class="poster-card"|<\/section>|<\/main>|<nav class="pagination"|$)',
+    caseSensitive: false,
+  );
+  static final RegExp _cardUrlRegex = RegExp(
+    r'<meta itemprop="url" content="([^"]+)"|href="([^"]+)"',
+    caseSensitive: false,
+  );
+  static final RegExp _cardImgRegex = RegExp(
+    r'<img[^>]+(?:src|data-src)="([^"]+)"',
+    caseSensitive: false,
+  );
+  static final RegExp _cardAltRegex = RegExp(r'alt="([^"]+)"', caseSensitive: false);
+  static final RegExp _cardTitleTagRegex = RegExp(
+    r'class="poster-title"[^>]*>([\s\S]*?)<\/(?:p|div|h\d)>',
+    caseSensitive: false,
+  );
+  static final RegExp _cardRateRegex = RegExp(
+    r'itemprop="ratingValue" content="([^"]+)"|imdb-score[^>]*>[^\d]*(\d+\.?\d*)',
+    caseSensitive: false,
+  );
+  static final RegExp _cardTimeRegex =
+      RegExp(r'<time[^>]*datetime="([^"]+)"', caseSensitive: false);
+  static final RegExp _imdbLinkRegex =
+      RegExp(r'imdb\.com/title/(tt\d+)', caseSensitive: false);
+  static final RegExp _imdbBlockRegex =
+      RegExp(r'imdb[\s\S]{1,100}?(tt\d{6,10})', caseSensitive: false);
+  static final RegExp _imdbTtRegex = RegExp(r'\b(tt\d{6,10})\b', caseSensitive: false);
+  static final RegExp _downloadPrefixRegex = RegExp(r'^download\s+');
+  static final RegExp _nonAlnumSplitRegex = RegExp(r'[^a-z0-9]+');
+  static final RegExp _nonAlnumStripRegex = RegExp(r'[^a-z0-9]');
+  static final RegExp _seriesHintRegex = RegExp(
+    r'season|\bs\d+\b|series|k-drama|episode|tv-show',
+    caseSensitive: false,
+  );
+
   // Trailing debounce timer so rapid category refreshes coalesce without dropping the final state
   Timer? _saveDebounceTimer;
 
   bool _isDiskCacheLoaded = false;
   bool get isDiskCacheLoaded => _isDiskCacheLoaded;
+  Future<void>? _loadingDiskCacheFuture;
+  String? _supportDirPath;
+
   DateTime? _lastHomeFetchTime;
   DateTime? _lastCategoryFetchTime;
+
   /// Callback invoked when background refresh completes with fresh data.
-  /// Set by the provider layer to trigger UI rebuilds.
   void Function()? onHomeRefreshed;
   void Function()? onCategoriesRefreshed;
 
@@ -94,21 +154,63 @@ class MovieSiteScraperService {
 
   Map<String, ManifestItem>? _titleIndexMap;
   int _lastIndexedMapLength = 0;
+  Future<Map<String, ManifestItem>>? _buildingTitleIndexFuture;
 
-  Map<String, ManifestItem> _getTitleIndex(Map<String, ManifestItem> localMap) {
+  /// Returns an already-built title index immediately if available (including
+  /// the off-thread index from [DatabaseSyncService]), avoiding 20,000 regex runs
+  /// on the UI isolate.
+  Map<String, ManifestItem> _getTitleIndexSync(Map<String, ManifestItem>? localMap) {
+    final dbIndex = DatabaseSyncService.instance.cachedTitleIndex;
+    if (dbIndex != null && dbIndex.isNotEmpty) {
+      return dbIndex;
+    }
+    if (localMap == null || localMap.isEmpty) {
+      return const {};
+    }
     if (_titleIndexMap != null && _lastIndexedMapLength == localMap.length) {
       return _titleIndexMap!;
     }
-    final index = <String, ManifestItem>{};
-    for (final item in localMap.values) {
-      final clean = item.cleanTitle.toLowerCase().trim();
-      if (clean.isNotEmpty) {
-        index[clean] = item;
-      }
+    // Kick off background build if not yet built; return empty for sync caller
+    unawaited(_getTitleIndexAsync(localMap));
+    return _titleIndexMap ?? const {};
+  }
+
+  Future<Map<String, ManifestItem>> _getTitleIndexAsync(
+    Map<String, ManifestItem>? localMap,
+  ) async {
+    final dbIndex = DatabaseSyncService.instance.cachedTitleIndex;
+    if (dbIndex != null && dbIndex.isNotEmpty) {
+      return dbIndex;
     }
-    _lastIndexedMapLength = localMap.length;
-    _titleIndexMap = index;
-    return index;
+    if (localMap == null || localMap.isEmpty) {
+      return const {};
+    }
+    if (_titleIndexMap != null && _lastIndexedMapLength == localMap.length) {
+      return _titleIndexMap!;
+    }
+    if (_buildingTitleIndexFuture != null) {
+      return _buildingTitleIndexFuture!;
+    }
+    final itemsSnapshot = localMap.values.toList(growable: false);
+    final expectedLen = localMap.length;
+    final future = Isolate.run(() {
+      final index = <String, ManifestItem>{};
+      for (final item in itemsSnapshot) {
+        final clean = item.cleanTitle.toLowerCase().trim();
+        if (clean.isNotEmpty) {
+          index[clean] = item;
+        }
+      }
+      return Map<String, ManifestItem>.unmodifiable(index);
+    }).then((built) {
+      _titleIndexMap = built;
+      _lastIndexedMapLength = expectedLen;
+      return built;
+    }).whenComplete(() {
+      _buildingTitleIndexFuture = null;
+    });
+    _buildingTitleIndexFuture = future;
+    return future;
   }
 
   // Cache in-memory for live session
@@ -159,13 +261,11 @@ class MovieSiteScraperService {
     'pakistani': 20,
   };
 
-  /// Returns total pagination pages for a category tab (defaults to verified baseline)
   int getTotalPages(String categorySlug) {
     final key = categorySlug.toLowerCase().trim();
     return _categoryTotalPages[key] ?? 100;
   }
 
-  /// Dynamically clamps or updates total pages for a category when an boundary is detected
   void updateCategoryTotalPages(String categorySlug, int maxPages) {
     final key = categorySlug.toLowerCase().trim();
     if (maxPages > 0) {
@@ -174,7 +274,7 @@ class MovieSiteScraperService {
     }
   }
 
-  /// Live fetches total page counts from Typesense instantly on app startup
+  /// Live fetches total page counts from Typesense in background without blocking UI.
   Future<void> fetchLiveTotalPages() async {
     try {
       final results = await Future.wait([
@@ -201,39 +301,45 @@ class MovieSiteScraperService {
             .catchError((_) => null),
       ]);
 
-      if (results[0] != null && results[0]!.isNotEmpty) {
-        final data = jsonDecode(results[0]!) as Map<String, dynamic>;
-        final found = (data['found'] as num?)?.toInt() ?? 0;
-        if (found > 0) {
-          final pages = (found / 18).ceil();
-          _categoryTotalPages['dual-audio'] = pages;
-          _categoryTotalPages['dualaudio'] = pages;
-          _categoryTotalPages['all'] = pages;
-          _categoryTotalPages['explore'] = pages;
-          _categoryTotalPages['search'] = pages;
-          dev.log('[MovieSiteScraperService] Live Vega total pages: $pages ($found posts)');
+      final r0 = results[0];
+      final r1 = results[1];
+      final r2 = results[2];
+
+      final counts = await Isolate.run(() {
+        int parseFound(String? raw) {
+          if (raw == null || raw.isEmpty) return 0;
+          try {
+            final data = jsonDecode(raw) as Map<String, dynamic>;
+            return (data['found'] as num?)?.toInt() ?? 0;
+          } catch (_) {
+            return 0;
+          }
         }
+
+        return (parseFound(r0), parseFound(r1), parseFound(r2));
+      });
+
+      if (counts.$1 > 0) {
+        final pages = (counts.$1 / 18).ceil();
+        _categoryTotalPages['dual-audio'] = pages;
+        _categoryTotalPages['dualaudio'] = pages;
+        _categoryTotalPages['all'] = pages;
+        _categoryTotalPages['explore'] = pages;
+        _categoryTotalPages['search'] = pages;
+        dev.log('[MovieSiteScraperService] Live Vega total pages: $pages (${counts.$1} posts)');
       }
 
-      if (results[1] != null && results[1]!.isNotEmpty) {
-        final data = jsonDecode(results[1]!) as Map<String, dynamic>;
-        final found = (data['found'] as num?)?.toInt() ?? 0;
-        if (found > 0) {
-          final pages = (found / 20).ceil();
-          _categoryTotalPages['indian'] = pages;
-          _categoryTotalPages['bollywood'] = pages;
-          dev.log('[MovieSiteScraperService] Live Rog total pages: $pages ($found posts)');
-        }
+      if (counts.$2 > 0) {
+        final pages = (counts.$2 / 20).ceil();
+        _categoryTotalPages['indian'] = pages;
+        _categoryTotalPages['bollywood'] = pages;
+        dev.log('[MovieSiteScraperService] Live Rog total pages: $pages (${counts.$2} posts)');
       }
 
-      if (results[2] != null && results[2]!.isNotEmpty) {
-        final data = jsonDecode(results[2]!) as Map<String, dynamic>;
-        final found = (data['found'] as num?)?.toInt() ?? 0;
-        if (found > 0) {
-          final pages = (found / 15).ceil();
-          _categoryTotalPages['chinese'] = pages;
-          dev.log('[MovieSiteScraperService] Live Chinese total pages: $pages ($found posts)');
-        }
+      if (counts.$3 > 0) {
+        final pages = (counts.$3 / 15).ceil();
+        _categoryTotalPages['chinese'] = pages;
+        dev.log('[MovieSiteScraperService] Live Chinese total pages: $pages (${counts.$3} posts)');
       }
     } catch (e) {
       dev.log('[MovieSiteScraperService] Error live fetching total pages: $e');
@@ -257,42 +363,20 @@ class MovieSiteScraperService {
     }
   }
 
-  /// Fetches IMDb ID from a post's detail page (e.g., https://vegamovies.gallery/...)
+  /// Fetches IMDb ID from a post's detail page off the main isolate.
   Future<String?> fetchImdbIdFromPostUrl(String postUrl) async {
     if (postUrl.isEmpty) return null;
-    if (_postImdbCache.containsKey(postUrl)) {
-      return _postImdbCache[postUrl];
-    }
+    final cached = _postImdbCache[postUrl];
+    if (cached != null) return cached;
 
     try {
       final html = await fetchHtml(postUrl);
       if (html == null || html.isEmpty) return null;
 
-      // 1. Direct IMDb link: imdb.com/title/(tt\d+)
-      final imdbLinkRegex = RegExp(r'imdb\.com/title/(tt\d+)', caseSensitive: false);
-      final linkMatch = imdbLinkRegex.firstMatch(html);
-      if (linkMatch != null) {
-        final id = linkMatch.group(1)!;
-        _postImdbCache[postUrl] = id;
-        return id;
-      }
-
-      // 2. Look for tt ID near "imdb" or "rating"
-      final imdbBlockRegex = RegExp(r'imdb[\s\S]{1,100}?(tt\d{6,10})', caseSensitive: false);
-      final blockMatch = imdbBlockRegex.firstMatch(html);
-      if (blockMatch != null) {
-        final id = blockMatch.group(1)!;
-        _postImdbCache[postUrl] = id;
-        return id;
-      }
-
-      // 3. Fallback: Any tt\d{6,10} pattern in HTML
-      final ttRegex = RegExp(r'\b(tt\d{6,10})\b', caseSensitive: false);
-      final ttMatch = ttRegex.firstMatch(html);
-      if (ttMatch != null) {
-        final id = ttMatch.group(1)!;
-        _postImdbCache[postUrl] = id;
-        return id;
+      final extracted = await Isolate.run(() => _extractImdbIdIsolate(html));
+      if (extracted != null && extracted.isNotEmpty) {
+        _postImdbCache[postUrl] = extracted;
+        return extracted;
       }
     } catch (e) {
       dev.log('[MovieSiteScraperService] Failed to extract IMDb from $postUrl: $e');
@@ -300,143 +384,139 @@ class MovieSiteScraperService {
     return null;
   }
 
+  static String? _extractImdbIdIsolate(String html) {
+    final linkMatch = _imdbLinkRegex.firstMatch(html);
+    if (linkMatch != null) return linkMatch.group(1);
+
+    final blockMatch = _imdbBlockRegex.firstMatch(html);
+    if (blockMatch != null) return blockMatch.group(1);
+
+    final ttMatch = _imdbTtRegex.firstMatch(html);
+    if (ttMatch != null) return ttMatch.group(1);
+
+    return null;
+  }
+
   Map<String, ManifestItem> get itemMap => _itemMap;
-  bool get hasMemoryCache => _cachedTop10Indian != null && _cachedTop10HindiDub != null;
+  bool get hasMemoryCache =>
+      _cachedTop10Indian != null && _cachedTop10HindiDub != null;
   List<ManifestItem>? get cachedTop10Indian => _cachedTop10Indian;
   List<ManifestItem>? get cachedTop10HindiDub => _cachedTop10HindiDub;
   List<ManifestItem>? get cachedCarousel => _cachedCarousel;
   List<ManifestItem>? getCachedCategory(String key) =>
       _categoryPageCache['${key.toLowerCase().trim()}_page_1'];
 
-  static final RegExp _excludedShowPatterns = RegExp(
-    r'roadies|bigg?\s*boss|dance\s*master|hustle|top\s*1\s*%|top\s*1\s*percent|sa\s*re\s*ga\s*ma|sare\s*gama|best\s*dancer|beat\s*dancer|khatron\s*ke\s*khiladi|got\s*latent|kapil\s*show|reality|tv-show|rise\s*and\s*fall|family\s*full\s*house|indian\s*idol|splitsvilla|super\s*singer|masterchef|voice\s*of\s*india|jhalak\s*dikhhla\s*jaa|nach\s*baliye|comedy\s*circus|laughter\s*challenge|fear\s*factor|lock\s*upp|temptation\s*island|talent\s*hunt|competition',
-    caseSensitive: false,
-  );
-
-  static bool isExcludedShow(String title) {
-    return _excludedShowPatterns.hasMatch(title);
-  }
-
+  static bool isExcludedShow(String title) => _excludedShowPatterns.hasMatch(title);
   static bool isExcludedIndianShow(String title) => isExcludedShow(title);
 
-  Future<Directory> _cacheDir() => getApplicationSupportDirectory();
-
-  Future<String?> _readCacheFile(String fileName) async {
-    try {
-      final dir = await _cacheDir();
-      final f = File('${dir.path}/$fileName');
-      if (await f.exists()) {
-        final raw = await f.readAsString();
-        if (raw.isNotEmpty && raw != '{}') return raw;
-      }
-    } catch (_) {}
-    return null;
+  Future<String> _resolveSupportDirPath() async {
+    final existing = _supportDirPath;
+    if (existing != null) return existing;
+    final dir = await getApplicationSupportDirectory();
+    _supportDirPath = dir.path;
+    return dir.path;
   }
 
-  Future<void> _writeCacheFileAtomic(String fileName, String content) async {
-    try {
-      final dir = await _cacheDir();
-      final tmp = File('${dir.path}/$fileName.tmp');
-      final dest = File('${dir.path}/$fileName');
-      await tmp.writeAsString(content, flush: true);
-      try {
-        await tmp.rename(dest.path);
-      } catch (_) {
-        await tmp.copy(dest.path);
-        if (await tmp.exists()) await tmp.delete();
-      }
-    } catch (e) {
-      dev.log('[MovieSiteScraperService] Error writing $fileName: $e');
-    }
+  /// Deduplicated disk cache loader — concurrent callers share the single isolate run.
+  Future<void> loadDiskCache() {
+    if (_isDiskCacheLoaded) return Future.value();
+    if (_loadingDiskCacheFuture != null) return _loadingDiskCacheFuture!;
+    _loadingDiskCacheFuture = _doLoadDiskCache().whenComplete(() {
+      _loadingDiskCacheFuture = null;
+    });
+    return _loadingDiskCacheFuture!;
   }
 
-  /// Loads cached home sections from local disk into memory.
-  /// Falls back to bundled `assets/base_home.json` on fresh launch or cache clear.
-  Future<void> loadDiskCache() async {
+  Future<void> _doLoadDiskCache() async {
     if (_isDiskCacheLoaded) return;
     try {
-      String? rawHome = await _readCacheFile(_homeCacheFileName);
-      String? rawCats = await _readCacheFile(_catsCacheFileName);
+      final dirPath = await _resolveSupportDirPath();
+      final homePath = '$dirPath/$_homeCacheFileName';
+      final catsPath = '$dirPath/$_catsCacheFileName';
 
-      // One-time migration from legacy SharedPreferences keys if v2 files don't exist yet
-      if (rawHome == null || rawCats == null) {
+      final existsCheck = await Future.wait([
+        File(homePath).exists(),
+        File(catsPath).exists(),
+      ]);
+      bool hasHomeFile = existsCheck[0];
+      bool hasCatsFile = existsCheck[1];
+
+      String? legacyHome;
+      String? legacyCats;
+
+      if (!hasHomeFile || !hasCatsFile) {
         try {
           final prefs = await SharedPreferences.getInstance();
-          final legacyHome = prefs.getString(_legacyDiskCacheKeyHome);
-          final legacyCats = prefs.getString(_legacyDiskCacheKeyCategories);
-          if (rawHome == null && legacyHome != null && legacyHome.isNotEmpty) {
-            rawHome = legacyHome;
-            unawaited(_writeCacheFileAtomic(_homeCacheFileName, legacyHome));
-          }
-          if (rawCats == null && legacyCats != null && legacyCats.isNotEmpty) {
-            rawCats = legacyCats;
-            unawaited(_writeCacheFileAtomic(_catsCacheFileName, legacyCats));
-          }
+          legacyHome = prefs.getString(_legacyDiskCacheKeyHome);
+          legacyCats = prefs.getString(_legacyDiskCacheKeyCategories);
           if (legacyHome != null) unawaited(prefs.remove(_legacyDiskCacheKeyHome));
           if (legacyCats != null) unawaited(prefs.remove(_legacyDiskCacheKeyCategories));
         } catch (_) {}
       }
 
       String? baseAsset;
-      if (rawHome == null || rawHome.isEmpty || rawHome == '{}' ||
-          rawCats == null || rawCats.isEmpty || rawCats == '{}') {
+      final needHomeFallback = !hasHomeFile && (legacyHome == null || legacyHome.isEmpty);
+      final needCatsFallback = !hasCatsFile && (legacyCats == null || legacyCats.isEmpty);
+      if (needHomeFallback || needCatsFallback) {
         try {
-          dev.log('[MovieSiteScraperService] Disk cache empty — reading bundled assets/base_home.json');
           baseAsset = await rootBundle.loadString('assets/base_home.json');
         } catch (e) {
           dev.log('[MovieSiteScraperService] ⚠️ Error loading bundled base_home.json: $e');
         }
       }
 
-      // Parse JSON in a real background isolate to avoid blocking the UI thread
-      var parsed = await compute(_parseDiskCacheIsolate, {
-        'home': rawHome,
-        'cats': rawCats,
-        'asset': baseAsset,
-      });
+      // Read files, decode JSON, construct models, and persist seed files in ONE isolate pass
+      final parsed = await Isolate.run(() => _loadAndParseDiskCacheIsolate(
+            homePath: homePath,
+            catsPath: catsPath,
+            legacyHome: legacyHome,
+            legacyCats: legacyCats,
+            baseAsset: baseAsset,
+          ));
 
-      // Persist base data to app support files asynchronously if populated by isolate
-      if (parsed['saveHome'] != null) {
-        unawaited(_writeCacheFileAtomic(_homeCacheFileName, parsed['saveHome'] as String));
-      }
-      if (parsed['saveCats'] != null) {
-        unawaited(_writeCacheFileAtomic(_catsCacheFileName, parsed['saveCats'] as String));
-      }
-
-      await Future<void>.delayed(Duration.zero); // Yield to UI
-
-      // Apply parsed results to in-memory caches (fast, just pointer copies)
-      if (parsed['top10Indian'] != null) {
-        _cachedTop10Indian = parsed['top10Indian'] as List<ManifestItem>;
+      if (parsed.top10Indian != null) {
+        _cachedTop10Indian = parsed.top10Indian;
         for (final item in _cachedTop10Indian!) {
           _itemMap[item.id.toString()] = item;
+          if (item.postUrl != null && item.postUrl!.isNotEmpty) {
+            _postUrlMap[item.id.toString()] = item.postUrl!;
+          }
         }
       }
-      if (parsed['top10HindiDub'] != null) {
-        _cachedTop10HindiDub = parsed['top10HindiDub'] as List<ManifestItem>;
+      if (parsed.top10HindiDub != null) {
+        _cachedTop10HindiDub = parsed.top10HindiDub;
         for (final item in _cachedTop10HindiDub!) {
           _itemMap[item.id.toString()] = item;
+          if (item.postUrl != null && item.postUrl!.isNotEmpty) {
+            _postUrlMap[item.id.toString()] = item.postUrl!;
+          }
         }
       }
-      if (parsed['carousel'] != null) {
-        _cachedCarousel = parsed['carousel'] as List<ManifestItem>;
+      if (parsed.carousel != null) {
+        _cachedCarousel = parsed.carousel;
         for (final item in _cachedCarousel!) {
           _itemMap[item.id.toString()] = item;
+          if (item.postUrl != null && item.postUrl!.isNotEmpty) {
+            _postUrlMap[item.id.toString()] = item.postUrl!;
+          }
         }
       }
-      if (parsed['categories'] != null) {
-        final cats = parsed['categories'] as Map<String, List<ManifestItem>>;
-        for (final entry in cats.entries) {
+      if (parsed.categories != null) {
+        for (final entry in parsed.categories!.entries) {
           _categoryPageCache['${entry.key}_page_1'] = entry.value;
           for (final item in entry.value) {
             _itemMap[item.id.toString()] = item;
+            if (item.postUrl != null && item.postUrl!.isNotEmpty) {
+              _postUrlMap[item.id.toString()] = item.postUrl!;
+            }
           }
         }
       }
 
-      // Ensure explore & search tabs have initial data
-      _categoryPageCache['search_page_1'] ??= _categoryPageCache['all_page_1'] ?? _categoryPageCache['dual-audio_page_1'] ?? [];
-      _categoryPageCache['explore_page_1'] ??= _categoryPageCache['all_page_1'] ?? _categoryPageCache['dual-audio_page_1'] ?? [];
+      _categoryPageCache['search_page_1'] ??=
+          _categoryPageCache['all_page_1'] ?? _categoryPageCache['dual-audio_page_1'] ?? [];
+      _categoryPageCache['explore_page_1'] ??=
+          _categoryPageCache['all_page_1'] ?? _categoryPageCache['dual-audio_page_1'] ?? [];
 
       _isDiskCacheLoaded = true;
       dev.log('[MovieSiteScraperService] Loaded disk cache (instant base)');
@@ -451,10 +531,10 @@ class MovieSiteScraperService {
     final cacheKey = '${key}_page_$page';
     final items = _categoryPageCache[cacheKey];
     if (items != null && items.isNotEmpty) return items;
-    // Fallback: if page 1, check alias keys
     if (page == 1) {
       if (key == 'search' || key == 'explore') {
-        return _categoryPageCache['all_page_1'] ?? _categoryPageCache['dual-audio_page_1'];
+        return _categoryPageCache['all_page_1'] ??
+            _categoryPageCache['dual-audio_page_1'];
       }
       if (key == 'indian') {
         return _categoryPageCache['bollywood_page_1'];
@@ -469,44 +549,79 @@ class MovieSiteScraperService {
     return null;
   }
 
-  /// Loads an individual category's base JSON on demand from assets/categories/`<slug>`.json
-  /// or SharedPreferences. Parses in background isolate, caches in memory, and returns.
+  /// Batch-loads multiple category JSON files in a SINGLE isolate call,
+  /// preventing 9 sequential isolate spawns during cold start.
+  Future<Map<String, List<ManifestItem>>> loadCategoriesDiskCacheBatch(
+    List<String> categorySlugs,
+  ) async {
+    final result = <String, List<ManifestItem>>{};
+    final missingRaw = <String, String>{};
+
+    SharedPreferences? prefs;
+    for (final rawSlug in categorySlugs) {
+      final key = rawSlug.toLowerCase().trim();
+      final existing = _categoryPageCache['${key}_page_1'];
+      if (existing != null && existing.isNotEmpty) {
+        result[key] = existing;
+        continue;
+      }
+
+      try {
+        prefs ??= await SharedPreferences.getInstance();
+        String? raw = prefs.getString('daniewatch_cat_${key}_v1');
+        if (raw == null || raw.isEmpty) {
+          try {
+            raw = await rootBundle.loadString('assets/categories/$key.json');
+          } catch (_) {
+            if (key == 'k-drama') {
+              try {
+                raw = await rootBundle.loadString('assets/categories/korean.json');
+              } catch (_) {}
+            } else if (key == 'indian') {
+              try {
+                raw = await rootBundle.loadString('assets/categories/bollywood.json');
+              } catch (_) {}
+            }
+          }
+        }
+        if (raw != null && raw.isNotEmpty) {
+          missingRaw[key] = raw;
+        }
+      } catch (_) {}
+    }
+
+    if (missingRaw.isNotEmpty) {
+      final parsedBatch = await Isolate.run(() {
+        final out = <String, List<ManifestItem>>{};
+        for (final entry in missingRaw.entries) {
+          final parsed = _parseSingleCategoryIsolate(entry.value);
+          if (parsed.isNotEmpty) {
+            out[entry.key] = parsed;
+          }
+        }
+        return out;
+      });
+
+      for (final entry in parsedBatch.entries) {
+        _categoryPageCache['${entry.key}_page_1'] = entry.value;
+        for (final it in entry.value) {
+          _itemMap[it.id.toString()] = it;
+          if (it.postUrl != null && it.postUrl!.isNotEmpty) {
+            _postUrlMap[it.id.toString()] = it.postUrl!;
+          }
+        }
+        result[entry.key] = entry.value;
+      }
+    }
+
+    return result;
+  }
+
+  /// Loads an individual category's base JSON on demand.
   Future<List<ManifestItem>> loadCategoryDiskCache(String categoryOrGenre) async {
     final key = categoryOrGenre.toLowerCase().trim();
-    final cacheKey = '${key}_page_1';
-    final existing = _categoryPageCache[cacheKey];
-    if (existing != null && existing.isNotEmpty) return existing;
-
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      String? raw = prefs.getString('daniewatch_cat_${key}_v1');
-      if (raw == null || raw.isEmpty) {
-        try {
-          raw = await rootBundle.loadString('assets/categories/$key.json');
-        } catch (_) {
-          if (key == 'k-drama') {
-            try { raw = await rootBundle.loadString('assets/categories/korean.json'); } catch (_) {}
-          } else if (key == 'indian') {
-            try { raw = await rootBundle.loadString('assets/categories/bollywood.json'); } catch (_) {}
-          }
-        }
-      }
-
-      if (raw != null && raw.isNotEmpty) {
-        final items = await compute(_parseSingleCategoryIsolate, raw);
-        if (items.isNotEmpty) {
-          _categoryPageCache[cacheKey] = items;
-          for (final it in items) {
-            _itemMap[it.id.toString()] = it;
-          }
-          dev.log('[MovieSiteScraperService] ✅ Loaded category $key (${items.length} items from modular JSON)');
-          return items;
-        }
-      }
-    } catch (e) {
-      dev.log('[MovieSiteScraperService] Error loading category $key base JSON: $e');
-    }
-    return [];
+    final batch = await loadCategoriesDiskCacheBatch([key]);
+    return batch[key] ?? const [];
   }
 
   static List<ManifestItem> _parseSingleCategoryIsolate(String rawJson) {
@@ -519,111 +634,175 @@ class MovieSiteScraperService {
         rawList = decoded['items'] as List;
       }
       if (rawList != null) {
-        final list = rawList
-            .map((e) => ManifestItem.fromJson(e as Map<String, dynamic>))
-            .toList();
         final deduped = <ManifestItem>[];
-        final seenIds = <dynamic>{};
+        final seenIds = <int>{};
         final seenTitles = <String>{};
-        for (final item in list) {
-          final cleanTitle = ManifestItem.cleanPostTitle(item.title).toLowerCase().trim();
-          if (seenIds.contains(item.id) || (cleanTitle.isNotEmpty && seenTitles.contains(cleanTitle))) {
+        for (final elem in rawList) {
+          if (elem is! Map<String, dynamic>) continue;
+          final item = ManifestItem.fromJson(elem);
+          final cleanTitle =
+              ManifestItem.cleanPostTitle(item.title).toLowerCase().trim();
+          if (seenIds.contains(item.id) ||
+              (cleanTitle.isNotEmpty && seenTitles.contains(cleanTitle))) {
             continue;
           }
           seenIds.add(item.id);
           if (cleanTitle.isNotEmpty) seenTitles.add(cleanTitle);
           deduped.add(item);
         }
-        return deduped;
+        return List<ManifestItem>.unmodifiable(deduped);
       }
     } catch (_) {}
-    return [];
+    return const [];
   }
 
-  /// Background isolate function for JSON parsing — runs off main thread.
-  static Map<String, dynamic> _parseDiskCacheIsolate(Map<String, String?> raw) {
-    final result = <String, dynamic>{};
+  static void _writeAtomicSync(String filePath, String content) {
+    final tmp = File('$filePath.tmp');
+    tmp.writeAsStringSync(content, flush: true);
+    try {
+      tmp.renameSync(filePath);
+    } catch (_) {
+      tmp.copySync(filePath);
+      if (tmp.existsSync()) tmp.deleteSync();
+    }
+  }
 
-    Map<String, dynamic>? assetData;
-    final rawAsset = raw['asset'];
-    if (rawAsset != null && rawAsset.isNotEmpty) {
+  static _ParsedDiskCache _loadAndParseDiskCacheIsolate({
+    required String homePath,
+    required String catsPath,
+    required String? legacyHome,
+    required String? legacyCats,
+    required String? baseAsset,
+  }) {
+    String? rawHome = legacyHome;
+    if (rawHome == null || rawHome.isEmpty) {
       try {
-        assetData = jsonDecode(rawAsset) as Map<String, dynamic>?;
+        final f = File(homePath);
+        if (f.existsSync()) {
+          final s = f.readAsStringSync();
+          if (s.isNotEmpty && s != '{}') rawHome = s;
+        } else if (legacyHome != null && legacyHome.isNotEmpty) {
+          _writeAtomicSync(homePath, legacyHome);
+        }
+      } catch (_) {}
+    } else {
+      try {
+        _writeAtomicSync(homePath, rawHome);
       } catch (_) {}
     }
 
-    final rawHome = raw['home'];
+    String? rawCats = legacyCats;
+    if (rawCats == null || rawCats.isEmpty) {
+      try {
+        final f = File(catsPath);
+        if (f.existsSync()) {
+          final s = f.readAsStringSync();
+          if (s.isNotEmpty && s != '{}') rawCats = s;
+        }
+      } catch (_) {}
+    } else {
+      try {
+        _writeAtomicSync(catsPath, rawCats);
+      } catch (_) {}
+    }
+
+    Map<String, dynamic>? assetData;
+    if (baseAsset != null && baseAsset.isNotEmpty) {
+      try {
+        assetData = jsonDecode(baseAsset) as Map<String, dynamic>?;
+      } catch (_) {}
+    }
+
     Map<String, dynamic>? homeData;
     if (rawHome != null && rawHome.isNotEmpty && rawHome != '{}') {
       try {
         homeData = jsonDecode(rawHome) as Map<String, dynamic>?;
       } catch (_) {}
     }
-    if ((homeData == null || homeData.isEmpty) && assetData != null && assetData['home'] is Map) {
+    if ((homeData == null || homeData.isEmpty) &&
+        assetData != null &&
+        assetData['home'] is Map) {
       homeData = assetData['home'] as Map<String, dynamic>;
-      result['saveHome'] = jsonEncode(homeData);
+      try {
+        _writeAtomicSync(homePath, jsonEncode(homeData));
+      } catch (_) {}
     }
+
+    List<ManifestItem>? top10Indian;
+    List<ManifestItem>? top10HindiDub;
+    List<ManifestItem>? carousel;
 
     if (homeData != null) {
       if (homeData['top10Indian'] is List) {
-        result['top10Indian'] = (homeData['top10Indian'] as List)
-            .map((e) => ManifestItem.fromJson(e as Map<String, dynamic>))
-            .toList();
+        top10Indian = List<ManifestItem>.unmodifiable(
+          (homeData['top10Indian'] as List)
+              .map((e) => ManifestItem.fromJson(e as Map<String, dynamic>)),
+        );
       }
       if (homeData['top10HindiDub'] is List) {
-        result['top10HindiDub'] = (homeData['top10HindiDub'] as List)
-            .map((e) => ManifestItem.fromJson(e as Map<String, dynamic>))
-            .toList();
+        top10HindiDub = List<ManifestItem>.unmodifiable(
+          (homeData['top10HindiDub'] as List)
+              .map((e) => ManifestItem.fromJson(e as Map<String, dynamic>)),
+        );
       }
       if (homeData['carousel'] is List) {
-        result['carousel'] = (homeData['carousel'] as List)
-            .map((e) => ManifestItem.fromJson(e as Map<String, dynamic>))
-            .toList();
+        carousel = List<ManifestItem>.unmodifiable(
+          (homeData['carousel'] as List)
+              .map((e) => ManifestItem.fromJson(e as Map<String, dynamic>)),
+        );
       }
     }
 
-    final rawCats = raw['cats'];
     Map<String, dynamic>? catsData;
     if (rawCats != null && rawCats.isNotEmpty && rawCats != '{}') {
       try {
         catsData = jsonDecode(rawCats) as Map<String, dynamic>?;
       } catch (_) {}
     }
-    if ((catsData == null || catsData.isEmpty) && assetData != null && assetData['cats'] is Map) {
+    if ((catsData == null || catsData.isEmpty) &&
+        assetData != null &&
+        assetData['cats'] is Map) {
       catsData = assetData['cats'] as Map<String, dynamic>;
-      result['saveCats'] = jsonEncode(catsData);
+      try {
+        _writeAtomicSync(catsPath, jsonEncode(catsData));
+      } catch (_) {}
     }
 
+    Map<String, List<ManifestItem>>? categories;
     if (catsData != null) {
-      final categories = <String, List<ManifestItem>>{};
+      categories = <String, List<ManifestItem>>{};
       for (final entry in catsData.entries) {
         if (entry.value is List) {
-          final list = (entry.value as List)
-              .map((e) => ManifestItem.fromJson(e as Map<String, dynamic>))
-              .toList();
           final deduped = <ManifestItem>[];
-          final seenIds = <dynamic>{};
+          final seenIds = <int>{};
           final seenTitles = <String>{};
-          for (final item in list) {
-            final cleanTitle = ManifestItem.cleanPostTitle(item.title).toLowerCase().trim();
-            if (seenIds.contains(item.id) || (cleanTitle.isNotEmpty && seenTitles.contains(cleanTitle))) {
+          for (final elem in (entry.value as List)) {
+            if (elem is! Map<String, dynamic>) continue;
+            final item = ManifestItem.fromJson(elem);
+            final cleanTitle =
+                ManifestItem.cleanPostTitle(item.title).toLowerCase().trim();
+            if (seenIds.contains(item.id) ||
+                (cleanTitle.isNotEmpty && seenTitles.contains(cleanTitle))) {
               continue;
             }
             seenIds.add(item.id);
             if (cleanTitle.isNotEmpty) seenTitles.add(cleanTitle);
             deduped.add(item);
           }
-          categories[entry.key] = deduped;
+          categories[entry.key] = List<ManifestItem>.unmodifiable(deduped);
         }
       }
-      result['categories'] = categories;
     }
 
-    return result;
+    return _ParsedDiskCache(
+      top10Indian: top10Indian,
+      top10HindiDub: top10HindiDub,
+      carousel: carousel,
+      categories: categories,
+    );
   }
 
-  /// Saves current scraped items to local disk for 0ms startup on next launch.
-  /// Uses a trailing debounce so rapid category updates coalesce without dropping the final state.
+  /// Saves current scraped items to local disk off the main UI isolate.
   Future<void> saveDiskCache({bool immediate = false}) async {
     _saveDebounceTimer?.cancel();
     if (immediate) {
@@ -637,59 +816,85 @@ class MovieSiteScraperService {
 
   Future<void> _performSaveDiskCache() async {
     try {
-      // Prepare data maps for isolate serialization
-      final homeItems = <String, List<Map<String, dynamic>>>{};
-      if (_cachedTop10Indian != null && _cachedTop10HindiDub != null) {
-        homeItems['top10Indian'] = _cachedTop10Indian!.map((e) => e.toJson()).toList();
-        homeItems['top10HindiDub'] = _cachedTop10HindiDub!.map((e) => e.toJson()).toList();
-        homeItems['carousel'] = (_cachedCarousel ?? _cachedTop10Indian!).map((e) => e.toJson()).toList();
-      }
+      final dirPath = await _resolveSupportDirPath();
+      final homePath = '$dirPath/$_homeCacheFileName';
+      final catsPath = '$dirPath/$_catsCacheFileName';
 
-      final catItems = <String, List<Map<String, dynamic>>>{};
+      final indianSnap = _cachedTop10Indian != null
+          ? List<ManifestItem>.of(_cachedTop10Indian!, growable: false)
+          : null;
+      final hindiSnap = _cachedTop10HindiDub != null
+          ? List<ManifestItem>.of(_cachedTop10HindiDub!, growable: false)
+          : null;
+      final carouselSnap = (_cachedCarousel ?? _cachedTop10Indian) != null
+          ? List<ManifestItem>.of(_cachedCarousel ?? _cachedTop10Indian!, growable: false)
+          : null;
+
+      final catSnaps = <String, List<ManifestItem>>{};
       for (final entry in _categoryPageCache.entries) {
-        if (entry.key.endsWith('_page_1')) {
-          final catName = entry.key.replaceAll('_page_1', '');
-          catItems[catName] = entry.value.map((e) => e.toJson()).toList();
+        if (entry.key.endsWith('_page_1') && entry.value.isNotEmpty) {
+          final catName = entry.key.substring(0, entry.key.length - 7);
+          catSnaps[catName] = List<ManifestItem>.of(entry.value, growable: false);
         }
       }
 
-      // JSON encode in background isolate to avoid blocking UI
-      final encoded = await compute(_encodeDiskCacheIsolate, {
-        'home': homeItems,
-        'cats': catItems,
-      });
-      await Future<void>.delayed(Duration.zero); // Yield to UI
+      // Run .toJson(), jsonEncode(), AND atomic file writes entirely inside Isolate.run
+      await Isolate.run(() {
+        if (indianSnap != null && hindiSnap != null) {
+          final homeData = <String, dynamic>{
+            'top10Indian': indianSnap.map((e) => e.toJson()).toList(),
+            'top10HindiDub': hindiSnap.map((e) => e.toJson()).toList(),
+            'carousel': (carouselSnap ?? indianSnap).map((e) => e.toJson()).toList(),
+            'timestamp': DateTime.now().toIso8601String(),
+          };
+          _writeAtomicSync(homePath, jsonEncode(homeData));
+        }
 
-      if (encoded['home'] != null) {
-        await _writeCacheFileAtomic(_homeCacheFileName, encoded['home']!);
-      }
-      if (encoded['cats'] != null) {
-        await _writeCacheFileAtomic(_catsCacheFileName, encoded['cats']!);
-      }
+        if (catSnaps.isNotEmpty) {
+          final catMap = <String, List<Map<String, dynamic>>>{
+            for (final e in catSnaps.entries)
+              e.key: e.value.map((m) => m.toJson()).toList(),
+          };
+          _writeAtomicSync(catsPath, jsonEncode(catMap));
+        }
+      });
     } catch (e) {
       dev.log('[MovieSiteScraperService] Error saving disk cache: $e');
     }
   }
 
-  /// Background isolate function for JSON encoding — runs off main thread.
-  static Map<String, String?> _encodeDiskCacheIsolate(Map<String, dynamic> data) {
-    final result = <String, String?>{};
+  /// Non-destructive refresh for pull-to-refresh on HomeScreen:
+  /// keeps existing cards visible in memory while fetching fresh homepage lists
+  /// off-thread, then updates caches atomically and queues gentle category refresh.
+  Future<void> refreshHomeForPullToRefresh({
+    Map<String, ManifestItem>? localMap,
+  }) async {
+    _lastHomeFetchTime = null;
+    _lastCategoryFetchTime = null;
+    _lastCategoryRefreshTimes.clear();
 
-    final homeItems = data['home'] as Map<String, List<Map<String, dynamic>>>?;
-    if (homeItems != null && homeItems.isNotEmpty) {
-      final homeData = <String, dynamic>{
-        ...homeItems,
-        'timestamp': DateTime.now().toIso8601String(),
-      };
-      result['home'] = jsonEncode(homeData);
+    try {
+      await fetchHomeTopLists(localMap: localMap, forceRefresh: true);
+    } catch (e) {
+      dev.log('[MovieSiteScraperService] Pull-to-refresh home top lists error: $e');
     }
 
-    final catItems = data['cats'] as Map<String, List<Map<String, dynamic>>>?;
-    if (catItems != null && catItems.isNotEmpty) {
-      result['cats'] = jsonEncode(catItems);
+    // Queue gentle sequential background refresh for category rows so pull-to-refresh
+    // completes immediately without firing 27 simultaneous category HTTP scrapes.
+    const bgCategories = [
+      'korean',
+      'chinese',
+      'anime',
+      'action',
+      'sci-fi',
+      'comedy',
+      'thriller',
+      'horror',
+      'romance',
+    ];
+    for (final slug in bgCategories) {
+      _backgroundRefreshCategory(slug, localMap: localMap);
     }
-
-    return result;
   }
 
   void clearCache() {
@@ -708,15 +913,10 @@ class MovieSiteScraperService {
     _lastHomeFetchTime = null;
     _lastCategoryFetchTime = null;
     _isDiskCacheLoaded = false;
-    _titleIndexMap = null;
-    _lastIndexedMapLength = 0;
   }
 
-  /// Trims unbounded caches to prevent OOM crashes.
-  /// Called periodically after background refreshes and deep pagination.
   void _trimCaches() {
     if (_categoryPageCache.length > _maxCategoryPageCacheSize) {
-      // Evict older non-page-1 entries first so home/tab initial pages remain warm
       final nonPage1Keys = _categoryPageCache.keys
           .where((k) => !k.endsWith('_page_1'))
           .toList();
@@ -731,7 +931,6 @@ class MovieSiteScraperService {
       for (final k in keysToRemove) {
         _itemMap.remove(k);
       }
-      dev.log('[MovieSiteScraperService] Trimmed _itemMap: removed $excess entries');
     }
     if (_postUrlMap.length > _maxPostUrlMapSize) {
       final excess = _postUrlMap.length - _maxPostUrlMapSize;
@@ -739,7 +938,6 @@ class MovieSiteScraperService {
       for (final k in keysToRemove) {
         _postUrlMap.remove(k);
       }
-      dev.log('[MovieSiteScraperService] Trimmed _postUrlMap: removed $excess entries');
     }
     if (_postImdbCache.length > _maxPostImdbCacheSize) {
       final excess = _postImdbCache.length - _maxPostImdbCacheSize;
@@ -747,7 +945,6 @@ class MovieSiteScraperService {
       for (final k in keysToRemove) {
         _postImdbCache.remove(k);
       }
-      dev.log('[MovieSiteScraperService] Trimmed _postImdbCache: removed $excess entries');
     }
     if (_resolvedTmdbIds.length > _maxItemMapSize) {
       final excess = _resolvedTmdbIds.length - _maxItemMapSize;
@@ -759,15 +956,16 @@ class MovieSiteScraperService {
     }
   }
 
-  /// Clears both in-memory AND on-disk caches so next launch fetches fresh.
   Future<void> clearDiskCache() async {
     try {
       _saveDebounceTimer?.cancel();
-      final dir = await _cacheDir();
-      for (final name in [_homeCacheFileName, _catsCacheFileName]) {
-        final f = File('${dir.path}/$name');
-        if (await f.exists()) await f.delete();
-      }
+      final dirPath = await _resolveSupportDirPath();
+      await Isolate.run(() {
+        for (final name in [_homeCacheFileName, _catsCacheFileName]) {
+          final f = File('$dirPath/$name');
+          if (f.existsSync()) f.deleteSync();
+        }
+      });
       final prefs = await SharedPreferences.getInstance();
       await prefs.remove(_legacyDiskCacheKeyHome);
       await prefs.remove(_legacyDiskCacheKeyCategories);
@@ -777,82 +975,43 @@ class MovieSiteScraperService {
     }
   }
 
-  /// Whether the home cache is stale and needs a background refresh.
   bool get isHomeCacheStale {
     if (_lastHomeFetchTime == null) return true;
     return DateTime.now().difference(_lastHomeFetchTime!) > _staleDuration;
   }
 
-  /// Whether category caches are stale.
   bool get isCategoryCacheStale {
     if (_lastCategoryFetchTime == null) return true;
     return DateTime.now().difference(_lastCategoryFetchTime!) > _staleDuration;
   }
 
-  /// Clean post title
   static String cleanTitle(String rawTitle) {
     return rawTitle
-        .replaceAll(RegExp(r'&#038;', caseSensitive: false), '&')
-        .replaceAll(RegExp(r'&amp;', caseSensitive: false), '&')
-        .replaceAll(RegExp(r'&#8211;', caseSensitive: false), '-')
-        .replaceAll(RegExp(r'&#8217;', caseSensitive: false), "'")
-        .replaceAll(RegExp(r'&quot;', caseSensitive: false), '"')
-        .replaceAll(RegExp(r'<[^>]+>'), '')
-        .replaceAll(RegExp(r'\s+'), ' ')
+        .replaceAll(_ampNumRegex, '&')
+        .replaceAll(_ampNamedRegex, '&')
+        .replaceAll(_ndashEntityRegex, '-')
+        .replaceAll(_rsquoEntityRegex, "'")
+        .replaceAll(_quotEntityRegex, '"')
+        .replaceAll(_htmlTagRegex, '')
+        .replaceAll(_multiSpaceRegex, ' ')
         .trim();
   }
 
-  /// Extracts pure title stripped of clutter (e.g. "Slow Horses", "The Punisher").
-  static String extractPureTitle(String raw) {
-    return ManifestItem.cleanPostTitle(raw);
-  }
+  static String extractPureTitle(String raw) => ManifestItem.cleanPostTitle(raw);
 
-  /// Extract poster cards from VegaMovies / RogMovies HTML
+  /// Extract poster cards from VegaMovies / RogMovies HTML (safe in background isolates)
   static List<ScrapedSiteCard> parseCards(String html, String site) {
     final cards = <ScrapedSiteCard>[];
     if (html.isEmpty) return cards;
     final seenUrls = <String>{};
 
-    // Strip inline <script>/<style> blocks first so JS template literals like
-    // `<div class="poster-card"><a href="${doc.permalink}">` are never parsed!
     final cleanedHtml = html
-        .replaceAll(RegExp(r'<script[\s\S]*?<\/script>', caseSensitive: false), '')
-        .replaceAll(RegExp(r'<style[\s\S]*?<\/style>', caseSensitive: false), '');
+        .replaceAll(_scriptBlockRegex, '')
+        .replaceAll(_styleBlockRegex, '');
 
-    // Robust card regex: matches each <div class="poster-card" block cleanly
-    final cardRegex = RegExp(
-      r'<div class="poster-card"[^>]*>([\s\S]*?)(?=<div class="poster-card"|<\/section>|<\/main>|<nav class="pagination"|$)',
-      caseSensitive: false,
-    );
-
-    final urlRegex = RegExp(
-      r'<meta itemprop="url" content="([^"]+)"|href="([^"]+)"',
-      caseSensitive: false,
-    );
-    final imgRegex = RegExp(
-      r'<img[^>]+(?:src|data-src)="([^"]+)"',
-      caseSensitive: false,
-    );
-    final altRegex = RegExp(
-      r'alt="([^"]+)"',
-      caseSensitive: false,
-    );
-    final titleTagRegex = RegExp(
-      r'class="poster-title"[^>]*>([\s\S]*?)<\/(?:p|div|h\d)>',
-      caseSensitive: false,
-    );
-    final rateRegex = RegExp(
-      r'itemprop="ratingValue" content="([^"]+)"|imdb-score[^>]*>[^\d]*(\d+\.?\d*)',
-      caseSensitive: false,
-    );
-    final timeRegex = RegExp(
-      r'<time[^>]*datetime="([^"]+)"',
-      caseSensitive: false,
-    );
-
-    for (final match in cardRegex.allMatches(cleanedHtml)) {
+    for (final match in _cardBlockRegex.allMatches(cleanedHtml)) {
       final block = match.group(1) ?? '';
-      final urlM = urlRegex.firstMatch(block);
+      final urlM = _cardUrlRegex.firstMatch(block);
       final postUrl = (urlM?.group(1) ?? urlM?.group(2))?.trim();
       if (postUrl == null ||
           postUrl.isEmpty ||
@@ -862,15 +1021,15 @@ class MovieSiteScraperService {
         continue;
       }
 
-      final imgM = imgRegex.firstMatch(block);
-      final altM = altRegex.firstMatch(block);
-      final titleTagM = titleTagRegex.firstMatch(block);
-      final rateM = rateRegex.firstMatch(block);
-      final timeM = timeRegex.firstMatch(block);
+      final imgM = _cardImgRegex.firstMatch(block);
+      final altM = _cardAltRegex.firstMatch(block);
+      final titleTagM = _cardTitleTagRegex.firstMatch(block);
+      final rateM = _cardRateRegex.firstMatch(block);
+      final timeM = _cardTimeRegex.firstMatch(block);
 
       String rawTitle = '';
       if (titleTagM != null) {
-        rawTitle = titleTagM.group(1)!.replaceAll(RegExp(r'<[^>]+>'), '').trim();
+        rawTitle = titleTagM.group(1)!.replaceAll(_htmlTagRegex, '').trim();
       }
       if (rawTitle.isEmpty && altM != null) {
         rawTitle = altM.group(1)!;
@@ -913,10 +1072,12 @@ class MovieSiteScraperService {
     return cards;
   }
 
-
-
-  /// Parse Typesense JSON hits from VegaMovies / RogMovies
-  static List<ScrapedSiteCard> parseTsCards(String? jsonStr, String site, String baseUrl) {
+  /// Parse Typesense JSON hits from VegaMovies / RogMovies (safe in background isolates)
+  static List<ScrapedSiteCard> parseTsCards(
+    String? jsonStr,
+    String site,
+    String baseUrl,
+  ) {
     final cards = <ScrapedSiteCard>[];
     if (jsonStr == null || jsonStr.isEmpty) return cards;
     try {
@@ -924,7 +1085,7 @@ class MovieSiteScraperService {
       final hits = data['hits'] as List?;
       if (hits != null) {
         for (final hit in hits) {
-          final doc = hit['document'] as Map<String, dynamic>?;
+          final doc = (hit as Map?)?['document'] as Map<String, dynamic>?;
           if (doc != null) {
             final title = doc['post_title']?.toString() ?? '';
             final permalink = doc['permalink']?.toString() ?? '';
@@ -963,54 +1124,41 @@ class MovieSiteScraperService {
     return cards;
   }
 
-  /// Query Typesense search across Vegamovies and/or Rogmovies
-  Future<List<ScrapedSiteCard>> _fetchTypesenseCards(
+  /// Fetches raw Typesense JSON strings without decoding on the main isolate.
+  Future<(String?, String?)> _fetchTypesenseRawStrings(
     String query, {
     int page = 1,
-    String? site, // 'vegamovies' | 'rogmovies' | null (both)
+    String? site,
   }) async {
     final cleanQ = Uri.encodeComponent(query);
-    final cards = <ScrapedSiteCard>[];
     try {
-      final futures = <Future<String?>>[];
-      if (site == null || site == 'vegamovies') {
-        futures.add(
-          _dio
+      final vegaFuture = (site == null || site == 'vegamovies')
+          ? _dio
               .get<String>(
                 '$vegaBaseUrl/ts-search.php?q=$cleanQ&page=$page',
                 options: Options(responseType: ResponseType.plain),
               )
               .then((r) => r.data)
-              .catchError((_) => null),
-        );
-      } else {
-        futures.add(Future.value(null));
-      }
+              .catchError((_) => null)
+          : Future<String?>.value(null);
 
-      if (site == null || site == 'rogmovies') {
-        futures.add(
-          _dio
+      final rogFuture = (site == null || site == 'rogmovies')
+          ? _dio
               .get<String>(
                 '$rogBaseUrl/ts-search.php?q=$cleanQ&page=$page',
                 options: Options(responseType: ResponseType.plain),
               )
               .then((r) => r.data)
-              .catchError((_) => null),
-        );
-      } else {
-        futures.add(Future.value(null));
-      }
+              .catchError((_) => null)
+          : Future<String?>.value(null);
 
-      final results = await Future.wait(futures);
-      if (results[0] != null) cards.addAll(parseTsCards(results[0], 'vegamovies', vegaBaseUrl));
-      if (results[1] != null) cards.addAll(parseTsCards(results[1], 'rogmovies', rogBaseUrl));
-    } catch (e) {
-      debugPrint('[MovieSiteScraperService] TS fetch error ($query): $e');
+      final results = await Future.wait([vegaFuture, rogFuture]);
+      return (results[0], results[1]);
+    } catch (_) {
+      return (null, null);
     }
-    return cards;
   }
 
-  /// Fetch HTML with direct fetch first (fast, ~400-1200ms)
   static Future<String?> fetchHtml(String url) async {
     try {
       final res = await _dio.get<String>(
@@ -1026,42 +1174,38 @@ class MovieSiteScraperService {
     return null;
   }
 
-  /// Converts a ScrapedSiteCard instantly (0ms) into a ManifestItem using parsed HTML attributes.
-  /// Zero blocking network calls: displays titles and UI immediately, allowing images to load smoothly.
-  ManifestItem createFastManifestItem(
+  /// Pure static ManifestItem builder safe to execute inside background isolates.
+  static ManifestItem _buildManifestItemStatic(
     ScrapedSiteCard card, {
     bool isTrending = false,
     int? trendingRank,
-    Map<String, ManifestItem>? localMap,
+    Map<String, ManifestItem>? titleIndex,
     String? categoryTag,
+    int? currentYear,
   }) {
     String title = card.title;
     if (title.toLowerCase().startsWith('download ')) {
       title = title.substring(9).trim();
     }
 
-    // 1. Instant match in local database index if available (0ms O(1) lookup)
-    if (localMap != null && localMap.isNotEmpty) {
-      final cardClean = ManifestItem.cleanPostTitle(card.title).toLowerCase().trim();
+    if (titleIndex != null && titleIndex.isNotEmpty) {
+      final cardClean =
+          ManifestItem.cleanPostTitle(card.title).toLowerCase().trim();
       if (cardClean.isNotEmpty) {
-        final titleIndex = _getTitleIndex(localMap);
         final item = titleIndex[cardClean];
         if (item != null) {
-          final enriched = item.copyWith(
+          return item.copyWith(
             rawTitle: card.title,
-            posterUrl: card.posterUrl.isNotEmpty ? card.posterUrl : item.posterUrl,
+            posterUrl:
+                card.posterUrl.isNotEmpty ? card.posterUrl : item.posterUrl,
             postUrl: card.postUrl,
             isTrending: isTrending,
             trendingRank: trendingRank,
           );
-          _itemMap[enriched.id.toString()] = enriched;
-          _postUrlMap[enriched.id.toString()] = card.postUrl;
-          return enriched;
         }
       }
     }
 
-    // Parse pure title, year, and mediaType
     final meta = ManifestItem.parsePostTitle(card.title);
     var displayTitle = meta.cleanTitle;
     if (displayTitle.length < 2) {
@@ -1073,7 +1217,7 @@ class MovieSiteScraperService {
       if (card.postUrl.contains('2026')) {
         year = 2026;
       } else {
-        year = card.datePublished?.year ?? DateTime.now().year;
+        year = card.datePublished?.year ?? (currentYear ?? DateTime.now().year);
       }
     }
 
@@ -1085,7 +1229,6 @@ class MovieSiteScraperService {
     final genreIdSet = <int>{};
     String? origLang;
 
-    // Infer from categoryTag if provided
     if (categoryTag != null && categoryTag.isNotEmpty) {
       final tag = categoryTag.toLowerCase().trim();
       if (tag == 'korean' || tag == 'k-drama' || tag == 'kdrama') {
@@ -1119,12 +1262,12 @@ class MovieSiteScraperService {
         countrySet.add('US');
         origLang = 'en';
       } else if (tag != 'all' && tag != 'explore' && tag != 'search') {
-        final capitalized = tag.substring(0, 1).toUpperCase() + tag.substring(1);
+        final capitalized =
+            tag.substring(0, 1).toUpperCase() + tag.substring(1);
         genreSet.add(capitalized);
       }
     }
 
-    // Infer from title text
     final lowerTitle = card.title.toLowerCase();
     if (lowerTitle.contains('hindi')) langSet.add('Hindi');
     if (lowerTitle.contains('english')) langSet.add('English');
@@ -1146,7 +1289,7 @@ class MovieSiteScraperService {
       langSet.addAll(['Dual Audio', 'Hindi']);
     }
 
-    final item = ManifestItem(
+    return ManifestItem(
       id: fastId,
       mediaType: meta.mediaType,
       title: displayTitle,
@@ -1164,27 +1307,52 @@ class MovieSiteScraperService {
       genres: genreSet.toList(),
       genreIds: genreIdSet.toList(),
     );
+  }
 
+  void _registerBuiltItems(Iterable<ManifestItem> items) {
+    for (final item in items) {
+      final key = item.id.toString();
+      _itemMap[key] = item;
+      if (item.postUrl != null && item.postUrl!.isNotEmpty) {
+        _postUrlMap[key] = item.postUrl!;
+      }
+    }
+  }
+
+  /// Public instance builder preserving existing signature.
+  ManifestItem createFastManifestItem(
+    ScrapedSiteCard card, {
+    bool isTrending = false,
+    int? trendingRank,
+    Map<String, ManifestItem>? localMap,
+    String? categoryTag,
+  }) {
+    final titleIndex = _getTitleIndexSync(localMap);
+    final item = _buildManifestItemStatic(
+      card,
+      isTrending: isTrending,
+      trendingRank: trendingRank,
+      titleIndex: titleIndex,
+      categoryTag: categoryTag,
+    );
     _itemMap[item.id.toString()] = item;
     _postUrlMap[item.id.toString()] = card.postUrl;
     return item;
   }
 
-  /// Live fetch Top 10 Indian (2026 releases) and Top 10 Hindi Dub from RogMovies & VegaMovies.
   Future<Map<String, List<ManifestItem>>> fetchHomeTopLists({
     Map<String, ManifestItem>? localMap,
     bool forceRefresh = false,
   }) async {
-    // 0. If in-memory is empty and not force-refreshing, check disk cache first (0ms load)
-    if (!forceRefresh && (_cachedTop10Indian == null || _cachedTop10HindiDub == null)) {
+    if (!forceRefresh &&
+        (_cachedTop10Indian == null || _cachedTop10HindiDub == null)) {
       await loadDiskCache();
     }
 
-    // If we have cached data and this is NOT a forced refresh,
-    // return cache immediately but schedule background refresh if stale
-    if (!forceRefresh && _cachedTop10Indian != null && _cachedTop10HindiDub != null) {
+    if (!forceRefresh &&
+        _cachedTop10Indian != null &&
+        _cachedTop10HindiDub != null) {
       if (isHomeCacheStale) {
-        // Schedule a background refresh — does NOT block the caller
         _backgroundRefreshHome(localMap: localMap);
       }
       return {
@@ -1200,12 +1368,11 @@ class MovieSiteScraperService {
       return _pendingTopLists!;
     }
 
-    // 1. Try Cloudflare Edge Worker if configured
     if (edgeWorkerUrl.isNotEmpty) {
       final workerRes = await _fetchHomeFromWorker(localMap: localMap);
       if (workerRes != null) {
         _lastHomeFetchTime = DateTime.now();
-        saveDiskCache(); // Async save to disk
+        unawaited(saveDiskCache());
         return workerRes;
       }
     }
@@ -1215,19 +1382,15 @@ class MovieSiteScraperService {
     try {
       final res = await future;
       _lastHomeFetchTime = DateTime.now();
-      saveDiskCache(); // Async save to disk
+      unawaited(saveDiskCache());
       return res;
     } finally {
       _pendingTopLists = null;
     }
   }
 
-  /// Non-blocking background refresh for home sections.
-  /// Fetches fresh data from sites, updates caches, saves to disk,
-  /// and notifies the UI to rebuild.
   Future<void>? _backgroundRefreshFuture;
   void _backgroundRefreshHome({Map<String, ManifestItem>? localMap}) {
-    // Prevent duplicate concurrent background refreshes
     if (_backgroundRefreshFuture != null) return;
     _backgroundRefreshFuture = _doBackgroundRefreshHome(localMap: localMap);
     _backgroundRefreshFuture!.whenComplete(() {
@@ -1235,9 +1398,10 @@ class MovieSiteScraperService {
     });
   }
 
-  Future<void> _doBackgroundRefreshHome({Map<String, ManifestItem>? localMap}) async {
+  Future<void> _doBackgroundRefreshHome({
+    Map<String, ManifestItem>? localMap,
+  }) async {
     try {
-      // Gentle initial delay (3s) so startup UI rendering is completely finished
       await Future<void>.delayed(const Duration(seconds: 3));
       dev.log('[MovieSiteScraperService] Background refresh started...');
 
@@ -1247,23 +1411,20 @@ class MovieSiteScraperService {
           _lastHomeFetchTime = DateTime.now();
           await saveDiskCache();
           onHomeRefreshed?.call();
-          dev.log('[MovieSiteScraperService] Background refresh (worker) done — UI notified');
           return;
         }
       }
 
       await _doFetchHomeTopLists(localMap: localMap);
       _lastHomeFetchTime = DateTime.now();
-      _trimCaches(); // Prevent OOM from unbounded growth
+      _trimCaches();
       await saveDiskCache();
       onHomeRefreshed?.call();
-      dev.log('[MovieSiteScraperService] Background refresh (direct) done — UI notified');
     } catch (e) {
       dev.log('[MovieSiteScraperService] Background refresh error: $e');
     }
   }
 
-  /// Fetches pre-parsed home JSON from Cloudflare Edge Worker in ~50-80ms
   Future<Map<String, List<ManifestItem>>?> _fetchHomeFromWorker({
     Map<String, ManifestItem>? localMap,
   }) async {
@@ -1272,31 +1433,40 @@ class MovieSiteScraperService {
         '$edgeWorkerUrl/api/home',
         options: Options(responseType: ResponseType.plain),
       );
-      if (res.statusCode == 200 && res.data != null && res.data!.isNotEmpty) {
-        final data = jsonDecode(res.data!) as Map<String, dynamic>;
-        final carouselRaw = data['carousel'] as List? ?? [];
-        final indianRaw = data['top10Indian'] as List? ?? [];
-        final hindiDubRaw = data['top10HindiDub'] as List? ?? [];
+      final rawBody = res.data;
+      if (res.statusCode == 200 && rawBody != null && rawBody.isNotEmpty) {
+        final parsed = await Isolate.run(() {
+          final data = jsonDecode(rawBody) as Map<String, dynamic>;
+          final carouselRaw = data['carousel'] as List? ?? [];
+          final indianRaw = data['top10Indian'] as List? ?? [];
+          final hindiDubRaw = data['top10HindiDub'] as List? ?? [];
 
-        final carousel = carouselRaw.map((e) => ManifestItem.fromJson(e as Map<String, dynamic>)).toList();
-        final indian = indianRaw.map((e) => ManifestItem.fromJson(e as Map<String, dynamic>)).toList();
-        final hindiDub = hindiDubRaw.map((e) => ManifestItem.fromJson(e as Map<String, dynamic>)).toList();
+          final carousel = List<ManifestItem>.unmodifiable(
+            carouselRaw.map((e) => ManifestItem.fromJson(e as Map<String, dynamic>)),
+          );
+          final indian = List<ManifestItem>.unmodifiable(
+            indianRaw.map((e) => ManifestItem.fromJson(e as Map<String, dynamic>)),
+          );
+          final hindiDub = List<ManifestItem>.unmodifiable(
+            hindiDubRaw.map((e) => ManifestItem.fromJson(e as Map<String, dynamic>)),
+          );
+          return (carousel, indian, hindiDub);
+        });
 
-        _cachedCarousel = carousel;
-        _cachedTop10Indian = indian;
-        _cachedTop10HindiDub = hindiDub;
+        _cachedCarousel = parsed.$1;
+        _cachedTop10Indian = parsed.$2;
+        _cachedTop10HindiDub = parsed.$3;
 
-        for (final item in [...carousel, ...indian, ...hindiDub]) {
-          _itemMap[item.id.toString()] = item;
-        }
+        _registerBuiltItems(parsed.$1);
+        _registerBuiltItems(parsed.$2);
+        _registerBuiltItems(parsed.$3);
 
-        dev.log('[MovieSiteScraperService] Loaded from Cloudflare Worker in <80ms');
         return {
-          'carousel': carousel,
-          'top10Indian': indian,
-          'top10HindiDub': hindiDub,
-          'top5': carousel,
-          'top10': hindiDub,
+          'carousel': parsed.$1,
+          'top10Indian': parsed.$2,
+          'top10HindiDub': parsed.$3,
+          'top5': parsed.$1,
+          'top10': parsed.$3,
         };
       }
     } catch (e) {
@@ -1305,7 +1475,6 @@ class MovieSiteScraperService {
     return null;
   }
 
-  /// Fetches pre-parsed category items from Cloudflare Edge Worker in ~50-80ms
   Future<List<ManifestItem>?> _fetchCategoryFromWorker(
     String categoryOrGenre, {
     int page = 1,
@@ -1317,27 +1486,36 @@ class MovieSiteScraperService {
         '$edgeWorkerUrl/api/category?name=$key&page=$page',
         options: Options(responseType: ResponseType.plain),
       );
-      if (res.statusCode == 200 && res.data != null && res.data!.isNotEmpty) {
-        final data = jsonDecode(res.data!) as Map<String, dynamic>;
-        final itemsRaw = data['items'] as List? ?? [];
-        final items = <ManifestItem>[];
-        for (final c in itemsRaw) {
-          final card = ScrapedSiteCard(
-            site: c['site'] as String? ?? 'vegamovies',
-            postUrl: c['postUrl'] as String? ?? '',
-            posterUrl: c['posterUrl'] as String? ?? '',
-            title: c['title'] as String? ?? '',
-            rating: (c['rating'] as num?)?.toDouble() ?? 7.2,
-          );
-          if (card.postUrl.isNotEmpty) {
-            final item = createFastManifestItem(card, localMap: localMap);
-            items.add(item);
+      final rawBody = res.data;
+      if (res.statusCode == 200 && rawBody != null && rawBody.isNotEmpty) {
+        final titleIndex = await _getTitleIndexAsync(localMap);
+        final items = await Isolate.run(() {
+          final data = jsonDecode(rawBody) as Map<String, dynamic>;
+          final itemsRaw = data['items'] as List? ?? [];
+          final out = <ManifestItem>[];
+          for (final c in itemsRaw) {
+            if (c is! Map) continue;
+            final card = ScrapedSiteCard(
+              site: c['site'] as String? ?? 'vegamovies',
+              postUrl: c['postUrl'] as String? ?? '',
+              posterUrl: c['posterUrl'] as String? ?? '',
+              title: c['title'] as String? ?? '',
+              rating: (c['rating'] as num?)?.toDouble() ?? 7.2,
+            );
+            if (card.postUrl.isNotEmpty) {
+              out.add(_buildManifestItemStatic(
+                card,
+                titleIndex: titleIndex,
+                categoryTag: key,
+              ));
+            }
           }
-        }
+          return List<ManifestItem>.unmodifiable(out);
+        });
+
         if (items.isNotEmpty) {
-          final cacheKey = '${key}_page_$page';
-          _categoryPageCache[cacheKey] = items;
-          dev.log('[MovieSiteScraperService] Worker loaded category $key page $page (${items.length} items)');
+          _categoryPageCache['${key}_page_$page'] = items;
+          _registerBuiltItems(items);
           return items;
         }
       }
@@ -1352,7 +1530,6 @@ class MovieSiteScraperService {
   }) async {
     dev.log('[MovieSiteScraperService] Live fetching Rog 2026, Vega & Rog homepages...');
 
-    // Fetch RogMovies 2026 (p1 & p2), VegaMovies homepage, and RogMovies homepage in parallel
     final results = await Future.wait([
       fetchHtml('$rogBaseUrl/movies-by-year/2026/'),
       fetchHtml('$rogBaseUrl/movies-by-year/2026/page/2/'),
@@ -1365,21 +1542,78 @@ class MovieSiteScraperService {
     final vegaHtml = results[2] ?? '';
     final rogHtml = results[3] ?? '';
 
-    // Direct parsing — compute() has 500ms+ isolate spawn overhead in debug mode
-    // parseCards processes ~20 cards in ~10-50ms, not worth isolate cost
+    final titleIndex = await _getTitleIndexAsync(localMap);
+
+    // Offload all HTML regex parsing, deduping, and ManifestItem construction to Isolate.run
+    var isolateRes = await Isolate.run(() => _parseHomeTopListsIsolate(
+          rog2026Html1: rog2026Html1,
+          rog2026Html2: rog2026Html2,
+          vegaHtml: vegaHtml,
+          vegaPage2Html: null,
+          rogHtml: rogHtml,
+          titleIndex: titleIndex,
+        ));
+
+    // Only fetch Vega page 2 if page 1 yielded fewer than 10 Hindi Dub items
+    if (isolateRes.top10HindiDubItems.length < 10) {
+      final vegaPage2Html = await fetchHtml('$vegaBaseUrl/page/2/');
+      if (vegaPage2Html != null && vegaPage2Html.isNotEmpty) {
+        isolateRes = await Isolate.run(() => _parseHomeTopListsIsolate(
+              rog2026Html1: rog2026Html1,
+              rog2026Html2: rog2026Html2,
+              vegaHtml: vegaHtml,
+              vegaPage2Html: vegaPage2Html,
+              rogHtml: rogHtml,
+              titleIndex: titleIndex,
+            ));
+      }
+    }
+
+    _registerBuiltItems(isolateRes.top10IndianItems);
+    _registerBuiltItems(isolateRes.top10HindiDubItems);
+
+    if (isolateRes.top10IndianItems.isNotEmpty || _cachedTop10Indian == null) {
+      _cachedTop10Indian = isolateRes.top10IndianItems;
+    }
+    if (isolateRes.top10HindiDubItems.isNotEmpty || _cachedTop10HindiDub == null) {
+      _cachedTop10HindiDub = isolateRes.top10HindiDubItems;
+    }
+
+    final effectiveIndian = _cachedTop10Indian ?? isolateRes.top10IndianItems;
+    final effectiveHindiDub =
+        _cachedTop10HindiDub ?? isolateRes.top10HindiDubItems;
+    final effectiveCarousel = _cachedCarousel ?? effectiveIndian;
+
+    if (isolateRes.carouselCards.isNotEmpty) {
+      _enrichCarouselInBackground(isolateRes.carouselCards, localMap: localMap);
+    }
+
+    return {
+      'carousel': effectiveCarousel,
+      'top10Indian': effectiveIndian,
+      'top10HindiDub': effectiveHindiDub,
+      'top5': effectiveCarousel,
+      'top10': effectiveHindiDub,
+    };
+  }
+
+  static _HomeTopListsIsolateResult _parseHomeTopListsIsolate({
+    required String rog2026Html1,
+    required String rog2026Html2,
+    required String vegaHtml,
+    required String? vegaPage2Html,
+    required String rogHtml,
+    required Map<String, ManifestItem> titleIndex,
+  }) {
     final rog2026Cards1 = parseCards(rog2026Html1, 'rogmovies');
-    await Future<void>.delayed(Duration.zero); // Yield to UI
     final vegaCards = parseCards(vegaHtml, 'vegamovies');
-    await Future<void>.delayed(Duration.zero); // Yield to UI
     final rogCards = parseCards(rogHtml, 'rogmovies');
-    await Future<void>.delayed(Duration.zero); // Yield to UI
 
     final usedUrls = <String>{};
     final usedTitles = <String>{};
 
-    String cleanKey(String t) {
-      return t.toLowerCase().replaceAll(RegExp(r'[^a-z0-9]'), '');
-    }
+    String cleanKey(String t) =>
+        t.toLowerCase().replaceAll(_nonAlnumStripRegex, '');
 
     void markUsed(ScrapedSiteCard card) {
       usedUrls.add(card.postUrl);
@@ -1398,12 +1632,7 @@ class MovieSiteScraperService {
       return false;
     }
 
-    // ─────────────────────────────────────────────────────────────────────────
-    // 1. Top 10 Indian Today (RogMovies 2026 - page 1 + page 2 fallback)
-    // Exclude TV/reality shows (MTV Roadies, Big Boss, Dance Master, Hustle, etc.)
-    // ─────────────────────────────────────────────────────────────────────────
     final top10IndianCards = <ScrapedSiteCard>[];
-
     for (final card in rog2026Cards1) {
       if (isExcludedIndianShow(card.title)) continue;
       if (!isUsed(card)) {
@@ -1437,23 +1666,17 @@ class MovieSiteScraperService {
     }
 
     final top10IndianItems = <ManifestItem>[];
+    final currentYear = DateTime.now().year;
     for (int i = 0; i < top10IndianCards.length; i++) {
-      final item = createFastManifestItem(
+      top10IndianItems.add(_buildManifestItemStatic(
         top10IndianCards[i],
         isTrending: true,
         trendingRank: i + 1,
-        localMap: localMap,
-      );
-      top10IndianItems.add(item);
-    }
-    if (top10IndianItems.isNotEmpty || _cachedTop10Indian == null) {
-      _cachedTop10Indian = top10IndianItems;
+        titleIndex: titleIndex,
+        currentYear: currentYear,
+      ));
     }
 
-    // ─────────────────────────────────────────────────────────────────────────
-    // 2. Top 10 Hindi Dub Today (VegaMovies only) — FAST, no TMDB needed
-    // Do this BEFORE carousel so we can return quickly
-    // ─────────────────────────────────────────────────────────────────────────
     final top10HindiDubCards = <ScrapedSiteCard>[];
     for (final card in vegaCards) {
       if (isExcludedShow(card.title)) continue;
@@ -1464,50 +1687,31 @@ class MovieSiteScraperService {
       }
     }
 
-    // If Vega page 1 has fewer than 10 valid non-reality cards, fetch Vega page 2
-    if (top10HindiDubCards.length < 10) {
-      final vegaPage2Html = await fetchHtml('$vegaBaseUrl/page/2/');
-      if (vegaPage2Html != null && vegaPage2Html.isNotEmpty) {
-        final vegaPage2Cards = parseCards(vegaPage2Html, 'vegamovies');
-        for (final card in vegaPage2Cards) {
-          if (isExcludedShow(card.title)) continue;
-          if (!isUsed(card)) {
-            top10HindiDubCards.add(card);
-            markUsed(card);
-            if (top10HindiDubCards.length >= 10) break;
-          }
+    if (top10HindiDubCards.length < 10 &&
+        vegaPage2Html != null &&
+        vegaPage2Html.isNotEmpty) {
+      final vegaPage2Cards = parseCards(vegaPage2Html, 'vegamovies');
+      for (final card in vegaPage2Cards) {
+        if (isExcludedShow(card.title)) continue;
+        if (!isUsed(card)) {
+          top10HindiDubCards.add(card);
+          markUsed(card);
+          if (top10HindiDubCards.length >= 10) break;
         }
       }
     }
 
     final top10HindiDubItems = <ManifestItem>[];
     for (int i = 0; i < top10HindiDubCards.length; i++) {
-      final item = createFastManifestItem(
+      top10HindiDubItems.add(_buildManifestItemStatic(
         top10HindiDubCards[i],
         isTrending: true,
         trendingRank: i + 1,
-        localMap: localMap,
-      );
-      top10HindiDubItems.add(item);
-    }
-    if (top10HindiDubItems.isNotEmpty || _cachedTop10HindiDub == null) {
-      _cachedTop10HindiDub = top10HindiDubItems;
+        titleIndex: titleIndex,
+        currentYear: currentYear,
+      ));
     }
 
-    final effectiveIndian = _cachedTop10Indian ?? top10IndianItems;
-    final effectiveHindiDub = _cachedTop10HindiDub ?? top10HindiDubItems;
-    final effectiveCarousel = _cachedCarousel ?? effectiveIndian;
-
-    dev.log(
-      '[MovieSiteScraperService] FAST RETURN: Top 10 Indian (${effectiveIndian.length}), '
-      'Top 10 Hindi Dub (${effectiveHindiDub.length}) — carousel enriching in background',
-    );
-
-    // ─────────────────────────────────────────────────────────────────────────
-    // 3. Carousel Items — SLOW TMDB enrichment, runs in BACKGROUND
-    // Fire-and-forget: don't block the caller. Use top10Indian as fallback.
-    // When carousel finishes, it updates _cachedCarousel and notifies UI.
-    // ─────────────────────────────────────────────────────────────────────────
     final carouselCards = <ScrapedSiteCard>[];
     for (final card in vegaCards) {
       if (isExcludedShow(card.title)) continue;
@@ -1515,23 +1719,13 @@ class MovieSiteScraperService {
       if (carouselCards.length >= 5) break;
     }
 
-    if (carouselCards.isNotEmpty) {
-      // Fire carousel enrichment in background — does NOT block return
-      _enrichCarouselInBackground(carouselCards, localMap: localMap);
-    }
-
-    // Return immediately with cached/effective lists
-    return {
-      'carousel': effectiveCarousel,
-      'top10Indian': effectiveIndian,
-      'top10HindiDub': effectiveHindiDub,
-      'top5': effectiveCarousel,
-      'top10': effectiveHindiDub,
-    };
+    return _HomeTopListsIsolateResult(
+      top10IndianItems: List<ManifestItem>.unmodifiable(top10IndianItems),
+      top10HindiDubItems: List<ManifestItem>.unmodifiable(top10HindiDubItems),
+      carouselCards: carouselCards,
+    );
   }
 
-  /// Enriches carousel items with TMDB data in the background.
-  /// Does NOT block the caller. Updates _cachedCarousel and notifies UI when done.
   void _enrichCarouselInBackground(
     List<ScrapedSiteCard> carouselCards, {
     Map<String, ManifestItem>? localMap,
@@ -1540,13 +1734,12 @@ class MovieSiteScraperService {
       try {
         final carouselItems = <ManifestItem>[];
         for (final card in carouselCards) {
-          // Yield to UI thread between each enrichment
           await Future<void>.delayed(const Duration(milliseconds: 50));
 
           final pureTitle = extractPureTitle(card.title);
-          String? imdbId = await fetchImdbIdFromPostUrl(card.postUrl);
+          final imdbId = await fetchImdbIdFromPostUrl(card.postUrl);
           int? tmdbId;
-          String mediaType = RegExp(r'season|\bs\d+\b|series|k-drama|episode|tv-show', caseSensitive: false).hasMatch(card.title) ||
+          String mediaType = _seriesHintRegex.hasMatch(card.title) ||
                   card.postUrl.contains('series') ||
                   card.postUrl.contains('season')
               ? 'tv'
@@ -1594,7 +1787,8 @@ class MovieSiteScraperService {
             postUrl: card.postUrl,
             logoUrl: logoUrl,
             imdbId: imdbId,
-            releaseYear: meta.year ?? (card.datePublished?.year ?? DateTime.now().year),
+            releaseYear:
+                meta.year ?? (card.datePublished?.year ?? DateTime.now().year),
             releaseDate: card.datePublished?.toIso8601String(),
             voteAverage: card.rating,
             isTrending: true,
@@ -1605,10 +1799,9 @@ class MovieSiteScraperService {
         }
 
         if (carouselItems.isNotEmpty) {
-          _cachedCarousel = carouselItems;
+          _cachedCarousel = List<ManifestItem>.unmodifiable(carouselItems);
           await saveDiskCache();
-          onHomeRefreshed?.call(); // Notify UI to update carousel
-          dev.log('[MovieSiteScraperService] ✅ Carousel enrichment done (${carouselItems.length} items)');
+          onHomeRefreshed?.call();
         }
       } catch (e) {
         dev.log('[MovieSiteScraperService] Carousel enrichment error: $e');
@@ -1616,132 +1809,112 @@ class MovieSiteScraperService {
     });
   }
 
-  /// Fetch Chinese drama posts strictly via /chinese-series/ on Vegamovies
-  Future<List<ScrapedSiteCard>> _fetchChineseCards({int page = 1}) async {
-    final cards = <ScrapedSiteCard>[];
-    try {
-      final csUrl = page == 1 ? '$vegaBaseUrl/chinese-series/' : '$vegaBaseUrl/chinese-series/page/$page/';
-      final html = await fetchHtml(csUrl);
-      if (html != null && html.isNotEmpty) {
-        final htmlCards = parseCards(html, 'vegamovies');
-        cards.addAll(htmlCards);
-      }
-    } catch (e) {
-      debugPrint('[MovieSiteScraperService] Chinese series HTML error: $e');
-    }
-    return cards;
-  }
-
-  /// Search across both Vegamovies and Rogmovies, merging results and sorting latest to oldest.
+  /// Search across both Vegamovies and Rogmovies, parsing & relevance-sorting in a background isolate.
   Future<List<ManifestItem>> searchBothSites(
     String query, {
     int page = 1,
     Map<String, ManifestItem>? localMap,
   }) async {
     final q = query.trim();
-    if (q.isEmpty) return [];
+    if (q.isEmpty) return const [];
 
     final cleanQ = Uri.encodeComponent(q);
-    final cards = <ScrapedSiteCard>[];
-    final seenUrls = <String>{};
+    final vegaBase = vegaBaseUrl;
+    final rogBase = rogBaseUrl;
 
     try {
       final results = await Future.wait([
-        // 1. Vegamovies Typesense search
         _dio
             .get<String>(
-              '$vegaBaseUrl/ts-search.php?q=$cleanQ&page=$page',
+              '$vegaBase/ts-search.php?q=$cleanQ&page=$page',
               options: Options(responseType: ResponseType.plain),
             )
             .then((r) => r.data)
             .catchError((_) => null),
-        // 2. Rogmovies Typesense search
         _dio
             .get<String>(
-              '$rogBaseUrl/ts-search.php?q=$cleanQ&page=$page',
+              '$rogBase/ts-search.php?q=$cleanQ&page=$page',
               options: Options(responseType: ResponseType.plain),
             )
             .then((r) => r.data)
             .catchError((_) => null),
-        // 3. Rogmovies HTML search
-        fetchHtml('$rogBaseUrl/?s=$cleanQ'),
-        // 4. Vegamovies HTML search
-        fetchHtml('$vegaBaseUrl/?s=$cleanQ'),
+        fetchHtml('$rogBase/?s=$cleanQ'),
+        fetchHtml('$vegaBase/?s=$cleanQ'),
       ]);
 
-      for (final c in parseTsCards(results[0], 'vegamovies', vegaBaseUrl)) {
-        if (!seenUrls.contains(c.postUrl) && !isExcludedShow(c.title)) {
-          seenUrls.add(c.postUrl);
-          cards.add(c);
-        }
-      }
-      for (final c in parseTsCards(results[1], 'rogmovies', rogBaseUrl)) {
-        if (!seenUrls.contains(c.postUrl) && !isExcludedShow(c.title)) {
-          seenUrls.add(c.postUrl);
-          cards.add(c);
-        }
-      }
+      final titleIndex = await _getTitleIndexAsync(localMap);
+      final tsVega = results[0];
+      final tsRog = results[1];
+      final htmlRog = results[2];
+      final htmlVega = results[3];
 
-      // Parse Rogmovies HTML search cards
-      if (results[2] != null && results[2]!.isNotEmpty) {
-        for (final c in parseCards(results[2]!, 'rogmovies')) {
-          if (!seenUrls.contains(c.postUrl) && !isExcludedShow(c.title)) {
-            seenUrls.add(c.postUrl);
-            cards.add(c);
+      final items = await Isolate.run(() {
+        final cards = <ScrapedSiteCard>[];
+        final seenUrls = <String>{};
+
+        void collect(Iterable<ScrapedSiteCard> source) {
+          for (final c in source) {
+            if (!seenUrls.contains(c.postUrl) && !isExcludedShow(c.title)) {
+              seenUrls.add(c.postUrl);
+              cards.add(c);
+            }
           }
         }
-      }
 
-      // Parse Vegamovies HTML search cards
-      if (results[3] != null && results[3]!.isNotEmpty) {
-        for (final c in parseCards(results[3]!, 'vegamovies')) {
-          if (!seenUrls.contains(c.postUrl) && !isExcludedShow(c.title)) {
-            seenUrls.add(c.postUrl);
-            cards.add(c);
-          }
+        collect(parseTsCards(tsVega, 'vegamovies', vegaBase));
+        collect(parseTsCards(tsRog, 'rogmovies', rogBase));
+        if (htmlRog != null && htmlRog.isNotEmpty) {
+          collect(parseCards(htmlRog, 'rogmovies'));
         }
-      }
+        if (htmlVega != null && htmlVega.isNotEmpty) {
+          collect(parseCards(htmlVega, 'vegamovies'));
+        }
+
+        final scores = <String, int>{
+          for (final c in cards) c.postUrl: computeRelevanceScoreStatic(c.title, q),
+        };
+
+        cards.sort((a, b) {
+          final scoreA = scores[a.postUrl] ?? 0;
+          final scoreB = scores[b.postUrl] ?? 0;
+          if (scoreA != scoreB) return scoreB.compareTo(scoreA);
+          if (a.datePublished == null && b.datePublished == null) return 0;
+          if (a.datePublished == null) return 1;
+          if (b.datePublished == null) return -1;
+          return b.datePublished!.compareTo(a.datePublished!);
+        });
+
+        final currentYear = DateTime.now().year;
+        return List<ManifestItem>.unmodifiable([
+          for (final card in cards)
+            _buildManifestItemStatic(
+              card,
+              titleIndex: titleIndex,
+              currentYear: currentYear,
+            ),
+        ]);
+      });
+
+      _registerBuiltItems(items);
+      return items;
     } catch (e) {
       debugPrint('[MovieSiteScraperService] searchBothSites error: $e');
+      return const [];
     }
-
-    // Sort by query relevance (closest match from top to bottom) with date tie-breaker
-    cards.sort((a, b) {
-      final scoreA = computeRelevanceScore(a.title, q);
-      final scoreB = computeRelevanceScore(b.title, q);
-      if (scoreA != scoreB) {
-        return scoreB.compareTo(scoreA); // Higher relevance score at the top
-      }
-      if (a.datePublished == null && b.datePublished == null) return 0;
-      if (a.datePublished == null) return 1;
-      if (b.datePublished == null) return -1;
-      return b.datePublished!.compareTo(a.datePublished!);
-    });
-
-    final items = <ManifestItem>[];
-    for (final card in cards) {
-      final item = createFastManifestItem(card, localMap: localMap);
-      items.add(item);
-    }
-    return items;
   }
 
-  /// Computes a relevance score (higher = closer match) comparing [rawTitle] against [rawQuery].
-  /// Accounts for exact phrase matching, prefix matching (ignoring "Download" prefix),
-  /// token matching, token density, and position bonuses.
-  int computeRelevanceScore(String rawTitle, String rawQuery) {
+  /// Static relevance scorer safe for background isolates without capturing [instance].
+  static int computeRelevanceScoreStatic(String rawTitle, String rawQuery) {
     final q = rawQuery.toLowerCase().trim();
     if (q.isEmpty) return 0;
 
     final title = rawTitle.toLowerCase().trim();
     if (title.isEmpty) return 0;
 
-    // Remove leading "download" prefix common on Vegamovies
-    final strippedTitle = title.replaceFirst(RegExp(r'^download\s+'), '');
+    final strippedTitle = title.replaceFirst(_downloadPrefixRegex, '');
 
     int score = 0;
 
-    // 1. Exact or whole phrase match bonus
     if (strippedTitle == q || title == q) {
       score += 50000;
     } else if (strippedTitle.startsWith(q) || title.startsWith(q)) {
@@ -1750,33 +1923,26 @@ class MovieSiteScraperService {
       score += 15000;
     }
 
-    // Tokenize query and title (alphanumeric words)
-    final qTokens = q
-        .split(RegExp(r'[^a-z0-9]+'))
-        .where((t) => t.isNotEmpty)
-        .toList();
+    final qTokens =
+        q.split(_nonAlnumSplitRegex).where((t) => t.isNotEmpty).toList();
+    if (qTokens.isEmpty) return score;
 
     final titleTokens = strippedTitle
-        .split(RegExp(r'[^a-z0-9]+'))
+        .split(_nonAlnumSplitRegex)
         .where((t) => t.isNotEmpty)
         .toList();
-
     final titleTokenSet = titleTokens.toSet();
-
-    if (qTokens.isEmpty) return score;
 
     int matchedTokensCount = 0;
     int exactTokenMatches = 0;
 
     for (int i = 0; i < qTokens.length; i++) {
       final qt = qTokens[i];
-
       if (titleTokenSet.contains(qt)) {
         matchedTokensCount++;
         exactTokenMatches++;
         score += 2000;
 
-        // Position bonus: earlier token = higher relevance
         final idx = titleTokens.indexOf(qt);
         if (idx == 0) {
           score += 1500;
@@ -1784,7 +1950,6 @@ class MovieSiteScraperService {
           score += 800;
         }
       } else {
-        // Check if any title token starts with or contains query token
         bool foundPrefix = false;
         for (final tt in titleTokens) {
           if (tt.startsWith(qt)) {
@@ -1804,31 +1969,28 @@ class MovieSiteScraperService {
       }
     }
 
-    // Bonus if 100% of query tokens matched
     if (matchedTokensCount >= qTokens.length) {
       score += 10000;
     } else {
-      final matchRatio = matchedTokensCount / qTokens.length;
-      score += (matchRatio * 5000).toInt();
+      score += ((matchedTokensCount / qTokens.length) * 5000).toInt();
     }
 
-    // Density bonus: favor titles where query tokens make up a higher percentage of the title
     if (titleTokens.isNotEmpty) {
-      final density = (exactTokenMatches / titleTokens.length) * 2000;
-      score += density.toInt();
+      score += ((exactTokenMatches / titleTokens.length) * 2000).toInt();
     }
 
     return score;
   }
 
-  /// Invalidate cache for a specific category to force instant fresh fetch
+  int computeRelevanceScore(String rawTitle, String rawQuery) =>
+      computeRelevanceScoreStatic(rawTitle, rawQuery);
+
   void invalidateCategoryCache(String categoryOrGenre) {
     final key = categoryOrGenre.toLowerCase().trim();
     _categoryPageCache.removeWhere((k, _) => k.startsWith('${key}_page_'));
     _lastCategoryRefreshTimes.remove(key);
   }
 
-  /// Live fetch category/genre posts by page (supports infinite scrolling)
   Future<List<ManifestItem>> fetchCategoryPage(
     String categoryOrGenre, {
     int page = 1,
@@ -1838,18 +2000,15 @@ class MovieSiteScraperService {
     final key = categoryOrGenre.toLowerCase().trim();
     final cacheKey = '${key}_page_$page';
 
-    // 1. Instant return from cache (0ms) unless forceRefresh is true
     if (!forceRefresh) {
       final cached = getCategoryPageSync(categoryOrGenre, page: page);
       if (cached != null && cached.isNotEmpty) {
         if (page == 1 && shouldRefreshCategory(key)) {
-          // Enqueue background refresh "slowly and gracefully"
           _backgroundRefreshCategory(categoryOrGenre, localMap: localMap);
         }
         return cached;
       }
 
-      // 2. Load modular category base JSON on-demand (0-2ms)
       if (page == 1) {
         final modular = await loadCategoryDiskCache(categoryOrGenre);
         if (modular.isNotEmpty) {
@@ -1860,7 +2019,6 @@ class MovieSiteScraperService {
         }
       }
 
-      // 3. Fallback: If disk cache wasn't loaded yet, try loading it now
       if (!_isDiskCacheLoaded) {
         await loadDiskCache();
         final diskLoaded = getCategoryPageSync(categoryOrGenre, page: page);
@@ -1873,11 +2031,11 @@ class MovieSiteScraperService {
       }
     }
 
-    if (_pendingCategoryPages.containsKey(cacheKey)) {
-      return _pendingCategoryPages[cacheKey]!;
-    }
+    final pending = _pendingCategoryPages[cacheKey];
+    if (pending != null) return pending;
 
-    final future = _doFetchCategoryPage(categoryOrGenre, page: page, localMap: localMap);
+    final future =
+        _doFetchCategoryPage(categoryOrGenre, page: page, localMap: localMap);
     _pendingCategoryPages[cacheKey] = future;
     try {
       final res = await future;
@@ -1891,13 +2049,14 @@ class MovieSiteScraperService {
     }
   }
 
-  /// Background refresh queue for category pages — processes "slowly slowly"
-  /// one category at a time with delays so CPU/network never spike.
   final Queue<String> _bgCategoryQueue = Queue<String>();
   final Set<String> _queuedBgCategories = {};
   bool _isProcessingBgQueue = false;
 
-  void _backgroundRefreshCategory(String categoryOrGenre, {Map<String, ManifestItem>? localMap}) {
+  void _backgroundRefreshCategory(
+    String categoryOrGenre, {
+    Map<String, ManifestItem>? localMap,
+  }) {
     final key = categoryOrGenre.toLowerCase().trim();
     if (_queuedBgCategories.contains(key)) return;
     _queuedBgCategories.add(key);
@@ -1905,38 +2064,35 @@ class MovieSiteScraperService {
     _processBgCategoryQueue(localMap: localMap);
   }
 
-  Future<void> _processBgCategoryQueue({Map<String, ManifestItem>? localMap}) async {
+  Future<void> _processBgCategoryQueue({
+    Map<String, ManifestItem>? localMap,
+  }) async {
     if (_isProcessingBgQueue) return;
     _isProcessingBgQueue = true;
 
     try {
-      // Gentle initial delay (5 seconds) so startup UI rendering has settled completely
       await Future<void>.delayed(const Duration(seconds: 5));
 
       bool anyCategoryUpdated = false;
       while (_bgCategoryQueue.isNotEmpty) {
         final key = _bgCategoryQueue.removeFirst();
         try {
-          dev.log('[MovieSiteScraperService] ⏳ Slow background category update: $key');
-          final newItems = await _doFetchCategoryPage(key, page: 1, localMap: localMap);
+          final newItems =
+              await _doFetchCategoryPage(key, page: 1, localMap: localMap);
           if (newItems.isNotEmpty) {
             _categoryPageCache['${key}_page_1'] = newItems;
-            for (final it in newItems) {
-              _itemMap[it.id.toString()] = it;
-            }
+            _registerBuiltItems(newItems);
             _lastCategoryRefreshTimes[key] = DateTime.now();
             _lastCategoryFetchTime = DateTime.now();
-            _trimCaches(); // Prevent OOM from unbounded growth
+            _trimCaches();
             anyCategoryUpdated = true;
             _categoryRefreshedController.add((category: key, items: newItems));
-            dev.log('[MovieSiteScraperService] ✅ Category $key slowly updated in background');
           }
         } catch (e) {
           dev.log('[MovieSiteScraperService] Category bg refresh error ($key): $e');
         } finally {
           _queuedBgCategories.remove(key);
         }
-        // Gentle 2.5 second breath between category fetches
         await Future<void>.delayed(const Duration(milliseconds: 2500));
       }
       if (anyCategoryUpdated) {
@@ -1955,135 +2111,227 @@ class MovieSiteScraperService {
   }) async {
     final key = categoryOrGenre.toLowerCase().trim();
     final cacheKey = '${key}_page_$page';
-
-    dev.log('[MovieSiteScraperService] Live fetching section: $categoryOrGenre (page $page)');
+    final vegaBase = vegaBaseUrl;
+    final rogBase = rogBaseUrl;
 
     if (edgeWorkerUrl.isNotEmpty) {
-      final workerItems = await _fetchCategoryFromWorker(categoryOrGenre, page: page, localMap: localMap);
+      final workerItems = await _fetchCategoryFromWorker(
+        categoryOrGenre,
+        page: page,
+        localMap: localMap,
+      );
       if (workerItems != null && workerItems.isNotEmpty) {
         return workerItems;
       }
     }
 
-    final cards = <ScrapedSiteCard>[];
+    String? vegaHtml;
+    String? rogHtml;
+    String? tsVegaJson;
+    String? tsRogJson;
 
     if (key == 'all' || key == 'explore' || key == 'search') {
-      final vegaUrl = page == 1 ? vegaBaseUrl : '$vegaBaseUrl/page/$page/';
-      final rogUrl = page == 1 ? rogBaseUrl : '$rogBaseUrl/page/$page/';
-      final results = await Future.wait([
-        fetchHtml(vegaUrl),
-        fetchHtml(rogUrl),
-      ]);
-      if (results[0] != null) cards.addAll(parseCards(results[0]!, 'vegamovies'));
-      if (results[1] != null) cards.addAll(parseCards(results[1]!, 'rogmovies'));
+      final vegaUrl = page == 1 ? vegaBase : '$vegaBase/page/$page/';
+      final rogUrl = page == 1 ? rogBase : '$rogBase/page/$page/';
+      final res = await Future.wait([fetchHtml(vegaUrl), fetchHtml(rogUrl)]);
+      vegaHtml = res[0];
+      rogHtml = res[1];
     } else if (key == 'korean' || key == 'k-drama' || key == 'kdrama') {
       final pageUrl = page == 1
-          ? '$vegaBaseUrl/korean-series/'
-          : '$vegaBaseUrl/korean-series/page/$page/';
-      final html = await fetchHtml(pageUrl);
-      if (html != null && html.isNotEmpty) {
-        cards.addAll(parseCards(html, 'vegamovies'));
-      }
-      if (cards.isEmpty) {
-        cards.addAll(await _fetchTypesenseCards('Korean', page: page, site: 'vegamovies'));
+          ? '$vegaBase/korean-series/'
+          : '$vegaBase/korean-series/page/$page/';
+      vegaHtml = await fetchHtml(pageUrl);
+      if (vegaHtml == null || vegaHtml.isEmpty) {
+        final ts = await _fetchTypesenseRawStrings('Korean', page: page, site: 'vegamovies');
+        tsVegaJson = ts.$1;
       }
     } else if (key == 'chinese') {
-      // 1. Chinese series from /chinese-series/ (pages 1 to 6)
-      if (page <= 6) {
-        cards.addAll(await _fetchChineseCards(page: page));
-      }
-      // 2. Typesense Chinese search (matches vegamovies.gallery/search.html?q=Chinese)
-      cards.addAll(await _fetchTypesenseCards('Chinese', page: page, site: 'vegamovies'));
+      final htmlFuture = page <= 6
+          ? fetchHtml(page == 1
+              ? '$vegaBase/chinese-series/'
+              : '$vegaBase/chinese-series/page/$page/')
+          : Future<String?>.value(null);
+      final tsFuture = _fetchTypesenseRawStrings('Chinese', page: page, site: 'vegamovies');
+      final res = await Future.wait<dynamic>([htmlFuture, tsFuture]);
+      vegaHtml = res[0] as String?;
+      tsVegaJson = (res[1] as (String?, String?)).$1;
     } else if (key == 'anime') {
       final pageUrl = page == 1
-          ? '$vegaBaseUrl/anime-series/'
-          : '$vegaBaseUrl/anime-series/page/$page/';
-      final html = await fetchHtml(pageUrl);
-      if (html != null && html.isNotEmpty) {
-        cards.addAll(parseCards(html, 'vegamovies'));
-      }
-      if (cards.isEmpty) {
-        cards.addAll(await _fetchTypesenseCards('Anime', page: page, site: 'vegamovies'));
+          ? '$vegaBase/anime-series/'
+          : '$vegaBase/anime-series/page/$page/';
+      vegaHtml = await fetchHtml(pageUrl);
+      if (vegaHtml == null || vegaHtml.isEmpty) {
+        final ts = await _fetchTypesenseRawStrings('Anime', page: page, site: 'vegamovies');
+        tsVegaJson = ts.$1;
       }
     } else if (key == 'indian' || key == 'bollywood') {
-      // Rogmovies homepage feed and pagination ONLY (never Vegamovies)
-      final pageUrl = page == 1 ? rogBaseUrl : '$rogBaseUrl/page/$page/';
-      final html = await fetchHtml(pageUrl);
-      if (html != null && html.isNotEmpty) {
-        cards.addAll(parseCards(html, 'rogmovies'));
-      }
-      if (cards.isEmpty) {
-        cards.addAll(await _fetchTypesenseCards('Hindi', page: page, site: 'rogmovies'));
+      final pageUrl = page == 1 ? rogBase : '$rogBase/page/$page/';
+      rogHtml = await fetchHtml(pageUrl);
+      if (rogHtml == null || rogHtml.isEmpty) {
+        final ts = await _fetchTypesenseRawStrings('Hindi', page: page, site: 'rogmovies');
+        tsRogJson = ts.$2;
       }
     } else if (key == 'dual-audio' || key == 'dualaudio') {
-      // Vegamovies homepage feed and pagination ONLY (never Rogmovies)
-      final pageUrl = page == 1 ? vegaBaseUrl : '$vegaBaseUrl/page/$page/';
-      final html = await fetchHtml(pageUrl);
-      if (html != null && html.isNotEmpty) {
-        cards.addAll(parseCards(html, 'vegamovies'));
-      }
-      if (cards.isEmpty) {
-        cards.addAll(await _fetchTypesenseCards('Dual Audio', page: page, site: 'vegamovies'));
+      final pageUrl = page == 1 ? vegaBase : '$vegaBase/page/$page/';
+      vegaHtml = await fetchHtml(pageUrl);
+      if (vegaHtml == null || vegaHtml.isEmpty) {
+        final ts = await _fetchTypesenseRawStrings('Dual Audio', page: page, site: 'vegamovies');
+        tsVegaJson = ts.$1;
       }
     } else if (key == 'hollywood') {
-      final vegaUrl = page == 1 ? '$vegaBaseUrl/?s=Hollywood' : '$vegaBaseUrl/page/$page/?s=Hollywood';
-      final rogUrl = page == 1 ? '$rogBaseUrl/?s=Hollywood' : '$rogBaseUrl/page/$page/?s=Hollywood';
-      final results = await Future.wait([
+      final vegaUrl = page == 1 ? '$vegaBase/?s=Hollywood' : '$vegaBase/page/$page/?s=Hollywood';
+      final rogUrl = page == 1 ? '$rogBase/?s=Hollywood' : '$rogBase/page/$page/?s=Hollywood';
+      final res = await Future.wait<dynamic>([
         fetchHtml(vegaUrl),
         fetchHtml(rogUrl),
-        _fetchTypesenseCards('English', page: page),
+        _fetchTypesenseRawStrings('English', page: page),
       ]);
-      if (results[0] != null) cards.addAll(parseCards(results[0]! as String, 'vegamovies'));
-      if (results[1] != null) cards.addAll(parseCards(results[1]! as String, 'rogmovies'));
-      cards.addAll(results[2] as List<ScrapedSiteCard>);
+      vegaHtml = res[0] as String?;
+      rogHtml = res[1] as String?;
+      final ts = res[2] as (String?, String?);
+      tsVegaJson = ts.$1;
+      tsRogJson = ts.$2;
     } else if (key == 'punjabi') {
-      final vegaUrl = page == 1 ? '$vegaBaseUrl/?s=Punjabi' : '$vegaBaseUrl/page/$page/?s=Punjabi';
-      final rogUrl = page == 1 ? '$rogBaseUrl/?s=Punjabi' : '$rogBaseUrl/page/$page/?s=Punjabi';
-      final results = await Future.wait([
+      final vegaUrl = page == 1 ? '$vegaBase/?s=Punjabi' : '$vegaBase/page/$page/?s=Punjabi';
+      final rogUrl = page == 1 ? '$rogBase/?s=Punjabi' : '$rogBase/page/$page/?s=Punjabi';
+      final res = await Future.wait<dynamic>([
         fetchHtml(vegaUrl),
         fetchHtml(rogUrl),
-        _fetchTypesenseCards('Punjabi', page: page),
+        _fetchTypesenseRawStrings('Punjabi', page: page),
       ]);
-      if (results[0] != null) cards.addAll(parseCards(results[0]! as String, 'vegamovies'));
-      if (results[1] != null) cards.addAll(parseCards(results[1]! as String, 'rogmovies'));
-      cards.addAll(results[2] as List<ScrapedSiteCard>);
+      vegaHtml = res[0] as String?;
+      rogHtml = res[1] as String?;
+      final ts = res[2] as (String?, String?);
+      tsVegaJson = ts.$1;
+      tsRogJson = ts.$2;
     } else if (key == 'pakistani') {
-      final vegaUrl = page == 1 ? '$vegaBaseUrl/?s=Pakistani' : '$vegaBaseUrl/page/$page/?s=Pakistani';
-      final rogUrl = page == 1 ? '$rogBaseUrl/?s=Pakistani' : '$rogBaseUrl/page/$page/?s=Pakistani';
-      final results = await Future.wait([
+      final vegaUrl = page == 1 ? '$vegaBase/?s=Pakistani' : '$vegaBase/page/$page/?s=Pakistani';
+      final rogUrl = page == 1 ? '$rogBase/?s=Pakistani' : '$rogBase/page/$page/?s=Pakistani';
+      final res = await Future.wait<dynamic>([
         fetchHtml(vegaUrl),
         fetchHtml(rogUrl),
-        _fetchTypesenseCards('Pakistani', page: page),
+        _fetchTypesenseRawStrings('Pakistani', page: page),
       ]);
-      if (results[0] != null) cards.addAll(parseCards(results[0]! as String, 'vegamovies'));
-      if (results[1] != null) cards.addAll(parseCards(results[1]! as String, 'rogmovies'));
-      cards.addAll(results[2] as List<ScrapedSiteCard>);
+      vegaHtml = res[0] as String?;
+      rogHtml = res[1] as String?;
+      final ts = res[2] as (String?, String?);
+      tsVegaJson = ts.$1;
+      tsRogJson = ts.$2;
     } else {
-      // All other genres: Action, Sci-Fi, Comedy, Thriller, Horror, Romance, Adventure, Crime, Drama, Mystery, Fantasy, Animation
-      final genreSlug = key;
       final vegaGenreUrl = page == 1
-          ? '$vegaBaseUrl/movies-by-genres/$genreSlug/'
-          : '$vegaBaseUrl/movies-by-genres/$genreSlug/page/$page/';
+          ? '$vegaBase/movies-by-genres/$key/'
+          : '$vegaBase/movies-by-genres/$key/page/$page/';
       final rogGenreUrl = page == 1
-          ? '$rogBaseUrl/movies-by-genres/$genreSlug/'
-          : '$rogBaseUrl/movies-by-genres/$genreSlug/page/$page/';
-
-      final results = await Future.wait([
+          ? '$rogBase/movies-by-genres/$key/'
+          : '$rogBase/movies-by-genres/$key/page/$page/';
+      final res = await Future.wait<dynamic>([
         fetchHtml(vegaGenreUrl),
         fetchHtml(rogGenreUrl),
-        _fetchTypesenseCards(key, page: page),
+        _fetchTypesenseRawStrings(key, page: page),
       ]);
-
-      if (results[0] != null) cards.addAll(parseCards(results[0]! as String, 'vegamovies'));
-      if (results[1] != null) cards.addAll(parseCards(results[1]! as String, 'rogmovies'));
-      cards.addAll(results[2] as List<ScrapedSiteCard>);
+      vegaHtml = res[0] as String?;
+      rogHtml = res[1] as String?;
+      final ts = res[2] as (String?, String?);
+      tsVegaJson = ts.$1;
+      tsRogJson = ts.$2;
     }
 
-    // ─────────────────────────────────────────────────────────────────────────
-    // Dynamically sort posts chronologically descending by actual upload date
-    // (Latest uploaded posts at the top, seamless dynamic flow from both sites)
-    // ─────────────────────────────────────────────────────────────────────────
-    if (key != 'dual-audio' && key != 'dualaudio' && key != 'indian' && key != 'bollywood') {
+    final titleIndex = await _getTitleIndexAsync(localMap);
+
+    // Offload HTML regex parsing, Typesense JSON decoding, sorting, and deduplication to Isolate.run
+    final items = await Isolate.run(() => _parseCategoryPageIsolate(
+          key: key,
+          vegaBase: vegaBase,
+          rogBase: rogBase,
+          vegaHtml: vegaHtml,
+          rogHtml: rogHtml,
+          tsVegaJson: tsVegaJson,
+          tsRogJson: tsRogJson,
+          titleIndex: titleIndex,
+        ));
+
+    // Retry fallback via Typesense if HTML page returned HTML without cards
+    if (items.isEmpty &&
+        (key == 'korean' ||
+            key == 'k-drama' ||
+            key == 'kdrama' ||
+            key == 'anime' ||
+            key == 'indian' ||
+            key == 'bollywood' ||
+            key == 'dual-audio' ||
+            key == 'dualaudio') &&
+        tsVegaJson == null &&
+        tsRogJson == null) {
+      final fallbackQuery = (key == 'indian' || key == 'bollywood')
+          ? 'Hindi'
+          : (key == 'anime'
+              ? 'Anime'
+              : (key == 'dual-audio' || key == 'dualaudio' ? 'Dual Audio' : 'Korean'));
+      final fallbackSite =
+          (key == 'indian' || key == 'bollywood') ? 'rogmovies' : 'vegamovies';
+      final tsFallback = await _fetchTypesenseRawStrings(
+        fallbackQuery,
+        page: page,
+        site: fallbackSite,
+      );
+      if (tsFallback.$1 != null || tsFallback.$2 != null) {
+        final retryItems = await Isolate.run(() => _parseCategoryPageIsolate(
+              key: key,
+              vegaBase: vegaBase,
+              rogBase: rogBase,
+              vegaHtml: null,
+              rogHtml: null,
+              tsVegaJson: tsFallback.$1,
+              tsRogJson: tsFallback.$2,
+              titleIndex: titleIndex,
+            ));
+        if (retryItems.isNotEmpty) {
+          _registerBuiltItems(retryItems);
+          _categoryPageCache[cacheKey] = retryItems;
+          _trimCaches();
+          return retryItems;
+        }
+      }
+    }
+
+    if (items.isEmpty && page > 1) {
+      updateCategoryTotalPages(key, page - 1);
+    }
+
+    _registerBuiltItems(items);
+    _categoryPageCache[cacheKey] = items;
+    _trimCaches();
+    return items;
+  }
+
+  static List<ManifestItem> _parseCategoryPageIsolate({
+    required String key,
+    required String vegaBase,
+    required String rogBase,
+    required String? vegaHtml,
+    required String? rogHtml,
+    required String? tsVegaJson,
+    required String? tsRogJson,
+    required Map<String, ManifestItem> titleIndex,
+  }) {
+    final cards = <ScrapedSiteCard>[];
+    if (vegaHtml != null && vegaHtml.isNotEmpty) {
+      cards.addAll(parseCards(vegaHtml, 'vegamovies'));
+    }
+    if (rogHtml != null && rogHtml.isNotEmpty) {
+      cards.addAll(parseCards(rogHtml, 'rogmovies'));
+    }
+    if (tsVegaJson != null && tsVegaJson.isNotEmpty) {
+      cards.addAll(parseTsCards(tsVegaJson, 'vegamovies', vegaBase));
+    }
+    if (tsRogJson != null && tsRogJson.isNotEmpty) {
+      cards.addAll(parseTsCards(tsRogJson, 'rogmovies', rogBase));
+    }
+
+    if (key != 'dual-audio' &&
+        key != 'dualaudio' &&
+        key != 'indian' &&
+        key != 'bollywood') {
       cards.sort((a, b) {
         if (a.datePublished == null && b.datePublished == null) return 0;
         if (a.datePublished == null) return 1;
@@ -2094,40 +2342,35 @@ class MovieSiteScraperService {
 
     final items = <ManifestItem>[];
     final seenUrls = <String>{};
-    final seenIds = <dynamic>{};
+    final seenIds = <int>{};
     final seenTitles = <String>{};
+    final currentYear = DateTime.now().year;
 
     for (final card in cards) {
       if (seenUrls.contains(card.postUrl)) continue;
       seenUrls.add(card.postUrl);
 
-      final item = createFastManifestItem(
+      final item = _buildManifestItemStatic(
         card,
-        localMap: localMap,
+        titleIndex: titleIndex,
         categoryTag: key,
+        currentYear: currentYear,
       );
 
-      final cleanTitle = ManifestItem.cleanPostTitle(item.title).toLowerCase().trim();
-      if (seenIds.contains(item.id) || (cleanTitle.isNotEmpty && seenTitles.contains(cleanTitle))) {
+      final cleanTitle =
+          ManifestItem.cleanPostTitle(item.title).toLowerCase().trim();
+      if (seenIds.contains(item.id) ||
+          (cleanTitle.isNotEmpty && seenTitles.contains(cleanTitle))) {
         continue;
       }
       seenIds.add(item.id);
       if (cleanTitle.isNotEmpty) seenTitles.add(cleanTitle);
-
       items.add(item);
     }
 
-    if (items.isEmpty && page > 1) {
-      updateCategoryTotalPages(key, page - 1);
-    }
-
-    _categoryPageCache[cacheKey] = items;
-    _trimCaches();
-    dev.log('[MovieSiteScraperService] Section $categoryOrGenre page $page ready with ${items.length} items.');
-    return items;
+    return List<ManifestItem>.unmodifiable(items);
   }
 
-  /// Live fetch category/genre posts (page 1)
   Future<List<ManifestItem>> fetchCategoryItems(
     String categoryOrGenre, {
     Map<String, ManifestItem>? localMap,
@@ -2136,4 +2379,28 @@ class MovieSiteScraperService {
   }
 }
 
+class _ParsedDiskCache {
+  final List<ManifestItem>? top10Indian;
+  final List<ManifestItem>? top10HindiDub;
+  final List<ManifestItem>? carousel;
+  final Map<String, List<ManifestItem>>? categories;
 
+  const _ParsedDiskCache({
+    this.top10Indian,
+    this.top10HindiDub,
+    this.carousel,
+    this.categories,
+  });
+}
+
+class _HomeTopListsIsolateResult {
+  final List<ManifestItem> top10IndianItems;
+  final List<ManifestItem> top10HindiDubItems;
+  final List<ScrapedSiteCard> carouselCards;
+
+  const _HomeTopListsIsolateResult({
+    required this.top10IndianItems,
+    required this.top10HindiDubItems,
+    required this.carouselCards,
+  });
+}

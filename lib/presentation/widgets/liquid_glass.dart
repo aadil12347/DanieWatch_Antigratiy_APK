@@ -1,10 +1,25 @@
-import 'dart:ui';
 import 'dart:math' as math;
-import 'package:flutter/material.dart';
+import 'dart:ui';
+
 import 'package:daniewatch_app/core/theme/app_theme.dart';
+import 'package:flutter/material.dart';
 
 /// Blur intensity presets for liquid glass surfaces.
 enum GlassIntensity { light, medium, heavy, ultra }
+
+/// Prevents nested [LiquidGlass] widgets from stacking multiple [BackdropFilter]
+/// GPU blur passes over the same region.
+class _LiquidGlassScope extends InheritedWidget {
+  const _LiquidGlassScope({required super.child});
+
+  static bool hasAncestorBlur(BuildContext context) {
+    return context.dependOnInheritedWidgetOfExactType<_LiquidGlassScope>() !=
+        null;
+  }
+
+  @override
+  bool updateShouldNotify(covariant _LiquidGlassScope oldWidget) => false;
+}
 
 /// Per-instance shader cache so multiple on-screen [LiquidGlass] widgets of
 /// different sizes never thrash each other's cached shaders every frame.
@@ -17,7 +32,12 @@ class _GlassShaderCache {
   Shader? edgeGlowShader;
 }
 
-/// iOS-style Liquid Glass container widget.
+/// Liquid Glass container widget optimized for low-end mobile GPUs.
+/// - Lazily allocates [AnimationController]s only when animated border or touch
+///   ripple is actually enabled/triggered (zero idle tickers).
+/// - Automatically skips nested [BackdropFilter] blurs via [_LiquidGlassScope].
+/// - Supports [enableBlur] = false for persistent bars over scrolling viewports
+///   so scrolling runs with zero framebuffer readback passes.
 class LiquidGlass extends StatefulWidget {
   final Widget child;
   final double borderRadius;
@@ -26,6 +46,7 @@ class LiquidGlass extends StatefulWidget {
   final double tintOpacity;
   final bool enableAnimatedBorder;
   final bool enableTouchRipple;
+  final bool enableBlur;
   final EdgeInsetsGeometry? padding;
   final EdgeInsetsGeometry? margin;
   final double? width;
@@ -44,6 +65,7 @@ class LiquidGlass extends StatefulWidget {
     this.tintOpacity = 0.06,
     this.enableAnimatedBorder = false,
     this.enableTouchRipple = true,
+    this.enableBlur = true,
     this.padding,
     this.margin,
     this.width,
@@ -60,27 +82,38 @@ class LiquidGlass extends StatefulWidget {
 
 class _LiquidGlassState extends State<LiquidGlass>
     with TickerProviderStateMixin {
-  late AnimationController _specularController;
-  late AnimationController _rippleController;
-  late Animation<double> _rippleCurve;
+  AnimationController? _specularController;
+  AnimationController? _rippleController;
+  Animation<double>? _rippleCurve;
   Offset _rippleOrigin = Offset.zero;
-  late Listenable _mergedAnimation;
+  Listenable? _mergedAnimation;
   final _GlassShaderCache _shaderCache = _GlassShaderCache();
 
+  /// GPU-friendly blur radii capped for mobile tile renderers.
   double get _blurSigma {
     switch (widget.intensity) {
       case GlassIntensity.light:
-        return 6;
+        return 4;
       case GlassIntensity.medium:
-        return 10;
+        return 7;
       case GlassIntensity.heavy:
-        return 22;
+        return 12;
       case GlassIntensity.ultra:
-        return 30;
+        return 15;
     }
   }
 
-  Color get _fillColor {
+  Color _resolveFillColor({required bool isBlurred}) {
+    if (!isBlurred) {
+      // High-craft dark obsidian glass fill when BackdropFilter is bypassed
+      const base = Color(0xEB0D0E14);
+      final tint = widget.tintColor;
+      if (tint != null) {
+        return Color.lerp(base, tint, widget.tintOpacity.clamp(0.0, 0.35))!;
+      }
+      return Color.lerp(base, AppColors.glassTintRed, 0.16)!;
+    }
+
     final tint = widget.tintColor;
     if (tint != null) return tint.withValues(alpha: widget.tintOpacity);
     switch (widget.intensity) {
@@ -89,34 +122,68 @@ class _LiquidGlassState extends State<LiquidGlass>
             Colors.white.withValues(alpha: 0.04), AppColors.glassTintRed, 0.5)!;
       case GlassIntensity.medium:
         return Color.lerp(
-            Colors.white.withValues(alpha: 0.06), AppColors.glassTintRed, 0.4)!;
+            Colors.white.withValues(alpha: 0.08), AppColors.glassTintRed, 0.4)!;
       case GlassIntensity.heavy:
         return Color.lerp(
-            Colors.white.withValues(alpha: 0.14), AppColors.glassTintRed, 0.3)!;
+            Colors.white.withValues(alpha: 0.16), AppColors.glassTintRed, 0.3)!;
       case GlassIntensity.ultra:
         return Color.lerp(
-            Colors.white.withValues(alpha: 0.20), AppColors.glassTintRed, 0.25)!;
+            Colors.white.withValues(alpha: 0.22), AppColors.glassTintRed, 0.25)!;
     }
+  }
+
+  void _rebuildMergedListenable() {
+    final listenables = <Listenable>[
+      if (_specularController != null) _specularController!,
+      if (_rippleCurve != null) _rippleCurve!,
+    ];
+    _mergedAnimation =
+        listenables.isEmpty ? null : Listenable.merge(listenables);
+  }
+
+  void _ensureSpecularController() {
+    if (_specularController != null) return;
+    _specularController = AnimationController(
+      vsync: this,
+      duration: const Duration(seconds: 8),
+    );
+    _rebuildMergedListenable();
+  }
+
+  void _ensureRippleController() {
+    if (_rippleController != null) return;
+    final ctrl = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 600),
+    );
+    _rippleController = ctrl;
+    _rippleCurve = CurvedAnimation(
+      parent: ctrl,
+      curve: Curves.easeOutCubic,
+    );
+    _rebuildMergedListenable();
   }
 
   @override
   void initState() {
     super.initState();
-    _specularController = AnimationController(
-      vsync: this,
-      duration: const Duration(seconds: 8),
-    );
-    _rippleController = AnimationController(
-      vsync: this,
-      duration: const Duration(milliseconds: 600),
-    );
-    _rippleCurve = CurvedAnimation(
-      parent: _rippleController,
-      curve: Curves.easeOutCubic,
-    );
-    _mergedAnimation = Listenable.merge([_specularController, _rippleCurve]);
     if (widget.enableAnimatedBorder) {
-      _specularController.repeat();
+      _ensureSpecularController();
+      _specularController!.repeat();
+    }
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (widget.enableAnimatedBorder && _specularController != null) {
+      final tickerOn = TickerMode.valuesOf(context).enabled &&
+          !MediaQuery.disableAnimationsOf(context);
+      if (tickerOn && !_specularController!.isAnimating) {
+        _specularController!.repeat();
+      } else if (!tickerOn && _specularController!.isAnimating) {
+        _specularController!.stop();
+      }
     }
   }
 
@@ -125,17 +192,20 @@ class _LiquidGlassState extends State<LiquidGlass>
     super.didUpdateWidget(oldWidget);
     if (widget.enableAnimatedBorder != oldWidget.enableAnimatedBorder) {
       if (widget.enableAnimatedBorder) {
-        _specularController.repeat();
+        _ensureSpecularController();
+        if (TickerMode.valuesOf(context).enabled) {
+          _specularController!.repeat();
+        }
       } else {
-        _specularController.stop();
+        _specularController?.stop();
       }
     }
   }
 
   @override
   void dispose() {
-    _specularController.dispose();
-    _rippleController.dispose();
+    _specularController?.dispose();
+    _rippleController?.dispose();
     super.dispose();
   }
 
@@ -143,59 +213,111 @@ class _LiquidGlassState extends State<LiquidGlass>
     if (!widget.enableTouchRipple) return;
     final box = context.findRenderObject() as RenderBox?;
     if (box == null) return;
+    final hadController = _rippleController != null;
+    _ensureRippleController();
     _rippleOrigin = box.globalToLocal(globalPos);
-    _rippleController.forward(from: 0);
+    if (!hadController && mounted) {
+      setState(() {});
+    }
+    _rippleController!.forward(from: 0);
+  }
+
+  Widget _buildSurface(Color fill, double radius) {
+    final childContent = widget.padding != null
+        ? Padding(
+            padding: widget.padding!,
+            child: RepaintBoundary(child: widget.child),
+          )
+        : RepaintBoundary(child: widget.child);
+
+    final listenable = _mergedAnimation;
+    if (listenable == null) {
+      return CustomPaint(
+        painter: _LiquidSurfacePainter(
+          shaderCache: _shaderCache,
+          fillColor: fill,
+          borderRadius: radius,
+          specularPhase: 0.0,
+          enableSpecular: false,
+          rippleOrigin: Offset.zero,
+          rippleProgress: 0.0,
+          enableRipple: false,
+          edgeGlow: widget.edgeGlow,
+        ),
+        child: childContent,
+      );
+    }
+
+    return AnimatedBuilder(
+      animation: listenable,
+      builder: (context, child) {
+        return CustomPaint(
+          painter: _LiquidSurfacePainter(
+            shaderCache: _shaderCache,
+            fillColor: fill,
+            borderRadius: radius,
+            specularPhase: _specularController?.value ?? 0.0,
+            enableSpecular: widget.enableAnimatedBorder,
+            rippleOrigin: _rippleOrigin,
+            rippleProgress: _rippleCurve?.value ?? 0.0,
+            enableRipple: widget.enableTouchRipple,
+            edgeGlow: widget.edgeGlow,
+          ),
+          child: child,
+        );
+      },
+      child: childContent,
+    );
   }
 
   @override
   Widget build(BuildContext context) {
+    // Never stack multiple BackdropFilter passes
+    final shouldBlur =
+        widget.enableBlur && !_LiquidGlassScope.hasAncestorBlur(context);
     final sigma = _blurSigma;
-    final fill = _fillColor;
+    final fill = _resolveFillColor(isBlurred: shouldBlur);
     final radius = widget.isCircular ? 999.0 : widget.borderRadius;
+
+    Widget painted = _buildSurface(fill, radius);
+
+    if (shouldBlur) {
+      painted = _LiquidGlassScope(
+        child: BackdropFilter(
+          filter: ImageFilter.blur(sigmaX: sigma, sigmaY: sigma),
+          child: painted,
+        ),
+      );
+    }
+
+    final clipped = RepaintBoundary(
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(radius),
+        child: painted,
+      ),
+    );
+
+    final sized = Container(
+      width: widget.width,
+      height: widget.height,
+      constraints: widget.constraints,
+      margin: widget.margin,
+      child: clipped,
+    );
+
+    if (widget.onTap == null && !widget.enableTouchRipple) {
+      return sized;
+    }
 
     return GestureDetector(
       onTap: widget.onTap,
-      onTapDown: (d) => _triggerRipple(d.globalPosition),
+      onTapDown: widget.enableTouchRipple
+          ? (d) => _triggerRipple(d.globalPosition)
+          : null,
       behavior: widget.onTap != null
           ? HitTestBehavior.opaque
           : HitTestBehavior.translucent,
-      child: Container(
-        width: widget.width,
-        height: widget.height,
-        constraints: widget.constraints,
-        margin: widget.margin,
-        child: RepaintBoundary(
-          child: ClipRRect(
-            borderRadius: BorderRadius.circular(radius),
-            child: BackdropFilter(
-              filter: ImageFilter.blur(sigmaX: sigma, sigmaY: sigma),
-              child: AnimatedBuilder(
-                animation: _mergedAnimation,
-                builder: (context, child) {
-                  return CustomPaint(
-                    painter: _LiquidSurfacePainter(
-                      shaderCache: _shaderCache,
-                      fillColor: fill,
-                      borderRadius: radius,
-                      specularPhase: _specularController.value,
-                      enableSpecular: widget.enableAnimatedBorder,
-                      rippleOrigin: _rippleOrigin,
-                      rippleProgress: _rippleCurve.value,
-                      enableRipple: widget.enableTouchRipple,
-                      edgeGlow: widget.edgeGlow,
-                    ),
-                    child: Container(
-                      padding: widget.padding,
-                      child: child,
-                    ),
-                  );
-                },
-                child: RepaintBoundary(child: widget.child),
-              ),
-            ),
-          ),
-        ),
-      ),
+      child: sized,
     );
   }
 }
@@ -303,17 +425,17 @@ class _LiquidSurfacePainter extends CustomPainter {
         end: Alignment.bottomCenter,
         colors: [
           Color.lerp(
-            Colors.white.withValues(alpha: edgeGlow * 0.45),
+            Colors.white.withValues(alpha: (edgeGlow * 0.40).clamp(0.0, 1.0)),
             AppColors.glassHighlightRed,
             0.2,
           )!,
           Color.lerp(
-            Colors.white.withValues(alpha: edgeGlow * 0.08),
+            Colors.white.withValues(alpha: (edgeGlow * 0.06).clamp(0.0, 1.0)),
             AppColors.glassBorderRed,
             0.15,
           )!,
           Color.lerp(
-            Colors.white.withValues(alpha: edgeGlow * 0.20),
+            Colors.white.withValues(alpha: (edgeGlow * 0.18).clamp(0.0, 1.0)),
             AppColors.glassHighlightRed,
             0.1,
           )!,
@@ -405,7 +527,9 @@ class _LiquidSurfacePainter extends CustomPainter {
           ],
         ).createShader(
           Rect.fromCircle(
-              center: rippleOrigin, radius: 20 * rippleProgress + 1),
+            center: rippleOrigin,
+            radius: 20 * rippleProgress + 1,
+          ),
         );
         canvas.drawCircle(rippleOrigin, 20 * rippleProgress, _rippleGlowPaint);
       }
@@ -413,12 +537,12 @@ class _LiquidSurfacePainter extends CustomPainter {
 
     canvas.restore();
 
+    // Crisp optical inner rim without MaskFilter.blur (eliminates stacked blur pass)
     if (edgeGlow > 0 && shaderCache.edgeGlowShader != null) {
       _edgeGlowPaint
-        ..strokeWidth = 2.0 + edgeGlow * 6.0
-        ..maskFilter = MaskFilter.blur(BlurStyle.normal, 2.0 + edgeGlow * 6.0)
+        ..strokeWidth = 1.4
         ..shader = shaderCache.edgeGlowShader;
-      canvas.drawRRect(rrect.deflate(1.0), _edgeGlowPaint);
+      canvas.drawRRect(rrect.deflate(1.2), _edgeGlowPaint);
     }
 
     if (enableSpecular) {
