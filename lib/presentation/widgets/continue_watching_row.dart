@@ -15,7 +15,8 @@ class ContinueWatchingRow extends ConsumerStatefulWidget {
   const ContinueWatchingRow({super.key});
 
   @override
-  ConsumerState<ContinueWatchingRow> createState() => _ContinueWatchingRowState();
+  ConsumerState<ContinueWatchingRow> createState() =>
+      _ContinueWatchingRowState();
 }
 
 class _ContinueWatchingRowState extends ConsumerState<ContinueWatchingRow> {
@@ -42,9 +43,11 @@ class _ContinueWatchingRowState extends ConsumerState<ContinueWatchingRow> {
     }
 
     List<int>? seasons;
-    String? backdrop = item.posterUrl;
+    String? backdrop = item.backdropUrl ?? item.posterUrl;
     String? logo;
     String? desc;
+    int? year;
+    String? imdbId;
     try {
       final detail = ref
           .read(
@@ -60,10 +63,15 @@ class _ContinueWatchingRowState extends ConsumerState<ContinueWatchingRow> {
             : detail.backdropUrl!;
       }
       logo = detail?.logoUrl ?? detail?.tmdbLogoUrl;
-      desc = detail?.overview;
+      desc = detail?.overview ?? detail?.description;
+      year = detail?.releaseYear;
+      imdbId = detail?.imdbId;
     } catch (_) {}
 
     final isOffline = item.mediaType == 'offline';
+    // Note: VideoPlayerScreen applies WatchHistoryItem.computeResumePosition()
+    // (-3.0 seconds rewind, clamped >= 0.0) once on launch so all resume entry
+    // points (Continue Watching + Detail Page) start 3s behind without double-subtracting.
     Navigator.of(context, rootNavigator: true).push(
       PageRouteBuilder(
         transitionDuration: const Duration(milliseconds: 200),
@@ -77,6 +85,8 @@ class _ContinueWatchingRowState extends ConsumerState<ContinueWatchingRow> {
           season: item.season,
           episode: item.episode,
           seasons: seasons,
+          year: year,
+          imdbId: imdbId,
           startPosition: item.currentTime,
           posterUrl: item.posterUrl,
           backdropUrl: backdrop,
@@ -104,7 +114,7 @@ class _ContinueWatchingRowState extends ConsumerState<ContinueWatchingRow> {
     final history = ref.watch(watchHistoryProvider);
     if (history.isEmpty) return const SizedBox.shrink();
 
-    // Limit to 10 posts as requested
+    // Limit to 10 posts
     final items = history.take(10).toList();
     final isDeleteMode = ref.watch(continueWatchingDeleteModeProvider);
     final r = Responsive(context);
@@ -128,7 +138,9 @@ class _ContinueWatchingRowState extends ConsumerState<ContinueWatchingRow> {
               ),
               if (isDeleteMode)
                 TextButton(
-                  onPressed: () => ref.read(continueWatchingDeleteModeProvider.notifier).state = false,
+                  onPressed: () => ref
+                      .read(continueWatchingDeleteModeProvider.notifier)
+                      .state = false,
                   child: Text(
                     'Done',
                     style: GoogleFonts.inter(
@@ -152,27 +164,34 @@ class _ContinueWatchingRowState extends ConsumerState<ContinueWatchingRow> {
             separatorBuilder: (_, __) => const SizedBox(width: 16),
             itemBuilder: (context, index) {
               final item = items[index];
-              return _ContinueWatchingCard(
-                item: item,
-                isDeleteMode: isDeleteMode,
-                onDelete: () {
-                  ref.read(watchHistoryProvider.notifier).removeItem(
-                    item.tmdbId,
-                    mediaType: item.mediaType,
-                    season: item.season,
-                    episode: item.episode,
-                  );
-                },
-                onLongPress: () {
-                  ref.read(continueWatchingDeleteModeProvider.notifier).state = true;
-                },
-                onTap: () {
-                  if (isDeleteMode) {
-                    ref.read(continueWatchingDeleteModeProvider.notifier).state = false;
-                  } else {
-                    _resumePlayback(context, item);
-                  }
-                },
+              return RepaintBoundary(
+                child: _ContinueWatchingCard(
+                  key: ValueKey(item.uniqueKey),
+                  item: item,
+                  isDeleteMode: isDeleteMode,
+                  onDelete: () {
+                    ref.read(watchHistoryProvider.notifier).removeItem(
+                          item.tmdbId,
+                          mediaType: item.mediaType,
+                          season: item.season,
+                          episode: item.episode,
+                        );
+                  },
+                  onLongPress: () {
+                    ref
+                        .read(continueWatchingDeleteModeProvider.notifier)
+                        .state = true;
+                  },
+                  onTap: () {
+                    if (isDeleteMode) {
+                      ref
+                          .read(continueWatchingDeleteModeProvider.notifier)
+                          .state = false;
+                    } else {
+                      _resumePlayback(context, item);
+                    }
+                  },
+                ),
               );
             },
           ),
@@ -190,6 +209,7 @@ class _ContinueWatchingCard extends StatefulWidget {
   final VoidCallback onTap;
 
   const _ContinueWatchingCard({
+    super.key,
     required this.item,
     required this.isDeleteMode,
     required this.onDelete,
@@ -205,6 +225,7 @@ class _ContinueWatchingCardState extends State<_ContinueWatchingCard>
     with SingleTickerProviderStateMixin {
   late AnimationController _wiggleController;
   late Animation<double> _wiggleAnimation;
+  File? _verifiedLocalThumbFile;
 
   @override
   void initState() {
@@ -215,8 +236,8 @@ class _ContinueWatchingCardState extends State<_ContinueWatchingCard>
     );
 
     _wiggleAnimation = Tween<double>(
-      begin: -0.012, // ~ -0.7 degrees
-      end: 0.012,   // ~ +0.7 degrees
+      begin: -0.012,
+      end: 0.012,
     ).animate(CurvedAnimation(
       parent: _wiggleController,
       curve: Curves.easeInOut,
@@ -225,6 +246,8 @@ class _ContinueWatchingCardState extends State<_ContinueWatchingCard>
     if (widget.isDeleteMode) {
       _wiggleController.repeat(reverse: true);
     }
+
+    _syncLocalThumbnailFile(evictIfChanged: false);
   }
 
   @override
@@ -235,6 +258,32 @@ class _ContinueWatchingCardState extends State<_ContinueWatchingCard>
     } else if (!widget.isDeleteMode && oldWidget.isDeleteMode) {
       _wiggleController.stop();
       _wiggleController.reset();
+    }
+
+    if (widget.item.thumbnailPath != oldWidget.item.thumbnailPath ||
+        widget.item.thumbnailUpdatedAt != oldWidget.item.thumbnailUpdatedAt) {
+      _syncLocalThumbnailFile(evictIfChanged: true);
+    }
+  }
+
+  void _syncLocalThumbnailFile({required bool evictIfChanged}) {
+    final path = widget.item.thumbnailPath;
+    if (path == null || path.isEmpty) {
+      _verifiedLocalThumbFile = null;
+      return;
+    }
+    try {
+      final f = File(path);
+      if (f.existsSync() && f.lengthSync() > 64) {
+        if (evictIfChanged) {
+          PaintingBinding.instance.imageCache.evict(FileImage(f));
+        }
+        _verifiedLocalThumbFile = f;
+      } else {
+        _verifiedLocalThumbFile = null;
+      }
+    } catch (_) {
+      _verifiedLocalThumbFile = null;
     }
   }
 
@@ -293,7 +342,7 @@ class _ContinueWatchingCardState extends State<_ContinueWatchingCard>
           child: Stack(
             fit: StackFit.expand,
             children: [
-              // 1. Thumbnail
+              // 1. Live Captured Video Frame Thumbnail (fallback to TMDB backdrop/poster)
               _buildThumbnail(),
 
               // 2. Cinema Gradient Overlay
@@ -304,9 +353,9 @@ class _ContinueWatchingCardState extends State<_ContinueWatchingCard>
                       begin: Alignment.topCenter,
                       end: Alignment.bottomCenter,
                       colors: [
-                        Colors.black.withValues(alpha: 0.12),
-                        Colors.black.withValues(alpha: 0.18),
-                        Colors.black.withValues(alpha: 0.55),
+                        Colors.black.withValues(alpha: 0.10),
+                        Colors.black.withValues(alpha: 0.16),
+                        Colors.black.withValues(alpha: 0.56),
                         Colors.black.withValues(alpha: 0.90),
                       ],
                       stops: const [0.0, 0.35, 0.65, 1.0],
@@ -361,11 +410,11 @@ class _ContinueWatchingCardState extends State<_ContinueWatchingCard>
                         ],
                         Flexible(
                           child: Text(
-                            item.timeWatchedText,
+                            item.timeRemainingOrWatchedText,
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: GoogleFonts.inter(
-                              color: Colors.white.withValues(alpha: 0.68),
+                              color: Colors.white.withValues(alpha: 0.72),
                               fontSize: 10.5,
                               fontWeight: FontWeight.w500,
                               fontFeatures: AppTheme.tabularNums,
@@ -381,7 +430,7 @@ class _ContinueWatchingCardState extends State<_ContinueWatchingCard>
                         height: 3.5,
                         child: LinearProgressIndicator(
                           value: item.progress.clamp(0.0, 1.0),
-                          backgroundColor: Colors.white.withValues(alpha: 0.14),
+                          backgroundColor: Colors.white.withValues(alpha: 0.16),
                           valueColor: const AlwaysStoppedAnimation<Color>(
                             AppColors.primary,
                           ),
@@ -402,7 +451,7 @@ class _ContinueWatchingCardState extends State<_ContinueWatchingCard>
                       color: const Color(0xCC12141E),
                       shape: BoxShape.circle,
                       border: Border.all(
-                        color: Colors.white.withValues(alpha: 0.26),
+                        color: Colors.white.withValues(alpha: 0.28),
                         width: 1.1,
                       ),
                       boxShadow: const [
@@ -456,7 +505,8 @@ class _ContinueWatchingCardState extends State<_ContinueWatchingCard>
                 top: 8,
                 left: 8,
                 child: Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2.5),
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 7, vertical: 2.5),
                   decoration: BoxDecoration(
                     color: const Color(0xBD0D0E14),
                     borderRadius: BorderRadius.circular(6),
@@ -466,7 +516,7 @@ class _ContinueWatchingCardState extends State<_ContinueWatchingCard>
                     ),
                   ),
                   child: Text(
-                    item.mediaType == 'tv'
+                    item.normalizedMediaType == 'tv'
                         ? 'SERIES'
                         : item.mediaType.toUpperCase(),
                     style: GoogleFonts.inter(
@@ -483,25 +533,44 @@ class _ContinueWatchingCardState extends State<_ContinueWatchingCard>
         ),
       ),
     );
-}
+  }
 
   Widget _buildThumbnail() {
+    final localFile = _verifiedLocalThumbFile;
+    if (localFile != null) {
+      return Image.file(
+        localFile,
+        key: ValueKey(
+          '${localFile.path}:${widget.item.thumbnailUpdatedAt ?? widget.item.timestamp}',
+        ),
+        fit: BoxFit.cover,
+        gaplessPlayback: true,
+        filterQuality: FilterQuality.low,
+        errorBuilder: (_, __, ___) => _buildNetworkThumbnail(),
+      );
+    }
+    return _buildNetworkThumbnail();
+  }
+
+  Widget _buildNetworkThumbnail() {
     final item = widget.item;
     String? imageUrl;
 
     if (item.mediaType == 'movie') {
-      // Movie: Backdrop -> Poster
       imageUrl = item.backdropUrl ?? item.posterUrl;
     } else {
-      // Series: Episode Thumbnail -> Backdrop -> Season Poster (stored in posterUrl)
       imageUrl = item.thumbnailUrl ?? item.backdropUrl ?? item.posterUrl;
     }
-    
+
     if (imageUrl == null || imageUrl.isEmpty) {
       return Container(
         color: const Color(0xFF1A1A1A),
         child: const Center(
-          child: Icon(Icons.movie_filter_rounded, color: Colors.white12, size: 40),
+          child: Icon(
+            Icons.movie_filter_rounded,
+            color: Colors.white12,
+            size: 40,
+          ),
         ),
       );
     }
@@ -509,9 +578,8 @@ class _ContinueWatchingCardState extends State<_ContinueWatchingCard>
     return CachedNetworkImage(
       imageUrl: imageUrl,
       fit: BoxFit.cover,
-      // PERF: Decode at thumbnail size, not full resolution
-      memCacheWidth: 300,
-      memCacheHeight: 170,
+      memCacheWidth: 360,
+      memCacheHeight: 202,
       fadeOutDuration: Duration.zero,
       fadeInDuration: const Duration(milliseconds: 120),
       placeholder: (_, __) => Container(color: const Color(0xFF1A1A1A)),

@@ -10,8 +10,9 @@ import 'vidstack_slider.dart';
 import 'vidstack_volume_slider.dart';
 import 'vidstack_settings_popover.dart';
 
-/// Complete Vidstack 1:1 Player Overlay Layout.
-/// Matches layout arrangement, icons, micro-animations, and features of Vidstack Player.
+/// Complete Pro Vidstack Player Overlay Layout.
+/// Features tactile transport controls, timeline scrubber, speed/quality pills,
+/// nested settings popover, screen lock mode, and non-blocking HUD toast pills.
 class VidstackPlayerOverlay extends StatefulWidget {
   final PlayerController controller;
   final VoidCallback? onBack;
@@ -49,7 +50,7 @@ class _VidstackPlayerOverlayState extends State<VidstackPlayerOverlay>
   late final Animation<double> _popoverScaleAnim;
   late final Animation<double> _popoverFadeAnim;
 
-  // ─── Rewind & Forward Rotation + YouTube Collective Seek Timer ──────────
+  // ─── Rewind & Forward Rotation + Cumulative Seek Timer ──────────────────
   late final AnimationController _rewindRotateController;
   late final Animation<double> _rewindRotationAnim;
   int _rewindSecondsAccumulated = 0;
@@ -90,7 +91,6 @@ class _VidstackPlayerOverlayState extends State<VidstackPlayerOverlay>
       ),
     );
 
-    // Rewind rotation: crisp -22° turn, smooth cubic settle (no elastic jello)
     _rewindRotateController = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 240),
@@ -108,7 +108,6 @@ class _VidstackPlayerOverlayState extends State<VidstackPlayerOverlay>
       ),
     ]).animate(_rewindRotateController);
 
-    // Forward rotation: crisp +22° turn, smooth cubic settle
     _forwardRotateController = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 240),
@@ -133,7 +132,6 @@ class _VidstackPlayerOverlayState extends State<VidstackPlayerOverlay>
     widget.controller.skipBackward();
     _rewindRotateController.forward(from: 0.0);
 
-    // Dismiss opposing forward badge immediately
     _forwardTimer?.cancel();
     _showForwardBadge = false;
     _forwardSecondsAccumulated = 0;
@@ -159,7 +157,6 @@ class _VidstackPlayerOverlayState extends State<VidstackPlayerOverlay>
     widget.controller.skipForward();
     _forwardRotateController.forward(from: 0.0);
 
-    // Dismiss opposing rewind badge immediately
     _rewindTimer?.cancel();
     _showRewindBadge = false;
     _rewindSecondsAccumulated = 0;
@@ -192,7 +189,7 @@ class _VidstackPlayerOverlayState extends State<VidstackPlayerOverlay>
 
   void _startUnlockVanishTimer() {
     _unlockVanishTimer?.cancel();
-    _unlockVanishTimer = Timer(const Duration(seconds: 2), () {
+    _unlockVanishTimer = Timer(const Duration(milliseconds: 2400), () {
       if (mounted) {
         setState(() => _showUnlockButton = false);
       }
@@ -204,7 +201,8 @@ class _VidstackPlayerOverlayState extends State<VidstackPlayerOverlay>
     _startUnlockVanishTimer();
   }
 
-  void _toggleSettingsPopover([VidstackSettingsSubmenu menu = VidstackSettingsSubmenu.root]) {
+  void _toggleSettingsPopover(
+      [VidstackSettingsSubmenu menu = VidstackSettingsSubmenu.root]) {
     if (_showSettingsPopover && !_isClosingPopover && _popoverSubmenu == menu) {
       _closeSettingsPopover();
     } else {
@@ -247,10 +245,28 @@ class _VidstackPlayerOverlayState extends State<VidstackPlayerOverlay>
   String _getCleanTitle() {
     var t = widget.controller.title.trim();
     if (widget.controller.isTvShow) {
-      t = t.replaceAll(RegExp(r'[\s\-–—:]+(?:Season\s*\d+\s*)?(?:Episode|Ep\.?)\s*\d+.*$', caseSensitive: false), '');
-      t = t.replaceAll(RegExp(r'[\s\-–—:]+S\d+\s*E\d+.*$', caseSensitive: false), '');
-      t = t.replaceAll(RegExp(r'[\s\-–—:]+Season\s*\d+.*$', caseSensitive: false), '');
-      t = t.replaceAll(RegExp(r'^(?:Season\s*\d+\s*)?(?:Episode|Ep\.?)\s*\d+[\s\-–—:]*', caseSensitive: false), '');
+      t = t.replaceAll(
+        RegExp(
+          r'[\s\-–—:]+(?:Season\s*\d+\s*)?(?:Episode|Ep\.?)\s*\d+.*$',
+          caseSensitive: false,
+        ),
+        '',
+      );
+      t = t.replaceAll(
+        RegExp(r'[\s\-–—:]+S\d+\s*E\d+.*$', caseSensitive: false),
+        '',
+      );
+      t = t.replaceAll(
+        RegExp(r'[\s\-–—:]+Season\s*\d+.*$', caseSensitive: false),
+        '',
+      );
+      t = t.replaceAll(
+        RegExp(
+          r'^(?:Season\s*\d+\s*)?(?:Episode|Ep\.?)\s*\d+[\s\-–—:]*',
+          caseSensitive: false,
+        ),
+        '',
+      );
     }
     t = t.trim();
     return t.isEmpty ? widget.controller.title : t;
@@ -268,6 +284,7 @@ class _VidstackPlayerOverlayState extends State<VidstackPlayerOverlay>
       case VidstackSettingsSubmenu.speed:
       case VidstackSettingsSubmenu.quality:
       case VidstackSettingsSubmenu.servers:
+      case VidstackSettingsSubmenu.aspect:
         return safeRight + 12.0;
     }
   }
@@ -275,13 +292,13 @@ class _VidstackPlayerOverlayState extends State<VidstackPlayerOverlay>
   Alignment _getPopoverAlignment() {
     switch (_popoverSubmenu) {
       case VidstackSettingsSubmenu.subtitles:
-        return Alignment.bottomCenter;
       case VidstackSettingsSubmenu.audio:
         return Alignment.bottomCenter;
       case VidstackSettingsSubmenu.root:
       case VidstackSettingsSubmenu.speed:
       case VidstackSettingsSubmenu.quality:
       case VidstackSettingsSubmenu.servers:
+      case VidstackSettingsSubmenu.aspect:
         return const Alignment(0.40, 1.0);
     }
   }
@@ -291,26 +308,22 @@ class _VidstackPlayerOverlayState extends State<VidstackPlayerOverlay>
     return ListenableBuilder(
       listenable: widget.controller,
       builder: (context, _) {
-        // In PiP mode, NEVER show any controls or overlays
         if (widget.controller.isInPip) {
           return const SizedBox.shrink();
         }
 
-        // Locked mode: only show floating unlock pill with auto-vanish
         if (widget.controller.isLocked) {
           return _buildLockedOverlay();
         }
 
-        // Loading or Error states always visible
-        if (widget.controller.state == PlaybackState.extracting ||
-            widget.controller.state == PlaybackState.error) {
-          return _buildFullOverlay(context, alwaysVisible: true);
-        }
+        final bool isAlwaysVisibleState =
+            widget.controller.state == PlaybackState.extracting ||
+                widget.controller.state == PlaybackState.error;
 
-        // Normal mode: animated controls with 250ms cubic ease
-        final visible = widget.controller.controlsVisible;
+        final bool visible = isAlwaysVisibleState ||
+            (widget.controller.controlsVisible &&
+                !widget.controller.isAmbientPauseVisible);
 
-        // Auto close popover if controls were hidden
         if (!visible && _showSettingsPopover && !_isClosingPopover) {
           WidgetsBinding.instance.addPostFrameCallback((_) {
             if (mounted && _showSettingsPopover && !_isClosingPopover) {
@@ -319,16 +332,111 @@ class _VidstackPlayerOverlayState extends State<VidstackPlayerOverlay>
           });
         }
 
-        return AnimatedOpacity(
-          opacity: visible ? 1.0 : 0.0,
-          duration: VidstackTheme.normalAnim,
-          curve: Curves.easeOutCubic,
-          child: IgnorePointer(
-            ignoring: !visible,
-            child: _buildFullOverlay(context),
-          ),
+        return Stack(
+          fit: StackFit.expand,
+          children: [
+            AnimatedOpacity(
+              opacity: visible ? 1.0 : 0.0,
+              duration: VidstackTheme.normalAnim,
+              curve: Curves.easeOutCubic,
+              child: IgnorePointer(
+                ignoring: !visible,
+                child: _buildFullOverlay(context),
+              ),
+            ),
+
+            // Floating HUD Toast Pill (Quality Fallback, Aspect Fit, Speed, Audio/Subtitles)
+            _buildFloatingToastOverlay(),
+          ],
         );
       },
+    );
+  }
+
+  Widget _buildFloatingToastOverlay() {
+    return Positioned(
+      top: 58,
+      left: 24,
+      right: 24,
+      child: SafeArea(
+        bottom: false,
+        child: IgnorePointer(
+          child: Center(
+            child: ValueListenableBuilder<PlayerToastMessage?>(
+              valueListenable: widget.controller.toastNotifier,
+              builder: (context, toast, _) {
+                return AnimatedSwitcher(
+                  duration: const Duration(milliseconds: 200),
+                  switchInCurve: const Cubic(0.16, 1.0, 0.3, 1.0),
+                  switchOutCurve: Curves.easeInCubic,
+                  transitionBuilder: (child, anim) => FadeTransition(
+                    opacity: anim,
+                    child: SlideTransition(
+                      position: Tween<Offset>(
+                        begin: const Offset(0, -0.18),
+                        end: Offset.zero,
+                      ).animate(anim),
+                      child: child,
+                    ),
+                  ),
+                  child: toast == null
+                      ? const SizedBox.shrink()
+                      : Container(
+                          key: ValueKey(toast.id),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 14,
+                            vertical: 7.5,
+                          ),
+                          decoration: BoxDecoration(
+                            color: VidstackTheme.surfaceElevate,
+                            borderRadius: BorderRadius.circular(999),
+                            border: Border.all(
+                              color: toast.isWarning
+                                  ? VidstackTheme.brandBright
+                                      .withValues(alpha: 0.48)
+                                  : VidstackTheme.borderMedium,
+                              width: 1,
+                            ),
+                            boxShadow: const [
+                              BoxShadow(
+                                color: Colors.black87,
+                                blurRadius: 18,
+                                offset: Offset(0, 5),
+                              ),
+                            ],
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                toast.icon,
+                                size: 15,
+                                color: VidstackTheme.brandBright,
+                              ),
+                              const SizedBox(width: 7),
+                              Flexible(
+                                child: Text(
+                                  toast.message,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: GoogleFonts.inter(
+                                    color: VidstackTheme.textPrimary,
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w700,
+                                    letterSpacing: -0.1,
+                                    fontFeatures: VidstackTheme.tabularNums,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                );
+              },
+            ),
+          ),
+        ),
+      ),
     );
   }
 
@@ -339,8 +447,8 @@ class _VidstackPlayerOverlayState extends State<VidstackPlayerOverlay>
     final cur = widget.controller.currentSource;
     if (cur != null) {
       if (cur.quality > 0) return '${cur.quality}P';
-      final match =
-          RegExp(r'(\d{3,4}p|4k)', caseSensitive: false).firstMatch(cur.displayName);
+      final match = RegExp(r'(\d{3,4}p|4k)', caseSensitive: false)
+          .firstMatch(cur.displayName);
       if (match != null) return match.group(1)!.toUpperCase();
     }
     return '';
@@ -361,9 +469,45 @@ class _VidstackPlayerOverlayState extends State<VidstackPlayerOverlay>
               right: 0,
               child: SafeArea(
                 child: Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 12),
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 18, vertical: 12),
                   child: Row(
                     children: [
+                      AnimatedOpacity(
+                        opacity: _showUnlockButton ? 1.0 : 0.0,
+                        duration: const Duration(milliseconds: 220),
+                        curve: Curves.easeOutCubic,
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 11,
+                            vertical: 6,
+                          ),
+                          decoration: BoxDecoration(
+                            color: VidstackTheme.surfaceGlass,
+                            borderRadius: BorderRadius.circular(999),
+                            border:
+                                Border.all(color: VidstackTheme.borderSubtle),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              VidstackIcon.lock(
+                                size: 13,
+                                color: VidstackTheme.textMuted,
+                              ),
+                              const SizedBox(width: 6),
+                              Text(
+                                'Controls Locked',
+                                style: GoogleFonts.inter(
+                                  color: VidstackTheme.textSecondary,
+                                  fontSize: 11.5,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
                       const Spacer(),
                       AnimatedOpacity(
                         opacity: _showUnlockButton ? 1.0 : 0.0,
@@ -373,10 +517,11 @@ class _VidstackPlayerOverlayState extends State<VidstackPlayerOverlay>
                           ignoring: !_showUnlockButton,
                           child: VidstackButton(
                             size: 38,
-                            width: 98,
+                            width: 102,
                             backgroundColor: VidstackTheme.surfaceElevate,
                             border: Border.all(
-                              color: VidstackTheme.brandBright.withValues(alpha: 0.65),
+                              color: VidstackTheme.brandBright
+                                  .withValues(alpha: 0.65),
                               width: 1.2,
                             ),
                             boxShadow: const [
@@ -418,6 +563,7 @@ class _VidstackPlayerOverlayState extends State<VidstackPlayerOverlay>
                 ),
               ),
             ),
+            _buildFloatingToastOverlay(),
           ],
         ),
       ),
@@ -426,7 +572,7 @@ class _VidstackPlayerOverlayState extends State<VidstackPlayerOverlay>
 
   // ─── FULL CONTROLS OVERLAY ───────────────────────────────────────────────
 
-  Widget _buildFullOverlay(BuildContext context, {bool alwaysVisible = false}) {
+  Widget _buildFullOverlay(BuildContext context) {
     final safeBottom = MediaQuery.of(context).padding.bottom;
     final popoverBottom = (safeBottom + 56.0).clamp(42.0, 78.0);
 
@@ -447,13 +593,10 @@ class _VidstackPlayerOverlayState extends State<VidstackPlayerOverlay>
         } else if (details.localPosition.dx > screenWidth * 0.65) {
           _handleSkipForward();
         }
-        // Center area (0.35 <= dx <= 0.65) is a dead zone: NEVER seek forward/backward or toggle play
       },
       onDoubleTap: () {},
       child: Container(
-        decoration: const BoxDecoration(
-          color: Colors.transparent,
-        ),
+        color: Colors.transparent,
         child: Stack(
           children: [
             // Top Scrim
@@ -463,7 +606,10 @@ class _VidstackPlayerOverlayState extends State<VidstackPlayerOverlay>
               right: 0,
               height: 120,
               child: IgnorePointer(
-                child: Container(decoration: const BoxDecoration(gradient: VidstackTheme.topScrim)),
+                child: Container(
+                  decoration:
+                      const BoxDecoration(gradient: VidstackTheme.topScrim),
+                ),
               ),
             ),
 
@@ -472,13 +618,16 @@ class _VidstackPlayerOverlayState extends State<VidstackPlayerOverlay>
               bottom: 0,
               left: 0,
               right: 0,
-              height: 140,
+              height: 144,
               child: IgnorePointer(
-                child: Container(decoration: const BoxDecoration(gradient: VidstackTheme.bottomScrim)),
+                child: Container(
+                  decoration:
+                      const BoxDecoration(gradient: VidstackTheme.bottomScrim),
+                ),
               ),
             ),
 
-            // 1. Top Bar (Back on Left, Clean Title Center, Lock on Right only)
+            // 1. Top Bar
             Positioned(
               top: 0,
               left: 0,
@@ -491,7 +640,7 @@ class _VidstackPlayerOverlayState extends State<VidstackPlayerOverlay>
               child: _buildCenterControls(),
             ),
 
-            // 3. Bottom Controls Deck (Slider + Action Row)
+            // 3. Bottom Controls Deck
             Positioned(
               bottom: 0,
               left: 0,
@@ -499,7 +648,7 @@ class _VidstackPlayerOverlayState extends State<VidstackPlayerOverlay>
               child: _buildBottomDeck(context),
             ),
 
-            // 4. Floating Vidstack Settings Popover (Rendered AFTER Bottom Deck so it is on TOP of slider)
+            // 4. Floating Vidstack Settings Popover
             if (_showSettingsPopover)
               AnimatedPositioned(
                 duration: const Duration(milliseconds: 220),
@@ -529,13 +678,15 @@ class _VidstackPlayerOverlayState extends State<VidstackPlayerOverlay>
 
   Widget _buildTopBar(BuildContext context) {
     final qualityBadge = _getActiveQualityBadge();
+    final speed = widget.controller.playbackSpeed;
+    final showSpeedChip = (speed - 1.0).abs() > 0.01;
 
     return SafeArea(
       child: Padding(
         padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 10),
         child: Row(
           children: [
-            // Back Button (40x40 Cinema Obsidian Circle with 1px optical rim)
+            // Back Button
             VidstackButton(
               isCircle: true,
               size: 40,
@@ -569,7 +720,8 @@ class _VidstackPlayerOverlayState extends State<VidstackPlayerOverlay>
                             color: VidstackTheme.brandSubtle,
                             borderRadius: BorderRadius.circular(999),
                             border: Border.all(
-                              color: VidstackTheme.brandBright.withValues(alpha: 0.45),
+                              color: VidstackTheme.brandBright
+                                  .withValues(alpha: 0.45),
                               width: 1,
                             ),
                           ),
@@ -608,6 +760,39 @@ class _VidstackPlayerOverlayState extends State<VidstackPlayerOverlay>
               ),
             ),
 
+            // Active Speed Pill (when speed != 1.0x)
+            if (showSpeedChip) ...[
+              GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onTap: () {
+                  HapticFeedback.selectionClick();
+                  _toggleSettingsPopover(VidstackSettingsSubmenu.speed);
+                },
+                child: Container(
+                  height: 32,
+                  padding: const EdgeInsets.symmetric(horizontal: 9),
+                  alignment: Alignment.center,
+                  decoration: BoxDecoration(
+                    color: VidstackTheme.brandSubtle,
+                    borderRadius: BorderRadius.circular(999),
+                    border: Border.all(
+                      color: VidstackTheme.brandBright.withValues(alpha: 0.40),
+                    ),
+                  ),
+                  child: Text(
+                    '$speed×',
+                    style: GoogleFonts.inter(
+                      color: Colors.white,
+                      fontSize: 11,
+                      fontWeight: FontWeight.w700,
+                      fontFeatures: VidstackTheme.tabularNums,
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 6),
+            ],
+
             // Quick Quality Pill (opens Quality menu directly)
             if (qualityBadge.isNotEmpty) ...[
               GestureDetector(
@@ -625,15 +810,29 @@ class _VidstackPlayerOverlayState extends State<VidstackPlayerOverlay>
                     borderRadius: BorderRadius.circular(999),
                     border: Border.all(color: VidstackTheme.borderSubtle),
                   ),
-                  child: Text(
-                    qualityBadge,
-                    style: GoogleFonts.inter(
-                      color: VidstackTheme.textSecondary,
-                      fontSize: 11,
-                      fontWeight: FontWeight.w700,
-                      letterSpacing: 0.4,
-                      fontFeatures: VidstackTheme.tabularNums,
-                    ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Container(
+                        width: 5.5,
+                        height: 5.5,
+                        decoration: const BoxDecoration(
+                          color: VidstackTheme.brandBright,
+                          shape: BoxShape.circle,
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      Text(
+                        qualityBadge,
+                        style: GoogleFonts.inter(
+                          color: VidstackTheme.textPrimary,
+                          fontSize: 11,
+                          fontWeight: FontWeight.w700,
+                          letterSpacing: 0.4,
+                          fontFeatures: VidstackTheme.tabularNums,
+                        ),
+                      ),
+                    ],
                   ),
                 ),
               ),
@@ -705,7 +904,11 @@ class _VidstackPlayerOverlayState extends State<VidstackPlayerOverlay>
         mainAxisSize: MainAxisSize.min,
         children: [
           if (!isForward) ...[
-            const Icon(Icons.fast_rewind_rounded, color: Colors.white, size: 13),
+            const Icon(
+              Icons.fast_rewind_rounded,
+              color: Colors.white,
+              size: 13,
+            ),
             const SizedBox(width: 4),
           ],
           Text(
@@ -719,14 +922,21 @@ class _VidstackPlayerOverlayState extends State<VidstackPlayerOverlay>
           ),
           if (isForward) ...[
             const SizedBox(width: 4),
-            const Icon(Icons.fast_forward_rounded, color: Colors.white, size: 13),
+            const Icon(
+              Icons.fast_forward_rounded,
+              color: Colors.white,
+              size: 13,
+            ),
           ],
         ],
       ),
     );
   }
 
-  Widget _buildPlaybackButtons({bool showLoading = false, bool isCompleted = false}) {
+  Widget _buildPlaybackButtons({
+    bool showLoading = false,
+    bool isCompleted = false,
+  }) {
     return GestureDetector(
       behavior: HitTestBehavior.opaque,
       onTap: () {
@@ -739,6 +949,28 @@ class _VidstackPlayerOverlayState extends State<VidstackPlayerOverlay>
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.center,
           children: [
+            // Optional Previous Episode Button
+            if (widget.controller.hasPreviousEpisode &&
+                widget.controller.onPreviousEpisode != null) ...[
+              VidstackButton(
+                isCircle: true,
+                size: 42,
+                backgroundColor: VidstackTheme.surfaceGlass,
+                border: Border.all(color: VidstackTheme.borderSubtle),
+                tooltip: 'Previous Episode',
+                onTap: () {
+                  HapticFeedback.lightImpact();
+                  widget.controller.previousEpisode();
+                },
+                child: const Icon(
+                  Icons.skip_previous_rounded,
+                  color: VidstackTheme.textPrimary,
+                  size: 22,
+                ),
+              ),
+              const SizedBox(width: 22),
+            ],
+
             // Skip Backward 10s
             Stack(
               clipBehavior: Clip.none,
@@ -751,7 +983,8 @@ class _VidstackPlayerOverlayState extends State<VidstackPlayerOverlay>
                     size: 52,
                     triggerOnTapDown: true,
                     backgroundColor: VidstackTheme.surfaceGlass,
-                    border: Border.all(color: VidstackTheme.borderMedium, width: 1),
+                    border:
+                        Border.all(color: VidstackTheme.borderMedium, width: 1),
                     boxShadow: const [
                       BoxShadow(
                         color: Colors.black45,
@@ -867,7 +1100,6 @@ class _VidstackPlayerOverlayState extends State<VidstackPlayerOverlay>
                                 )
                               : Padding(
                                   key: const ValueKey('play'),
-                                  // Optical play-triangle nudge (+2px right so triangle appears centered)
                                   padding: const EdgeInsets.only(left: 2),
                                   child: VidstackIcon.play(
                                     size: 32,
@@ -891,7 +1123,8 @@ class _VidstackPlayerOverlayState extends State<VidstackPlayerOverlay>
                     size: 52,
                     triggerOnTapDown: true,
                     backgroundColor: VidstackTheme.surfaceGlass,
-                    border: Border.all(color: VidstackTheme.borderMedium, width: 1),
+                    border:
+                        Border.all(color: VidstackTheme.borderMedium, width: 1),
                     boxShadow: const [
                       BoxShadow(
                         color: Colors.black45,
@@ -927,6 +1160,28 @@ class _VidstackPlayerOverlayState extends State<VidstackPlayerOverlay>
                   ),
               ],
             ),
+
+            // Optional Next Episode Button
+            if (widget.controller.hasNextEpisode &&
+                widget.controller.onNextEpisode != null) ...[
+              const SizedBox(width: 22),
+              VidstackButton(
+                isCircle: true,
+                size: 42,
+                backgroundColor: VidstackTheme.surfaceGlass,
+                border: Border.all(color: VidstackTheme.borderSubtle),
+                tooltip: 'Next Episode',
+                onTap: () {
+                  HapticFeedback.lightImpact();
+                  widget.controller.nextEpisode();
+                },
+                child: const Icon(
+                  Icons.skip_next_rounded,
+                  color: VidstackTheme.textPrimary,
+                  size: 22,
+                ),
+              ),
+            ],
           ],
         ),
       ),
@@ -935,14 +1190,18 @@ class _VidstackPlayerOverlayState extends State<VidstackPlayerOverlay>
 
   Widget _buildErrorView() {
     return Container(
-      constraints: const BoxConstraints(maxWidth: 320),
+      constraints: const BoxConstraints(maxWidth: 340),
       padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 20),
       decoration: BoxDecoration(
         color: VidstackTheme.surfaceElevate,
         borderRadius: BorderRadius.circular(18),
         border: Border.all(color: VidstackTheme.borderMedium),
         boxShadow: const [
-          BoxShadow(color: Colors.black87, blurRadius: 24, offset: Offset(0, 8)),
+          BoxShadow(
+            color: Colors.black87,
+            blurRadius: 24,
+            offset: Offset(0, 8),
+          ),
         ],
       ),
       child: Column(
@@ -984,7 +1243,8 @@ class _VidstackPlayerOverlayState extends State<VidstackPlayerOverlay>
               backgroundColor: VidstackTheme.brand,
               foregroundColor: Colors.white,
               elevation: 0,
-              padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 10),
+              padding:
+                  const EdgeInsets.symmetric(horizontal: 18, vertical: 10),
               shape: RoundedRectangleBorder(
                 borderRadius: BorderRadius.circular(999),
               ),
@@ -1006,7 +1266,8 @@ class _VidstackPlayerOverlayState extends State<VidstackPlayerOverlay>
         (_popoverSubmenu == VidstackSettingsSubmenu.root ||
             _popoverSubmenu == VidstackSettingsSubmenu.speed ||
             _popoverSubmenu == VidstackSettingsSubmenu.quality ||
-            _popoverSubmenu == VidstackSettingsSubmenu.servers);
+            _popoverSubmenu == VidstackSettingsSubmenu.servers ||
+            _popoverSubmenu == VidstackSettingsSubmenu.aspect);
     final hasActiveSubtitles = widget.controller.isSubtitleActive;
 
     return SafeArea(
@@ -1089,19 +1350,20 @@ class _VidstackPlayerOverlayState extends State<VidstackPlayerOverlay>
                                 HapticFeedback.selectionClick();
                                 widget.controller.markControlInteraction();
                                 setState(
-                                  () => _showCountdownTime = !_showCountdownTime,
+                                  () =>
+                                      _showCountdownTime = !_showCountdownTime,
                                 );
                               },
                               child: Container(
                                 padding: const EdgeInsets.symmetric(
-                                  horizontal: 8,
-                                  vertical: 4,
+                                  horizontal: 9,
+                                  vertical: 4.5,
                                 ),
                                 decoration: BoxDecoration(
-                                  color: Colors.white.withValues(alpha: 0.06),
+                                  color: Colors.white.withValues(alpha: 0.07),
                                   borderRadius: BorderRadius.circular(999),
                                   border: Border.all(
-                                    color: Colors.white.withValues(alpha: 0.08),
+                                    color: Colors.white.withValues(alpha: 0.10),
                                   ),
                                 ),
                                 child: Row(
@@ -1127,7 +1389,8 @@ class _VidstackPlayerOverlayState extends State<VidstackPlayerOverlay>
                                           fontSize: isCompact ? 10.5 : 12,
                                           fontWeight: FontWeight.w500,
                                           letterSpacing: -0.1,
-                                          fontFeatures: VidstackTheme.tabularNums,
+                                          fontFeatures:
+                                              VidstackTheme.tabularNums,
                                         ),
                                       ),
                                   ],

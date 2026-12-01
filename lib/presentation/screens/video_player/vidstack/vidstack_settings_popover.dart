@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:better_player_plus/better_player_plus.dart';
+import '../../../providers/playback_settings_provider.dart';
 import '../player_controller.dart';
 import 'vidstack_icons.dart';
 import 'vidstack_theme.dart';
@@ -12,14 +13,12 @@ enum VidstackSettingsSubmenu {
   servers,
   audio,
   subtitles,
+  aspect,
 }
 
-/// Vidstack Nested Popover Settings Menu.
-/// Features:
-/// - Ultra-premium obsidian frosted glass card with BackdropFilter blur
-/// - Adaptive responsive height & width for all screen sizes (never overflows)
-/// - Speed, Quality, and Audio submenus (Resize, Server, and Subtitle removed)
-/// - Smooth animated transitions and checkmark indicators
+/// Pro Vidstack Nested Popover Settings Menu.
+/// Supports Quality (multi-link + HLS variants + Auto), Playback Speed,
+/// Audio Tracks, Subtitles/CC, Server Mirrors, and Video Fit.
 class VidstackSettingsPopover extends StatefulWidget {
   final PlayerController controller;
   final VoidCallback onClose;
@@ -33,11 +32,11 @@ class VidstackSettingsPopover extends StatefulWidget {
   });
 
   @override
-  State<VidstackSettingsPopover> createState() => _VidstackSettingsPopoverState();
+  State<VidstackSettingsPopover> createState() =>
+      _VidstackSettingsPopoverState();
 }
 
-class _VidstackSettingsPopoverState extends State<VidstackSettingsPopover>
-    with SingleTickerProviderStateMixin {
+class _VidstackSettingsPopoverState extends State<VidstackSettingsPopover> {
   late VidstackSettingsSubmenu _currentMenu;
   bool _isForward = true;
 
@@ -59,6 +58,7 @@ class _VidstackSettingsPopoverState extends State<VidstackSettingsPopover>
   }
 
   void _navigateTo(VidstackSettingsSubmenu menu) {
+    widget.controller.markControlInteraction();
     setState(() {
       _isForward = true;
       _currentMenu = menu;
@@ -66,6 +66,7 @@ class _VidstackSettingsPopoverState extends State<VidstackSettingsPopover>
   }
 
   void _navigateBack() {
+    widget.controller.markControlInteraction();
     if (widget.initialMenu != VidstackSettingsSubmenu.root &&
         _currentMenu == widget.initialMenu) {
       widget.onClose();
@@ -78,19 +79,23 @@ class _VidstackSettingsPopoverState extends State<VidstackSettingsPopover>
   }
 
   String _getSpeedLabel(double speed) {
-    if (speed == 1.0) return '1.0x (Normal)';
-    return '${speed}x';
+    if ((speed - 1.0).abs() < 0.01) return 'Normal (1.0×)';
+    return '$speed×';
   }
 
   String _getQualityLabel() {
     if (widget.controller.selectedResolution.isNotEmpty) {
-      return widget.controller.selectedResolution.toUpperCase();
+      final sel = widget.controller.selectedResolution;
+      return sel.toLowerCase() == 'auto' ? 'Auto' : sel.toUpperCase();
     }
     final cur = widget.controller.currentSource;
     if (cur != null) {
-      if (cur.quality > 0) return '${cur.quality}p'.toUpperCase();
-      final match = RegExp(r'(\d{3,4}p|4k)', caseSensitive: false).firstMatch(cur.displayName);
-      if (match != null) return match.group(1)!.toUpperCase();
+      if (cur.quality > 0) return '${cur.quality}P';
+      final h = PlaybackQualityHelper.parseHeight(cur.displayName);
+      if (h != null) {
+        return PlaybackQualityHelper.normalizeQualityLabel(null, height: h)
+            .toUpperCase();
+      }
     }
     return '720P';
   }
@@ -103,6 +108,11 @@ class _VidstackSettingsPopoverState extends State<VidstackSettingsPopover>
     return widget.controller.audioTracks.isNotEmpty
         ? (widget.controller.audioTracks.first.label ?? 'Default')
         : 'Default';
+  }
+
+  String _getSubtitleLabel() {
+    if (!widget.controller.isSubtitleActive) return 'Off';
+    return widget.controller.currentSubtitleSource?.name ?? 'On';
   }
 
   String _getServerLabel() {
@@ -122,6 +132,7 @@ class _VidstackSettingsPopoverState extends State<VidstackSettingsPopover>
       case VidstackSettingsSubmenu.speed:
       case VidstackSettingsSubmenu.quality:
       case VidstackSettingsSubmenu.servers:
+      case VidstackSettingsSubmenu.aspect:
         return 52.0;
     }
   }
@@ -129,69 +140,70 @@ class _VidstackSettingsPopoverState extends State<VidstackSettingsPopover>
   @override
   Widget build(BuildContext context) {
     final media = MediaQuery.of(context);
-    final popoverWidth = (media.size.width * 0.65).clamp(210.0, 260.0);
-    final popoverMaxHeight = (media.size.height * 0.72).clamp(160.0, 275.0);
+    final popoverWidth = (media.size.width * 0.65).clamp(220.0, 274.0);
+    final popoverMaxHeight = (media.size.height * 0.74).clamp(170.0, 290.0);
 
-    return Column(
-      mainAxisSize: MainAxisSize.min,
-      crossAxisAlignment: CrossAxisAlignment.end,
-      children: [
-        ConstrainedBox(
-          constraints: BoxConstraints(
-            maxWidth: popoverWidth,
-            maxHeight: popoverMaxHeight,
-          ),
-          child: ClipRRect(
-            borderRadius: BorderRadius.circular(18),
-            child: Container(
-              width: popoverWidth,
-              decoration: BoxDecoration(
-                color: VidstackTheme.surfaceElevate,
-                borderRadius: BorderRadius.circular(18),
-                border: Border.all(
-                  color: VidstackTheme.borderMedium,
-                  width: 1.0,
-                ),
-                boxShadow: const [
-                  BoxShadow(
-                    color: Colors.black87,
-                    blurRadius: 32,
-                    spreadRadius: 1,
-                    offset: Offset(0, 10),
+    return RepaintBoundary(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.end,
+        children: [
+          ConstrainedBox(
+            constraints: BoxConstraints(
+              maxWidth: popoverWidth,
+              maxHeight: popoverMaxHeight,
+            ),
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(18),
+              child: Container(
+                width: popoverWidth,
+                decoration: BoxDecoration(
+                  color: VidstackTheme.surfaceElevate,
+                  borderRadius: BorderRadius.circular(18),
+                  border: Border.all(
+                    color: VidstackTheme.borderMedium,
+                    width: 1.0,
                   ),
-                ],
-              ),
-              child: AnimatedSwitcher(
-                duration: const Duration(milliseconds: 180),
-                switchInCurve: Curves.easeOutCubic,
-                switchOutCurve: Curves.easeInCubic,
-                transitionBuilder: (child, animation) {
-                  final inOffset = _isForward
-                      ? const Offset(0.08, 0.0)
-                      : const Offset(-0.08, 0.0);
-                  return SlideTransition(
-                    position: Tween<Offset>(begin: inOffset, end: Offset.zero)
-                        .animate(animation),
-                    child: FadeTransition(opacity: animation, child: child),
-                  );
-                },
-                child: _buildSubmenuView(popoverMaxHeight),
+                  boxShadow: const [
+                    BoxShadow(
+                      color: Colors.black87,
+                      blurRadius: 32,
+                      spreadRadius: 1,
+                      offset: Offset(0, 10),
+                    ),
+                  ],
+                ),
+                child: AnimatedSwitcher(
+                  duration: const Duration(milliseconds: 180),
+                  switchInCurve: Curves.easeOutCubic,
+                  switchOutCurve: Curves.easeInCubic,
+                  transitionBuilder: (child, animation) {
+                    final inOffset = _isForward
+                        ? const Offset(0.08, 0.0)
+                        : const Offset(-0.08, 0.0);
+                    return SlideTransition(
+                      position: Tween<Offset>(begin: inOffset, end: Offset.zero)
+                          .animate(animation),
+                      child: FadeTransition(opacity: animation, child: child),
+                    );
+                  },
+                  child: _buildSubmenuView(popoverMaxHeight),
+                ),
               ),
             ),
           ),
-        ),
-        // Caret pointer pointing down towards the active button
-        Padding(
-          padding: EdgeInsets.only(right: _getCaretRightPadding()),
-          child: const CustomPaint(
-            size: Size(14, 7),
-            painter: _CaretPainter(
-              color: VidstackTheme.surfaceElevate,
-              borderColor: VidstackTheme.borderMedium,
+          Padding(
+            padding: EdgeInsets.only(right: _getCaretRightPadding()),
+            child: const CustomPaint(
+              size: Size(14, 7),
+              painter: _CaretPainter(
+                color: VidstackTheme.surfaceElevate,
+                borderColor: VidstackTheme.borderMedium,
+              ),
             ),
           ),
-        ),
-      ],
+        ],
+      ),
     );
   }
 
@@ -209,6 +221,8 @@ class _VidstackSettingsPopoverState extends State<VidstackSettingsPopover>
         return _buildAudioMenu(maxHeight);
       case VidstackSettingsSubmenu.subtitles:
         return _buildSubtitleMenu(maxHeight);
+      case VidstackSettingsSubmenu.aspect:
+        return _buildAspectMenu(maxHeight);
     }
   }
 
@@ -222,7 +236,6 @@ class _VidstackSettingsPopoverState extends State<VidstackSettingsPopover>
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          // Header
           Padding(
             padding: const EdgeInsets.fromLTRB(14, 12, 12, 8),
             child: Row(
@@ -230,12 +243,12 @@ class _VidstackSettingsPopoverState extends State<VidstackSettingsPopover>
                 VidstackIcon.settings(size: 15, color: VidstackTheme.textMuted),
                 const SizedBox(width: 8),
                 Text(
-                  'Settings',
+                  'Playback Settings',
                   style: GoogleFonts.inter(
                     color: VidstackTheme.textSecondary,
                     fontSize: 12,
                     fontWeight: FontWeight.w700,
-                    letterSpacing: 0.5,
+                    letterSpacing: 0.3,
                   ),
                 ),
                 const Spacer(),
@@ -248,24 +261,19 @@ class _VidstackSettingsPopoverState extends State<VidstackSettingsPopover>
                       color: Colors.white.withValues(alpha: 0.08),
                       shape: BoxShape.circle,
                     ),
-                    child: const Icon(Icons.close_rounded, size: 14, color: VidstackTheme.textMuted),
+                    child: const Icon(
+                      Icons.close_rounded,
+                      size: 14,
+                      color: VidstackTheme.textMuted,
+                    ),
                   ),
                 ),
               ],
             ),
           ),
-
           const Divider(color: VidstackTheme.borderSubtle, height: 1),
 
-          // 1. Playback Speed
-          _buildRootRow(
-            icon: VidstackIcon.speed(size: 17),
-            title: 'Speed',
-            value: _getSpeedLabel(widget.controller.playbackSpeed),
-            onTap: () => _navigateTo(VidstackSettingsSubmenu.speed),
-          ),
-
-          // 2. Quality
+          // 1. Quality
           _buildRootRow(
             icon: VidstackIcon.quality(size: 17),
             title: 'Quality',
@@ -273,22 +281,53 @@ class _VidstackSettingsPopoverState extends State<VidstackSettingsPopover>
             onTap: () => _navigateTo(VidstackSettingsSubmenu.quality),
           ),
 
-          // 3. Server / Source (when multiple mirrors/sources exist)
-          if (widget.controller.currentServers.length > 1 ||
-              widget.controller.sources.length > 1)
-            _buildRootRow(
-              icon: const Icon(Icons.dns_rounded, size: 17, color: Colors.white),
-              title: 'Server',
-              value: _getServerLabel(),
-              onTap: () => _navigateTo(VidstackSettingsSubmenu.servers),
-            ),
+          // 2. Playback Speed
+          _buildRootRow(
+            icon: VidstackIcon.speed(size: 17),
+            title: 'Speed',
+            value: _getSpeedLabel(widget.controller.playbackSpeed),
+            onTap: () => _navigateTo(VidstackSettingsSubmenu.speed),
+          ),
 
-          // 4. Audio Track
+          // 3. Audio Track
           _buildRootRow(
             icon: VidstackIcon.audio(size: 17),
             title: 'Audio',
             value: _getAudioLabel(),
             onTap: () => _navigateTo(VidstackSettingsSubmenu.audio),
+          ),
+
+          // 4. Subtitles / CC
+          _buildRootRow(
+            icon: VidstackIcon.captions(
+              size: 17,
+              isActive: widget.controller.isSubtitleActive,
+            ),
+            title: 'Subtitles',
+            value: _getSubtitleLabel(),
+            onTap: () => _navigateTo(VidstackSettingsSubmenu.subtitles),
+          ),
+
+          // 5. Server / Source (when multiple mirrors/sources exist)
+          if (widget.controller.currentServers.length > 1 ||
+              widget.controller.sources.length > 1)
+            _buildRootRow(
+              icon: const Icon(
+                Icons.dns_rounded,
+                size: 17,
+                color: Colors.white,
+              ),
+              title: 'Server',
+              value: _getServerLabel(),
+              onTap: () => _navigateTo(VidstackSettingsSubmenu.servers),
+            ),
+
+          // 6. Video Fit / Aspect Ratio
+          _buildRootRow(
+            icon: VidstackIcon.aspect(size: 17),
+            title: 'Video Fit',
+            value: widget.controller.resizeModeLabel,
+            onTap: () => _navigateTo(VidstackSettingsSubmenu.aspect),
           ),
 
           const SizedBox(height: 6),
@@ -308,7 +347,7 @@ class _VidstackSettingsPopoverState extends State<VidstackSettingsPopover>
       splashColor: Colors.white10,
       highlightColor: Colors.white.withValues(alpha: 0.05),
       child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 9),
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8.5),
         child: Row(
           children: [
             SizedBox(width: 22, height: 22, child: Center(child: icon)),
@@ -323,7 +362,7 @@ class _VidstackSettingsPopoverState extends State<VidstackSettingsPopover>
             ),
             const Spacer(),
             ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 95),
+              constraints: const BoxConstraints(maxWidth: 104),
               child: Text(
                 value,
                 maxLines: 1,
@@ -332,12 +371,16 @@ class _VidstackSettingsPopoverState extends State<VidstackSettingsPopover>
                 style: GoogleFonts.inter(
                   color: VidstackTheme.textMuted,
                   fontSize: 12,
-                  fontWeight: FontWeight.w500,
+                  fontWeight: FontWeight.w600,
+                  fontFeatures: VidstackTheme.tabularNums,
                 ),
               ),
             ),
             const SizedBox(width: 6),
-            VidstackIcon.chevronRight(size: 13, color: VidstackTheme.textMuted),
+            VidstackIcon.chevronRight(
+              size: 13,
+              color: VidstackTheme.textMuted,
+            ),
           ],
         ),
       ),
@@ -347,8 +390,9 @@ class _VidstackSettingsPopoverState extends State<VidstackSettingsPopover>
   // ─── SUBMENU HEADER ────────────────────────────────────────────────────
 
   Widget _buildSubmenuHeader(String title, {Widget? icon}) {
-    final bool isDirectModal = widget.initialMenu != VidstackSettingsSubmenu.root &&
-        _currentMenu == widget.initialMenu;
+    final bool isDirectModal =
+        widget.initialMenu != VidstackSettingsSubmenu.root &&
+            _currentMenu == widget.initialMenu;
 
     return Padding(
       padding: const EdgeInsets.fromLTRB(12, 10, 10, 8),
@@ -398,7 +442,11 @@ class _VidstackSettingsPopoverState extends State<VidstackSettingsPopover>
                 color: Colors.white.withValues(alpha: 0.08),
                 shape: BoxShape.circle,
               ),
-              child: const Icon(Icons.close_rounded, size: 14, color: Colors.white),
+              child: const Icon(
+                Icons.close_rounded,
+                size: 14,
+                color: Colors.white,
+              ),
             ),
           ),
         ],
@@ -409,7 +457,7 @@ class _VidstackSettingsPopoverState extends State<VidstackSettingsPopover>
   // ─── SPEED SUBMENU ─────────────────────────────────────────────────────
 
   Widget _buildSpeedMenu(double maxHeight) {
-    const speeds = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
+    const speeds = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
     final currentSpeed = widget.controller.playbackSpeed;
 
     return Column(
@@ -429,10 +477,10 @@ class _VidstackSettingsPopoverState extends State<VidstackSettingsPopover>
               children: speeds.map((s) {
                 final isSelected = (currentSpeed - s).abs() < 0.01;
                 return _buildOptionRow(
-                  title: s == 1.0 ? '1.0x (Normal)' : '${s}x',
+                  title: s == 1.0 ? 'Normal (1.0×)' : '$s×',
                   isSelected: isSelected,
                   onTap: () {
-                    widget.controller.setPlaybackSpeed(s);
+                    widget.controller.setPlaybackSpeed(s, showHudToast: true);
                     _navigateBack();
                   },
                 );
@@ -445,35 +493,108 @@ class _VidstackSettingsPopoverState extends State<VidstackSettingsPopover>
     );
   }
 
-  // ─── QUALITY SUBMENU ───────────────────────────────────────────────────
+  // ─── QUALITY SUBMENU (Multi-Link + HLS Variant Tracks) ─────────────────
 
   Widget _buildQualityMenu(double maxHeight) {
-    final Map<String, String> allResolutions =
-        Map.from(widget.controller.availableResolutions);
+    final hlsTracks = widget.controller.hlsTracks;
+    final curHls = widget.controller.currentHlsTrack;
+    final bool isDirect =
+        widget.initialMenu == VidstackSettingsSubmenu.quality;
+
+    // If HLS master playlist variant tracks are active, render Adaptive Auto + variants
+    if (hlsTracks.isNotEmpty && widget.controller.availableResolutions.isEmpty) {
+      return Column(
+        key: const ValueKey('quality-hls'),
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          _buildSubmenuHeader(
+            'Video Quality',
+            icon: VidstackIcon.quality(size: 15, color: Colors.white),
+          ),
+          const Divider(color: VidstackTheme.borderSubtle, height: 1),
+          ConstrainedBox(
+            constraints: BoxConstraints(maxHeight: maxHeight - 48),
+            child: SingleChildScrollView(
+              physics: const BouncingScrollPhysics(),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  _buildOptionRow(
+                    title: 'Auto',
+                    subtitle: 'Adapts dynamically to network speed',
+                    isSelected: curHls == null,
+                    onTap: () {
+                      widget.controller.selectHlsTrack(null);
+                      if (isDirect) {
+                        widget.onClose();
+                      } else {
+                        _navigateBack();
+                      }
+                    },
+                  ),
+                  ...hlsTracks.map((t) {
+                    final label = PlaybackQualityHelper.normalizeQualityLabel(
+                      null,
+                      height: t.height,
+                    );
+                    final mbps = (t.bitrate != null && t.bitrate! > 0)
+                        ? '${(t.bitrate! / 1000000).toStringAsFixed(1)} Mbps'
+                        : null;
+                    final isSel = curHls != null && curHls.height == t.height;
+                    return _buildOptionRow(
+                      title: label.toUpperCase(),
+                      subtitle: mbps != null
+                          ? '${_subtitleForQuality(label)} · $mbps'
+                          : _subtitleForQuality(label),
+                      isSelected: isSel,
+                      onTap: () {
+                        widget.controller.selectHlsTrack(t);
+                        if (isDirect) {
+                          widget.onClose();
+                        } else {
+                          _navigateBack();
+                        }
+                      },
+                    );
+                  }),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 4),
+        ],
+      );
+    }
+
+    final Map<String, String> allResolutions = {};
+    for (final e in widget.controller.availableResolutions.entries) {
+      final norm = PlaybackQualityHelper.normalizeQualityLabel(e.key);
+      allResolutions.putIfAbsent(norm, () => e.value);
+    }
     for (final s in widget.controller.sources) {
-      String resKey;
-      if (s.quality > 0) {
-        resKey = '${s.quality}p';
-      } else {
-        final match =
-            RegExp(r'(\d{3,4}p|4k)', caseSensitive: false).firstMatch(s.displayName);
-        resKey = match != null ? match.group(1)!.toLowerCase() : '720p';
-      }
-      if (!allResolutions.containsKey(resKey)) {
-        allResolutions[resKey] = s.url;
+      final h = s.quality > 0
+          ? s.quality
+          : PlaybackQualityHelper.parseHeight(s.displayName);
+      if (h != null && h > 0) {
+        final norm = PlaybackQualityHelper.normalizeQualityLabel(
+          null,
+          height: h,
+        );
+        allResolutions.putIfAbsent(norm, () => s.url);
       }
     }
 
-    final selectedRes = widget.controller.selectedResolution.toLowerCase();
+    final selectedNorm = PlaybackQualityHelper.normalizeQualityLabel(
+      widget.controller.selectedResolution,
+    ).toLowerCase();
 
-    // Sort descending: 2160p/4k > 1080p > 720p > 480p > 360p
     final sortedResKeys = allResolutions.keys.toList()
       ..sort((a, b) {
-        int getVal(String k) {
-          if (k.toLowerCase().contains('4k') || k.contains('2160')) return 2160;
-          return int.tryParse(k.replaceAll(RegExp(r'\D'), '')) ?? 0;
-        }
-        return getVal(b).compareTo(getVal(a));
+        final ha = PlaybackQualityHelper.parseHeight(a) ?? 0;
+        final hb = PlaybackQualityHelper.parseHeight(b) ?? 0;
+        return hb.compareTo(ha);
       });
 
     return Column(
@@ -481,7 +602,10 @@ class _VidstackSettingsPopoverState extends State<VidstackSettingsPopover>
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        _buildSubmenuHeader('Quality'),
+        _buildSubmenuHeader(
+          'Video Quality',
+          icon: VidstackIcon.quality(size: 15, color: Colors.white),
+        ),
         const Divider(color: VidstackTheme.borderSubtle, height: 1),
         ConstrainedBox(
           constraints: BoxConstraints(maxHeight: maxHeight - 48),
@@ -491,46 +615,85 @@ class _VidstackSettingsPopoverState extends State<VidstackSettingsPopover>
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                if (sortedResKeys.isNotEmpty) ...[
+                if (sortedResKeys.isNotEmpty)
                   ...sortedResKeys.map((resKey) {
                     final lowerKey = resKey.toLowerCase();
-                    final isCur = selectedRes.isNotEmpty &&
-                        (selectedRes == lowerKey ||
-                            selectedRes.contains(lowerKey) ||
-                            lowerKey.contains(selectedRes));
-
-                    String subtitle;
-                    if (lowerKey.contains('2160') || lowerKey.contains('4k')) {
-                      subtitle = 'Ultra HD (4K)';
-                    } else if (lowerKey.contains('1080')) {
-                      subtitle = 'Full HD (1080p)';
-                    } else if (lowerKey.contains('720')) {
-                      subtitle = 'High Definition (720p)';
-                    } else if (lowerKey.contains('480')) {
-                      subtitle = 'Standard Definition (480p)';
-                    } else {
-                      subtitle = 'Resolution $resKey';
-                    }
-
+                    final isCur = selectedNorm == lowerKey;
                     return _buildOptionRow(
                       title: resKey.toUpperCase(),
-                      subtitle: subtitle,
+                      subtitle: _subtitleForQuality(resKey),
                       isSelected: isCur,
                       onTap: () {
                         widget.controller.switchResolution(resKey);
-                        _navigateBack();
+                        if (isDirect) {
+                          widget.onClose();
+                        } else {
+                          _navigateBack();
+                        }
                       },
                     );
-                  }),
-                ] else ...[
+                  })
+                else
                   _buildOptionRow(
-                    title: 'Auto (720p)',
-                    subtitle: 'Optimized stream resolution',
+                    title: 'Auto (${_getQualityLabel()})',
+                    subtitle: 'Optimized cinema stream',
                     isSelected: true,
-                    onTap: _navigateBack,
+                    onTap: isDirect ? widget.onClose : _navigateBack,
                   ),
-                ],
               ],
+            ),
+          ),
+        ),
+        const SizedBox(height: 4),
+      ],
+    );
+  }
+
+  String _subtitleForQuality(String label) {
+    final h = PlaybackQualityHelper.parseHeight(label) ?? 720;
+    if (h >= 2000) return 'Ultra HD · 4K';
+    if (h >= 1350) return 'Quad HD · 1440p';
+    if (h >= 1000) return 'Full HD · Crisp detail';
+    if (h >= 680) return 'HD · Balanced & fast';
+    if (h >= 440) return 'SD · Smooth streaming';
+    return 'Data Saver · Low bandwidth';
+  }
+
+  // ─── ASPECT RATIO / FIT SUBMENU ────────────────────────────────────────
+
+  Widget _buildAspectMenu(double maxHeight) {
+    final cur = widget.controller.resizeMode;
+    const modes = [
+      (VideoResizeMode.fit, 'Fit to Screen', 'Original cinema aspect ratio'),
+      (VideoResizeMode.fill, 'Zoom to Fill', 'Edge-to-edge full display'),
+      (VideoResizeMode.zoom, 'Stretch', 'Fills entire frame'),
+    ];
+
+    return Column(
+      key: const ValueKey('aspect'),
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _buildSubmenuHeader('Video Fit'),
+        const Divider(color: VidstackTheme.borderSubtle, height: 1),
+        ConstrainedBox(
+          constraints: BoxConstraints(maxHeight: maxHeight - 48),
+          child: SingleChildScrollView(
+            physics: const BouncingScrollPhysics(),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: modes.map((m) {
+                return _buildOptionRow(
+                  title: m.$2,
+                  subtitle: m.$3,
+                  isSelected: cur == m.$1,
+                  onTap: () {
+                    widget.controller.setResizeMode(m.$1, showHudToast: true);
+                    _navigateBack();
+                  },
+                );
+              }).toList(),
             ),
           ),
         ),
@@ -552,7 +715,7 @@ class _VidstackSettingsPopoverState extends State<VidstackSettingsPopover>
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        _buildSubmenuHeader('Server / Source'),
+        _buildSubmenuHeader('Server / Mirror'),
         const Divider(color: VidstackTheme.borderSubtle, height: 1),
         ConstrainedBox(
           constraints: BoxConstraints(maxHeight: maxHeight - 48),
@@ -618,7 +781,10 @@ class _VidstackSettingsPopoverState extends State<VidstackSettingsPopover>
             padding: const EdgeInsets.all(16.0),
             child: Text(
               'Default audio track active',
-              style: GoogleFonts.inter(color: VidstackTheme.textMuted, fontSize: 12),
+              style: GoogleFonts.inter(
+                color: VidstackTheme.textMuted,
+                fontSize: 12,
+              ),
             ),
           )
         else
@@ -663,9 +829,13 @@ class _VidstackSettingsPopoverState extends State<VidstackSettingsPopover>
         current.type == BetterPlayerSubtitlesSourceType.none ||
         current.name == 'Off';
     final availableSubs = subs
-        .where((s) => s.type != BetterPlayerSubtitlesSourceType.none && s.name != 'Off')
+        .where(
+          (s) =>
+              s.type != BetterPlayerSubtitlesSourceType.none && s.name != 'Off',
+        )
         .toList();
-    final bool isDirect = widget.initialMenu == VidstackSettingsSubmenu.subtitles;
+    final bool isDirect =
+        widget.initialMenu == VidstackSettingsSubmenu.subtitles;
 
     return Column(
       key: const ValueKey('subtitles'),
@@ -685,10 +855,9 @@ class _VidstackSettingsPopoverState extends State<VidstackSettingsPopover>
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                // "Off" option (Subtitles turned off)
                 _buildOptionRow(
                   title: 'Off',
-                  subtitle: 'Disable subtitles',
+                  subtitle: 'Disable captions',
                   isSelected: isOff,
                   onTap: () {
                     widget.controller.disableSubtitles();
@@ -701,9 +870,12 @@ class _VidstackSettingsPopoverState extends State<VidstackSettingsPopover>
                 ),
                 if (availableSubs.isEmpty && isOff)
                   Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 14,
+                      vertical: 12,
+                    ),
                     child: Text(
-                      'No additional subtitle tracks available',
+                      'No embedded subtitle tracks in this stream',
                       style: GoogleFonts.inter(
                         color: VidstackTheme.textMuted,
                         fontSize: 11,
@@ -798,9 +970,7 @@ class _VidstackSettingsPopoverState extends State<VidstackSettingsPopover>
                   VidstackIcon.check(
                     size: 15,
                     color: VidstackTheme.brandBright,
-                  )
-                else
-                  const SizedBox(width: 15),
+                  ),
               ],
             ),
           ),
@@ -814,30 +984,39 @@ class _CaretPainter extends CustomPainter {
   final Color color;
   final Color borderColor;
 
-  const _CaretPainter({required this.color, required this.borderColor});
+  const _CaretPainter({
+    required this.color,
+    required this.borderColor,
+  });
 
   @override
   void paint(Canvas canvas, Size size) {
+    final fillPaint = Paint()
+      ..color = color
+      ..style = PaintingStyle.fill;
+
     final path = Path()
       ..moveTo(0, 0)
-      ..lineTo(size.width / 2, size.height)
       ..lineTo(size.width, 0)
+      ..lineTo(size.width / 2, size.height)
       ..close();
 
-    final fillPaint = Paint()..color = color;
     canvas.drawPath(path, fillPaint);
 
     final borderPaint = Paint()
       ..color = borderColor
       ..style = PaintingStyle.stroke
       ..strokeWidth = 1.0;
-    final strokePath = Path()
+
+    final edgePath = Path()
       ..moveTo(0, 0)
       ..lineTo(size.width / 2, size.height)
       ..lineTo(size.width, 0);
-    canvas.drawPath(strokePath, borderPaint);
+
+    canvas.drawPath(edgePath, borderPaint);
   }
 
   @override
-  bool shouldRepaint(covariant CustomPainter oldDelegate) => false;
+  bool shouldRepaint(_CaretPainter oldDelegate) =>
+      oldDelegate.color != color || oldDelegate.borderColor != borderColor;
 }
