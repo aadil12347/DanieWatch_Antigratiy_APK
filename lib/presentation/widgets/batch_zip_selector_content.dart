@@ -240,6 +240,7 @@ class _BatchZipSelectorContentState
           mediaType: 'tv',
           providerName: 'V-Cloud Batch',
           originalEmbedUrl: option.href,
+          vcloudUrl: option.href,
           fileSizeBytes: parsedBytes,
         );
 

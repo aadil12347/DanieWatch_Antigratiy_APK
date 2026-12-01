@@ -1685,6 +1685,7 @@ class _DetailsScreenState extends ConsumerState<DetailsScreen> {
         mediaType: widget.mediaType,
         providerName: providerName,
         originalEmbedUrl: targetUrl,
+        vcloudUrl: modalState.vcloudUrl ?? targetUrl,
         fileSizeBytes: fileSizeBytes,
       );
       if (mounted) {
