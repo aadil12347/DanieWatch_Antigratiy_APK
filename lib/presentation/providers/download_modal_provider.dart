@@ -11,8 +11,13 @@ class DownloadModalState {
   final int sessionId;
   final bool isOpen;
   final bool isLoading;
+
+  /// Retained for backward compatibility with existing callers/tests.
+  /// The Download Modal always presents explicit user-controlled choices.
   final bool bypassAutoSelect;
+
   final String? m3u8Url;
+  final String? vcloudUrl;
   final String? title;
   final int? season;
   final int? episode;
@@ -35,6 +40,7 @@ class DownloadModalState {
     this.isLoading = false,
     this.bypassAutoSelect = false,
     this.m3u8Url,
+    this.vcloudUrl,
     this.title,
     this.season,
     this.episode,
@@ -58,6 +64,8 @@ class DownloadModalState {
     bool? isLoading,
     bool? bypassAutoSelect,
     String? m3u8Url,
+    String? vcloudUrl,
+    bool clearVcloudUrl = false,
     String? title,
     int? season,
     int? episode,
@@ -81,6 +89,7 @@ class DownloadModalState {
       isLoading: isLoading ?? this.isLoading,
       bypassAutoSelect: bypassAutoSelect ?? this.bypassAutoSelect,
       m3u8Url: m3u8Url ?? this.m3u8Url,
+      vcloudUrl: clearVcloudUrl ? null : (vcloudUrl ?? this.vcloudUrl),
       title: title ?? this.title,
       season: season ?? this.season,
       episode: episode ?? this.episode,
