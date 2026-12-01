@@ -30,9 +30,10 @@ Future<void> main() async {
   WidgetsBinding widgetsBinding = WidgetsFlutterBinding.ensureInitialized();
   FlutterNativeSplash.preserve(widgetsBinding: widgetsBinding);
 
-  // PERF: Image cache sized to 120MB (350 entries) to balance smooth 120 FPS scrolling with OOM protection
-  PaintingBinding.instance.imageCache.maximumSizeBytes = 120 << 20; // 120 MB
-  PaintingBinding.instance.imageCache.maximumSize = 350;
+  // PERF: Cap decoded image cache to 64MB (200 entries) to prevent OOM / LMK kills
+  // on 2GB–4GB low-end Android phones while keeping downscaled posters smooth.
+  PaintingBinding.instance.imageCache.maximumSizeBytes = 64 << 20; // 64 MB
+  PaintingBinding.instance.imageCache.maximumSize = 200;
 
   try {
     // Validate environment variables (warns if missing without terminating)
@@ -113,23 +114,17 @@ Future<void> main() async {
     // Fast local dynamic URLs init (<1ms)
     DynamicUrls.instance.initFromPrefs(prefs);
 
-    await Env.loadAppVersion();
-
-    // Fast local database init (<15ms) — guarantees all local SQLite tables (watchlist, continue watching)
-    // are immediately available when providers build without race conditions
-    try {
-      await AppDatabase.instance.initialize();
-      debugPrint('[Startup] ✅ SQLite Database initialized');
-    } catch (e) {
-      debugPrint('[Startup] ⚠️ SQLite Database init error: $e');
-    }
-
-    // Supabase MUST be initialized before runApp: many providers (admin, support,
-    // auth, watchlist) touch `Supabase.instance.client` as soon as the shell builds.
-    // Initialization only restores the persisted session from local storage, so it
-    // is fast and works offline. A timeout guards against pathological hangs; if it
-    // fires, initialization keeps running and `supabaseReady` completes later.
-    await _initSupabase(prefs);
+    // Run independent local startup tasks concurrently before first frame:
+    // version lookup, local SQLite open, and local Supabase session restore.
+    await Future.wait<void>([
+      Env.loadAppVersion(),
+      AppDatabase.instance.initialize().then((_) {
+        debugPrint('[Startup] ✅ SQLite Database initialized');
+      }).catchError((Object e) {
+        debugPrint('[Startup] ⚠️ SQLite Database init error: $e');
+      }),
+      _initSupabase(prefs),
+    ]);
 
     runApp(
       const RestartWidget(
@@ -253,8 +248,8 @@ Future<void> _initSupabase(SharedPreferences prefs) async {
   });
 
   try {
-    await init.timeout(const Duration(seconds: 4));
+    await init.timeout(const Duration(milliseconds: 2000));
   } on TimeoutException {
-    debugPrint('[Startup] ⚠️ Supabase init still running after 4s — continuing with cached session flag');
+    debugPrint('[Startup] ⚠️ Supabase init still running after 2s — continuing with cached session flag');
   }
 }

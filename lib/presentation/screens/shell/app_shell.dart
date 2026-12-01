@@ -208,7 +208,9 @@ class _AppShellState extends ConsumerState<AppShell>
         actorState.isOpen ||
         (batchZipState.isOpen && batchZipState.content != null);
     final isModalOpen = isOtherModalOpen || isSupportOpen;
-    final isAdmin = ref.watch(isAdminProvider).valueOrNull ?? false;
+    final isAdmin = ref.watch(
+      isAdminProvider.select((asyncVal) => asyncVal.valueOrNull ?? false),
+    );
 
     // Listen for support modal provider to trigger animation
     ref.listen<bool>(supportModalProvider, (prev, next) {
@@ -365,6 +367,9 @@ class _AppShellState extends ConsumerState<AppShell>
                           child: LiquidGlass(
                             borderRadius: navRadius,
                             intensity: anyModalOpen ? GlassIntensity.heavy : GlassIntensity.medium,
+                            // PERF: Bypass BackdropFilter while browsing/scrolling;
+                            // enable frosted blur only when a stationary modal is open.
+                            enableBlur: anyModalOpen,
                             enableAnimatedBorder: false,
                             enableTouchRipple: false,
                             edgeGlow: anyModalOpen ? 0.10 : 0.18,

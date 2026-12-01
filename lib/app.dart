@@ -24,11 +24,15 @@ class DanieWatchApp extends ConsumerWidget {
       routerConfig: router,
       builder: (context, child) {
         return GestureDetector(
+          behavior: HitTestBehavior.translucent,
           onTap: () {
-            // Dismiss keyboard when tapping outside text fields
-            FocusManager.instance.primaryFocus?.unfocus();
+            // Dismiss keyboard only when a primary focus actually has focus
+            final focus = FocusManager.instance.primaryFocus;
+            if (focus != null && focus.hasPrimaryFocus) {
+              focus.unfocus();
+            }
           },
-          child: child ?? const SizedBox(),
+          child: child ?? const SizedBox.shrink(),
         );
       },
     );

@@ -1,17 +1,18 @@
 import 'dart:async';
+
+import 'package:cached_network_image/cached_network_image.dart';
+import 'package:daniewatch_app/core/theme/app_theme.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
-import 'package:cached_network_image/cached_network_image.dart';
 
-import 'package:daniewatch_app/core/theme/app_theme.dart';
-import '../../core/utils/responsive.dart';
 import '../../core/services/poster_color_service.dart';
+import '../../core/utils/responsive.dart';
 import '../../domain/models/manifest_item.dart';
 import '../../services/extraction/movie_site_scraper_service.dart';
 import '../providers/detail_provider.dart';
-import '../providers/poster_color_provider.dart';
 import '../providers/manifest_provider.dart';
+import '../providers/poster_color_provider.dart';
 import 'movie_card.dart';
 
 class StackedCarousel extends ConsumerStatefulWidget {
@@ -28,6 +29,7 @@ class _StackedCarouselState extends ConsumerState<StackedCarousel>
   late List<ManifestItem> _displayItems;
   int _activeIndex = 0;
   Timer? _autoPlayTimer;
+  Timer? _preWarmTimer;
   bool _isAppForeground = true;
 
   List<int> _buildInitialPositions(int count) {
@@ -44,16 +46,16 @@ class _StackedCarouselState extends ConsumerState<StackedCarousel>
     _positions = _buildInitialPositions(_displayItems.length);
     _updateActiveIndex();
     _startAutoPlay();
-    // Set initial gradient
-    _updateGradientForActiveItem();
-    // Pre-warm remaining colors and logos after the initial frame is rendered smoothly
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      Future.delayed(const Duration(milliseconds: 1200), () {
-        if (mounted) {
-          _preWarmColors();
-          _preWarmLogos();
-        }
-      });
+    _scheduleIdlePreWarm();
+  }
+
+  void _scheduleIdlePreWarm() {
+    _preWarmTimer?.cancel();
+    _preWarmTimer = Timer(const Duration(milliseconds: 2000), () {
+      if (mounted && _isAppForeground) {
+        _preWarmColors();
+        _preWarmLogos();
+      }
     });
   }
 
@@ -77,15 +79,14 @@ class _StackedCarouselState extends ConsumerState<StackedCarousel>
       final newItems = widget.items.take(5).toList();
       final oldIds = _displayItems.map((e) => e.id).join(',');
       final newIds = newItems.map((e) => e.id).join(',');
-      
+
       if (oldIds != newIds) {
         setState(() {
           _displayItems = newItems;
           _positions = _buildInitialPositions(_displayItems.length);
           _updateActiveIndex();
-          _preWarmColors();
-          _preWarmLogos();
         });
+        _scheduleIdlePreWarm();
       }
     }
   }
@@ -94,6 +95,7 @@ class _StackedCarouselState extends ConsumerState<StackedCarousel>
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _stopAutoPlay();
+    _preWarmTimer?.cancel();
     super.dispose();
   }
 
@@ -101,8 +103,12 @@ class _StackedCarouselState extends ConsumerState<StackedCarousel>
     _autoPlayTimer?.cancel();
     if (_displayItems.length <= 1 || !_isAppForeground) return;
     _autoPlayTimer = Timer.periodic(const Duration(seconds: 3), (timer) {
-      if (!mounted || !_isAppForeground || !TickerMode.of(context)) return;
-      _step(-1); // Shift to next (active 1 becomes active 0)
+      if (!mounted ||
+          !_isAppForeground ||
+          !TickerMode.valuesOf(context).enabled) {
+        return;
+      }
+      _step(-1);
     });
   }
 
@@ -117,46 +123,53 @@ class _StackedCarouselState extends ConsumerState<StackedCarousel>
 
   void _updateActiveIndex() {
     _activeIndex = _positions.indexOf(0);
-    // Safety check: if 0 is not found (shouldn't happen), use first item
     if (_activeIndex == -1 && _displayItems.isNotEmpty) {
       _activeIndex = 0;
     }
     _updateGradientForActiveItem();
   }
 
-  /// Pre-warm color extraction for all carousel items.
-  void _preWarmColors() async {
-    final futures = _displayItems.map<Future<String?>>((item) =>
-      ref.read(posterUrlProvider('${item.id}_${item.mediaType}').future)
-    ).toList();
+  /// Pre-warm color extraction for carousel items sequentially during idle time.
+  Future<void> _preWarmColors() async {
     try {
-      final urls = await Future.wait(futures);
-      final validUrls = urls.whereType<String>().where((url) => url.isNotEmpty).toList();
+      final validUrls = <String>[];
+      for (final item in _displayItems) {
+        final direct = item.effectivePosterUrl ?? item.posterUrl;
+        if (direct != null && direct.isNotEmpty) {
+          validUrls.add(direct);
+        } else {
+          final resolved = await ref
+              .read(posterUrlProvider('${item.id}_${item.mediaType}').future);
+          if (!mounted) return;
+          if (resolved != null && resolved.isNotEmpty) {
+            validUrls.add(resolved);
+          }
+        }
+      }
       if (mounted && validUrls.isNotEmpty) {
-        PosterColorService.instance.preWarm(validUrls);
+        await PosterColorService.instance.preWarm(validUrls);
       }
     } catch (_) {}
   }
 
-  /// Pre-warm logo resolution for all carousel items.
   void _preWarmLogos() {
     for (final item in _displayItems) {
       ref.read(heroItemLogoProvider(item).future).catchError((_) => null);
     }
   }
 
-  /// Update the app-wide gradient to match the current active carousel item.
+  /// Debounced gradient update — coalesces rapid swipes and skips async URL
+  /// lookup when [item.posterUrl] is already present.
   void _updateGradientForActiveItem() {
     if (_activeIndex < 0 || _activeIndex >= _displayItems.length) return;
     final item = _displayItems[_activeIndex];
-    ref.read(posterUrlProvider('${item.id}_${item.mediaType}').future).then((posterUrl) {
-      if (posterUrl == null || posterUrl.isEmpty) return;
-      PosterColorService.instance.extractFromUrl(posterUrl).then((palette) {
-        if (mounted) {
-          ref.read(activeGradientProvider.notifier).state = palette;
-        }
-      });
-    }).catchError((_) {});
+    final directUrl = item.effectivePosterUrl ?? item.posterUrl;
+
+    ref.read(posterGradientDebouncerProvider).scheduleUpdate(
+          directPosterUrl: directUrl,
+          resolvePosterUrl: () =>
+              ref.read(posterUrlProvider('${item.id}_${item.mediaType}').future),
+        );
   }
 
   void _step(int direction) {
@@ -181,13 +194,15 @@ class _StackedCarouselState extends ConsumerState<StackedCarousel>
     final clickedPos = _positions[index];
     if (clickedPos == 0) {
       final item = _displayItems[index];
-      final targetId = MovieSiteScraperService.instance.getResolvedTmdbId(item.id);
-      final targetMediaType = MovieSiteScraperService.instance.getResolvedMediaType(item.id, item.mediaType);
+      final targetId =
+          MovieSiteScraperService.instance.getResolvedTmdbId(item.id);
+      final targetMediaType = MovieSiteScraperService.instance
+          .getResolvedMediaType(item.id, item.mediaType);
       context.push('/details/$targetMediaType/$targetId');
     } else if (clickedPos > 0) {
-      _step(-1); // Always move only one step towards the right
+      _step(-1);
     } else if (clickedPos < 0) {
-      _step(1); // Always move only one step towards the left
+      _step(1);
     }
   }
 
@@ -198,10 +213,10 @@ class _StackedCarouselState extends ConsumerState<StackedCarousel>
     final r = Responsive(context);
     final carouselHeight = r.h(320).clamp(240.0, 420.0);
 
-    // Safety check for activeIndex
-    final activeIndex = _activeIndex >= 0 && _activeIndex < _displayItems.length 
-        ? _activeIndex 
-        : 0;
+    final activeIndex =
+        _activeIndex >= 0 && _activeIndex < _displayItems.length
+            ? _activeIndex
+            : 0;
     final activeItem = _displayItems[activeIndex];
 
     return Column(
@@ -211,9 +226,9 @@ class _StackedCarouselState extends ConsumerState<StackedCarousel>
             _resetAutoPlay();
             if (details.primaryVelocity == null) return;
             if (details.primaryVelocity! < 0) {
-              _step(-1); // Swipe left = next
+              _step(-1);
             } else if (details.primaryVelocity! > 0) {
-              _step(1); // Swipe right = previous
+              _step(1);
             }
           },
           child: SizedBox(
@@ -236,27 +251,28 @@ class _StackedCarouselState extends ConsumerState<StackedCarousel>
           ),
         ),
         SizedBox(height: r.h(12)),
-        // Active Item Info Display — always fetch TMDB logo
         Container(
           height: r.h(64).clamp(52.0, 78.0),
           padding: EdgeInsets.symmetric(horizontal: r.w(32)),
-          child: AnimatedSwitcher(
-            duration: const Duration(milliseconds: 200),
-            transitionBuilder: (child, animation) {
-              return FadeTransition(
-                opacity: animation,
-                child: SlideTransition(
-                  position: Tween<Offset>(
-                    begin: const Offset(0, 0.2),
-                    end: Offset.zero,
-                  ).animate(animation),
-                  child: child,
-                ),
-              );
-            },
-            child: _TmdbLogoInfo(
-              key: ValueKey('active_info_${activeItem.id}'),
-              item: activeItem,
+          child: RepaintBoundary(
+            child: AnimatedSwitcher(
+              duration: const Duration(milliseconds: 200),
+              transitionBuilder: (child, animation) {
+                return FadeTransition(
+                  opacity: animation,
+                  child: SlideTransition(
+                    position: Tween<Offset>(
+                      begin: const Offset(0, 0.2),
+                      end: Offset.zero,
+                    ).animate(animation),
+                    child: child,
+                  ),
+                );
+              },
+              child: _TmdbLogoInfo(
+                key: ValueKey('active_info_${activeItem.id}'),
+                item: activeItem,
+              ),
             ),
           ),
         ),
@@ -266,12 +282,16 @@ class _StackedCarouselState extends ConsumerState<StackedCarousel>
 
   int _getZIndex(int pos) {
     switch (pos) {
-      case 0: return 5;
+      case 0:
+        return 5;
       case -1:
-      case 1: return 4;
+      case 1:
+        return 4;
       case -2:
-      case 2: return 3;
-      default: return 0;
+      case 2:
+        return 3;
+      default:
+        return 0;
     }
   }
 
@@ -310,6 +330,9 @@ class _StackedCarouselState extends ConsumerState<StackedCarousel>
       opacity = 0.4;
     }
 
+    final displayLang = item.displayLanguage;
+    final seasonDetail = item.seasonDetail;
+
     return AnimatedPositioned(
       key: ValueKey<int>(index),
       duration: const Duration(milliseconds: 250),
@@ -318,9 +341,8 @@ class _StackedCarouselState extends ConsumerState<StackedCarousel>
       right: 0,
       child: Center(
         child: AnimatedTransform(
-          transform: Matrix4.identity()
-            ..translate(translateX)
-            ..scale(scale),
+          transform: Matrix4.diagonal3Values(scale, scale, 1.0)
+            ..setTranslationRaw(translateX, 0.0, 0.0),
           duration: const Duration(milliseconds: 250),
           curve: Curves.easeOutCubic,
           child: GestureDetector(
@@ -329,16 +351,18 @@ class _StackedCarouselState extends ConsumerState<StackedCarousel>
             child: AnimatedOpacity(
               opacity: opacity,
               duration: const Duration(milliseconds: 250),
-              child: Container(
+              // RepaintBoundary caches each card texture so swipe transforms run on GPU
+              child: RepaintBoundary(
+                child: Container(
                   width: cardWidth,
                   height: cardHeight,
                   decoration: BoxDecoration(
                     borderRadius: BorderRadius.circular(16),
-                    boxShadow: [
+                    boxShadow: const [
                       BoxShadow(
-                        color: Colors.black.withValues(alpha: 0.6),
-                        blurRadius: 12,
-                        offset: const Offset(0, 4),
+                        color: Color(0x8C000000),
+                        blurRadius: 10,
+                        offset: Offset(0, 4),
                       ),
                     ],
                   ),
@@ -346,66 +370,22 @@ class _StackedCarouselState extends ConsumerState<StackedCarousel>
                   child: Stack(
                     fit: StackFit.expand,
                     children: [
-                      Consumer(
-                        builder: (context, ref, _) {
-                          final itemPoster = (item.posterUrl != null && item.posterUrl!.isNotEmpty)
-                              ? item.posterUrl!
-                              : null;
-                          final posterAsync = itemPoster == null
-                              ? ref.watch(posterUrlProvider('${item.id}_${item.mediaType}')).valueOrNull
-                              : null;
-                          final posterUrl = itemPoster ?? posterAsync ?? '';
-                          
-                          if (posterUrl.isNotEmpty) {
-                            return CachedNetworkImage(
-                              imageUrl: posterUrl,
-                              fit: BoxFit.cover,
-                              // PERF: Decode at carousel size, not full resolution
-                              memCacheWidth: 400,
-                              memCacheHeight: 600,
-                              fadeOutDuration: Duration.zero,
-                              fadeInDuration: const Duration(milliseconds: 150),
-                              placeholder: (_, __) => Container(color: AppColors.surfaceElevated),
-                              errorWidget: (_, __, ___) => Container(
-                                color: AppColors.surfaceElevated,
-                                child: const Center(
-                                  child: Icon(Icons.broken_image_outlined, color: AppColors.textMuted),
-                                ),
-                              ),
-                            );
-                          }
-                          
-                          return Container(
-                            color: AppColors.surfaceElevated,
-                            child: const Center(
-                              child: SizedBox(
-                                width: 20,
-                                height: 20,
-                                child: CircularProgressIndicator(
-                                  strokeWidth: 2,
-                                  valueColor: AlwaysStoppedAnimation<Color>(Colors.white30),
-                                ),
-                              ),
-                            ),
-                          );
-                        },
-                      ),
-                      // Language Badge (top-left)
-                      if (item.displayLanguage.isNotEmpty)
+                      _CarouselPosterImage(item: item),
+                      if (displayLang.isNotEmpty)
                         Positioned(
                           top: 8,
                           left: 8,
-                          child: LanguageBadge(text: item.displayLanguage),
+                          child: LanguageBadge(text: displayLang),
                         ),
-                      // Season & Episode Added Badge (bottom-left)
-                      if (item.seasonDetail != null && item.seasonDetail!.isNotEmpty)
+                      if (seasonDetail != null && seasonDetail.isNotEmpty)
                         Positioned(
                           bottom: 8,
                           left: 8,
-                          child: SeasonBadge(text: item.seasonDetail!),
+                          child: SeasonBadge(text: seasonDetail),
                         ),
                     ],
                   ),
+                ),
               ),
             ),
           ),
@@ -415,8 +395,59 @@ class _StackedCarouselState extends ConsumerState<StackedCarousel>
   }
 }
 
-/// Fetches and displays TMDB logo for the active carousel item.
-/// Falls back to single-lined text title with ellipsis if no logo is available.
+class _CarouselPosterImage extends ConsumerWidget {
+  final ManifestItem item;
+  const _CarouselPosterImage({required this.item});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final directPoster = item.effectivePosterUrl ?? item.posterUrl;
+    final resolvedPoster = (directPoster != null && directPoster.isNotEmpty)
+        ? directPoster
+        : ref
+            .watch(posterUrlProvider('${item.id}_${item.mediaType}'))
+            .valueOrNull;
+
+    if (resolvedPoster != null && resolvedPoster.isNotEmpty) {
+      return CachedNetworkImage(
+        imageUrl: resolvedPoster,
+        fit: BoxFit.cover,
+        memCacheWidth: 360,
+        memCacheHeight: 540,
+        maxWidthDiskCache: 540,
+        maxHeightDiskCache: 810,
+        fadeOutDuration: Duration.zero,
+        fadeInDuration: const Duration(milliseconds: 120),
+        placeholder: (_, __) => const ColoredBox(color: AppColors.surfaceElevated),
+        errorWidget: (_, __, ___) => const ColoredBox(
+          color: AppColors.surfaceElevated,
+          child: Center(
+            child: Icon(
+              Icons.broken_image_outlined,
+              color: AppColors.textMuted,
+            ),
+          ),
+        ),
+      );
+    }
+
+    return const ColoredBox(
+      color: AppColors.surfaceElevated,
+      child: Center(
+        child: SizedBox(
+          width: 20,
+          height: 20,
+          child: CircularProgressIndicator(
+            strokeWidth: 2,
+            valueColor: AlwaysStoppedAnimation<Color>(Colors.white30),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Fetches and displays TMDB logo for the active carousel item with downscaled memory cache.
 class _TmdbLogoInfo extends ConsumerWidget {
   final ManifestItem item;
 
@@ -426,7 +457,8 @@ class _TmdbLogoInfo extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final r = Responsive(context);
     final logoAsync = ref.watch(heroItemLogoProvider(item));
-    final displayTitle = item.cleanTitle.isNotEmpty ? item.cleanTitle : item.title;
+    final displayTitle =
+        item.cleanTitle.isNotEmpty ? item.cleanTitle : item.title;
 
     return Container(
       width: r.w(280).clamp(180.0, 360.0),
@@ -441,7 +473,14 @@ class _TmdbLogoInfo extends ConsumerWidget {
                   imageUrl: logoUrl,
                   height: r.h(38).clamp(26.0, 48.0),
                   fit: BoxFit.contain,
-                  errorWidget: (_, __, ___) => _buildActiveTitle(context, displayTitle),
+                  // Downscale logo bitmap proportionally while preserving aspect ratio
+                  memCacheHeight: 110,
+                  maxWidthDiskCache: 500,
+                  maxHeightDiskCache: 160,
+                  fadeOutDuration: Duration.zero,
+                  fadeInDuration: const Duration(milliseconds: 120),
+                  errorWidget: (_, __, ___) =>
+                      _buildActiveTitle(context, displayTitle),
                 );
               }
               return _buildActiveTitle(context, displayTitle);
@@ -464,7 +503,10 @@ class _TmdbLogoInfo extends ConsumerWidget {
                 ),
                 const Padding(
                   padding: EdgeInsets.symmetric(horizontal: 6),
-                  child: Text('•', style: TextStyle(color: AppColors.textMuted, fontSize: 10)),
+                  child: Text(
+                    '•',
+                    style: TextStyle(color: AppColors.textMuted, fontSize: 10),
+                  ),
                 ),
               ],
               Text(
@@ -517,7 +559,8 @@ class AnimatedTransform extends ImplicitlyAnimatedWidget {
       _AnimatedTransformState();
 }
 
-class _AnimatedTransformState extends AnimatedWidgetBaseState<AnimatedTransform> {
+class _AnimatedTransformState
+    extends AnimatedWidgetBaseState<AnimatedTransform> {
   Matrix4Tween? _transformTween;
 
   @override

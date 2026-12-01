@@ -48,14 +48,70 @@ class AppInitState {
 /// Key used to track the last app version that ran — for cache invalidation.
 const _lastVersionKey = 'daniewatch_last_app_version';
 
+Future<void>? _cachePrepFuture;
+bool _cachePrepDone = false;
+
+/// Deduplicated version-check + disk-cache warm-up shared between [appInitProvider]
+/// and [homeSectionsProvider] so version invalidation never races disk-cache reads
+/// and startup only warms disk cache once.
+Future<void> ensureAppCachesPrepared() {
+  if (_cachePrepDone) return Future.value();
+  if (_cachePrepFuture != null) return _cachePrepFuture!;
+  _cachePrepFuture = _doEnsureAppCachesPrepared().whenComplete(() {
+    _cachePrepFuture = null;
+  });
+  return _cachePrepFuture!;
+}
+
+Future<void> _doEnsureAppCachesPrepared() async {
+  final sw = Stopwatch()..start();
+
+  bool cacheCleared = false;
+  try {
+    final prefs = await SharedPreferences.getInstance();
+    final lastVersion = prefs.getString(_lastVersionKey);
+    final currentVersion = Env.appVersion;
+
+    if (lastVersion == null || lastVersion != currentVersion) {
+      debugPrint('[AppInit] 🔄 Version changed ($lastVersion → $currentVersion) — clearing old caches');
+      await MovieSiteScraperService.instance.clearDiskCache();
+      MovieSiteScraperService.instance.clearCache();
+      cacheCleared = true;
+      await prefs.setString(_lastVersionKey, currentVersion);
+    }
+  } catch (e) {
+    debugPrint('[AppInit] ⚠️ Version check error: $e');
+  }
+
+  try {
+    await AppDatabase.instance.initialize();
+    if (cacheCleared) {
+      try {
+        await AppDatabase.instance.db.delete('tmdb_cache');
+      } catch (e) {
+        debugPrint('[AppInit] ⚠️ TMDB cache clear error: $e');
+      }
+    }
+  } catch (e) {
+    debugPrint('[AppInit] ⚠️ Database init error: $e');
+  }
+
+  try {
+    await MovieSiteScraperService.instance.loadDiskCache();
+  } catch (e) {
+    debugPrint('[AppInit] ⚠️ Disk cache load error: $e');
+  }
+
+  _cachePrepDone = true;
+  sw.stop();
+  debugPrint('[AppInit] 🚀 Cache & DB preparation complete in ${sw.elapsedMilliseconds}ms');
+}
+
 /// StreamProvider that performs app initialization.
 ///
 /// SHELL-FIRST: Yields `isComplete = true` IMMEDIATELY so the UI renders
-/// without waiting. All heavy work (DB, cache, Supabase) runs in background.
+/// without waiting. Background preparation is deduplicated via [ensureAppCachesPrepared].
 final appInitProvider = StreamProvider<AppInitState>((ref) async* {
-  // ═══════════════════════════════════════════════════════════════════════════
-  // INSTANT YIELD — UI can render NOW, zero blocking
-  // ═══════════════════════════════════════════════════════════════════════════
   yield const AppInitState(
     phase: InitPhase.ready,
     message: 'Ready!',
@@ -63,61 +119,7 @@ final appInitProvider = StreamProvider<AppInitState>((ref) async* {
     isComplete: true,
   );
 
-  // ═══════════════════════════════════════════════════════════════════════════
-  // BACKGROUND INIT — fire and forget, does NOT block the stream or UI
-  // ═══════════════════════════════════════════════════════════════════════════
-  Future<void>(() async {
-    final sw = Stopwatch()..start();
-
-    // Step 0: Version check + cache clear
-    bool cacheCleared = false;
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      final lastVersion = prefs.getString(_lastVersionKey);
-      final currentVersion = Env.appVersion;
-
-      if (lastVersion == null || lastVersion != currentVersion) {
-        debugPrint('[AppInit] 🔄 Version changed ($lastVersion → $currentVersion) — clearing old caches');
-        await MovieSiteScraperService.instance.clearDiskCache();
-        MovieSiteScraperService.instance.clearCache();
-        cacheCleared = true;
-        await prefs.setString(_lastVersionKey, currentVersion);
-        debugPrint('[AppInit] ✅ Old caches cleared');
-      } else {
-        debugPrint('[AppInit] ✅ Same version ($currentVersion) — caches valid');
-      }
-    } catch (e) {
-      debugPrint('[AppInit] ⚠️ Version check error: $e');
-    }
-
-    // Step 1: Database init
-    try {
-      await AppDatabase.instance.initialize();
-      debugPrint('[AppInit] ✅ Database initialized in ${sw.elapsedMilliseconds}ms');
-
-      if (cacheCleared) {
-        try {
-          await AppDatabase.instance.db.delete('tmdb_cache');
-          debugPrint('[AppInit] ✅ TMDB cache table cleared');
-        } catch (e) {
-          debugPrint('[AppInit] ⚠️ TMDB cache clear error: $e');
-        }
-      }
-    } catch (e) {
-      debugPrint('[AppInit] ⚠️ Database init error: $e');
-    }
-
-    // Step 2: Load disk cache / bundled base data (instant)
-    try {
-      await MovieSiteScraperService.instance.loadDiskCache();
-      debugPrint('[AppInit] ✅ Disk cache / base data loaded in ${sw.elapsedMilliseconds}ms');
-    } catch (e) {
-      debugPrint('[AppInit] ⚠️ Disk cache load error: $e');
-    }
-
-    sw.stop();
-    debugPrint('[AppInit] 🚀 All foreground init complete in ${sw.elapsedMilliseconds}ms');
-  });
+  unawaited(ensureAppCachesPrepared());
 });
 
 /// Simple boolean shortcut: true when initialization is fully complete.

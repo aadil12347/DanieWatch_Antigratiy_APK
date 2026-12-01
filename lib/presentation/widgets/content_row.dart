@@ -1,8 +1,9 @@
+import 'package:daniewatch_app/core/theme/app_theme.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:daniewatch_app/core/theme/app_theme.dart';
-import '../../domain/models/manifest_item.dart';
+
 import '../../core/utils/responsive.dart';
+import '../../domain/models/manifest_item.dart';
 import '../providers/manifest_provider.dart';
 import 'movie_card.dart';
 
@@ -48,7 +49,7 @@ class _ContentRowState extends ConsumerState<ContentRow> {
       return _cachedDisplayItems;
     }
     final List<ManifestItem> displayItems = [];
-    final seenIds = <dynamic>{};
+    final seenIds = <int>{};
     final seenTitles = <String>{};
     for (final item in rawItems) {
       final cleanTitle =
@@ -95,8 +96,11 @@ class _ContentRowState extends ConsumerState<ContentRow> {
     bool isLoadingMore = false;
 
     if (widget.categorySlug != null) {
-      final pagState =
-          ref.watch(paginatedCategoryProvider(widget.categorySlug!)).valueOrNull;
+      final pagState = ref.watch(
+        paginatedCategoryProvider(widget.categorySlug!).select(
+          (asyncVal) => asyncVal.valueOrNull,
+        ),
+      );
       if (pagState != null && pagState.items.isNotEmpty) {
         rawItems = pagState.items;
         isLoadingMore = pagState.isLoadingMore;
@@ -105,7 +109,6 @@ class _ContentRowState extends ConsumerState<ContentRow> {
 
     final displayItems = _dedupItems(rawItems);
 
-    // SHELL-FIRST: Show empty placeholder cards when no data yet
     final bool showPlaceholders = displayItems.isEmpty;
     const int placeholderCount = 5;
     final totalCount = showPlaceholders
@@ -118,10 +121,14 @@ class _ContentRowState extends ConsumerState<ContentRow> {
         controller: _scrollController,
         scrollDirection: Axis.horizontal,
         clipBehavior: Clip.none,
-        physics:
-            const BouncingScrollPhysics(parent: AlwaysScrollableScrollPhysics()),
-        cacheExtent: 500,
+        physics: const BouncingScrollPhysics(
+          parent: AlwaysScrollableScrollPhysics(),
+        ),
+        // PERF: Conservative horizontal pre-decode window to keep decoded bitmap
+        // footprint low across 11 home rows on low-RAM Android devices.
+        cacheExtent: 250,
         addRepaintBoundaries: true,
+        addAutomaticKeepAlives: false,
         padding: EdgeInsets.only(
           left: leftPad,
           right: rightPad,
@@ -129,36 +136,38 @@ class _ContentRowState extends ConsumerState<ContentRow> {
         itemCount: totalCount,
         separatorBuilder: (_, __) => SizedBox(width: spacing),
         itemBuilder: (context, index) {
-          // Empty placeholder card — concentric 16px optical surface
           if (showPlaceholders) {
-            return Container(
+            return SizedBox(
               width: cardWidth,
               height: rowHeight - 44,
-              decoration: BoxDecoration(
-                color: AppColors.surfaceElevated,
-                borderRadius: BorderRadius.circular(16),
-                border: Border.all(color: AppColors.rimSubtle, width: 1),
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  color: AppColors.surfaceElevated,
+                  borderRadius: BorderRadius.circular(16),
+                  border: Border.all(color: AppColors.rimSubtle, width: 1),
+                ),
               ),
             );
           }
 
           if (index >= displayItems.length) {
-            return const Center(
-              child: Padding(
-                padding: EdgeInsets.symmetric(horizontal: 16),
-                child: SizedBox(
-                  width: 24,
-                  height: 24,
-                  child: CircularProgressIndicator(
-                    strokeWidth: 2.5,
-                    color: AppColors.primary,
+            return const RepaintBoundary(
+              child: Center(
+                child: Padding(
+                  padding: EdgeInsets.symmetric(horizontal: 16),
+                  child: SizedBox(
+                    width: 24,
+                    height: 24,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 2.5,
+                      color: AppColors.primary,
+                    ),
                   ),
                 ),
               ),
             );
           }
 
-          // Real card — zero animation overhead during fast scroll recycling
           return MovieCard(
             key: ValueKey(displayItems[index].id),
             item: displayItems[index],

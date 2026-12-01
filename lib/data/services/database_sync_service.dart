@@ -1,10 +1,9 @@
 import 'dart:convert';
 import 'dart:developer' as dev;
 import 'dart:io';
+import 'dart:isolate';
 
-import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart' show rootBundle;
-
 import 'package:http/http.dart' as http;
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -18,21 +17,32 @@ class DatabaseSyncService {
   static final DatabaseSyncService instance = DatabaseSyncService._();
 
   /// Active sync future — prevents duplicate concurrent downloads.
-  /// If syncIndex() is called while one is already in progress, it returns
-  /// the existing future instead of starting a new HTTP request.
   Future<bool>? _activeSyncFuture;
 
-  /// In-memory cache of parsed ManifestItems and site membership sets so
-  /// callers (VcloudExtractor, providers) never re-read/re-parse 1.7MB JSON files.
+  /// In-memory cache of parsed ManifestItems, O(1) lookup maps, and site
+  /// membership sets so callers never re-read/re-parse 1.7MB JSON files or
+  /// iterate 20,000 items on the UI isolate.
   List<ManifestItem>? _cachedItems;
   Map<int, ManifestItem>? _cachedById;
+  Map<String, ManifestItem>? _cachedByStringId;
+  Map<String, ManifestItem>? _cachedTitleIndex;
   Set<int>? _rogIds;
   Set<int>? _vegaIds;
   Future<List<ManifestItem>>? _loadingIndexFuture;
+  final Map<String, Map<int, int>> _topPicksCache = {};
+  String? _docsDirPath;
+
+  /// Pre-built O(1) string-ID map populated inside the background isolate.
+  Map<String, ManifestItem>? get cachedByStringId => _cachedByStringId;
+
+  /// Pre-built O(1) cleaned-title map populated inside the background isolate.
+  Map<String, ManifestItem>? get cachedTitleIndex => _cachedTitleIndex;
 
   void _invalidateInMemoryIndex() {
     _cachedItems = null;
     _cachedById = null;
+    _cachedByStringId = null;
+    _cachedTitleIndex = null;
     _rogIds = null;
     _vegaIds = null;
     _loadingIndexFuture = null;
@@ -51,12 +61,20 @@ class DatabaseSyncService {
   static const String _vegaTempFileName = 'vega_index_temp.json';
 
   // ─── 3rd Party Hosted Index (DEACTIVATED) ─────────────────────────────────
-  static const String _3rdPartyFileName = '3rd_party_hosted_index.json';
+  static const String _thirdPartyFileName = '3rd_party_hosted_index.json';
+
+  Future<String> _resolveDocsDirPath() async {
+    final existing = _docsDirPath;
+    if (existing != null) return existing;
+    final dir = await getApplicationDocumentsDirectory();
+    _docsDirPath = dir.path;
+    return dir.path;
+  }
 
   /// Returns the file path for a named file in the app documents directory.
   Future<File> _localFile(String name) async {
-    final dir = await getApplicationDocumentsDirectory();
-    return File('${dir.path}/$name');
+    final dirPath = await _resolveDocsDirPath();
+    return File('$dirPath/$name');
   }
 
   /// Check if both local database files already exist in cache.
@@ -83,7 +101,6 @@ class DatabaseSyncService {
     try {
       dev.log('[DatabaseSync] Starting dual-index sync (Rogmovies + Vegamovies)');
 
-      // Download both indices in parallel
       final results = await Future.wait([
         _syncSingleIndex(
           remoteUrl: _remoteRogIndexUrl,
@@ -108,7 +125,6 @@ class DatabaseSyncService {
 
       dev.log('[DatabaseSync] Sync results — Rog: $rogSuccess, Vega: $vegaSuccess');
 
-      // Trigger top picks sync
       // ignore: unawaited_futures
       syncTopPicks();
 
@@ -123,7 +139,7 @@ class DatabaseSyncService {
     }
   }
 
-  /// Download, validate, and cache a single index file.
+  /// Download, validate, and cache a single index file off the UI isolate.
   Future<bool> _syncSingleIndex({
     required String remoteUrl,
     required String localFileName,
@@ -136,6 +152,7 @@ class DatabaseSyncService {
       dev.log('[DatabaseSync] Syncing $label from $remoteUrl');
 
       final localFile = await _localFile(localFileName);
+      final tempFile = await _localFile(tempFileName);
       final fileExists = await localFile.exists();
       final prefs = await SharedPreferences.getInstance();
 
@@ -151,7 +168,8 @@ class DatabaseSyncService {
         }
       }
 
-      final response = await http.get(Uri.parse(remoteUrl), headers: headers)
+      final response = await http
+          .get(Uri.parse(remoteUrl), headers: headers)
           .timeout(const Duration(seconds: 30));
 
       if (response.statusCode == 304) {
@@ -164,39 +182,30 @@ class DatabaseSyncService {
         return false;
       }
 
-      final rawData = response.body;
-      if (rawData.isEmpty) {
+      final rawBytes = response.bodyBytes;
+      if (rawBytes.isEmpty) {
         dev.log('[DatabaseSync] $label: Downloaded data is empty.');
         return false;
       }
 
-      // 1. Write to temporary file first
-      final tempFile = await _localFile(tempFileName);
-      await tempFile.writeAsString(rawData, flush: true);
-      dev.log('[DatabaseSync] $label: Temp file written. Validating...');
+      final localPath = localFile.path;
+      final tempPath = tempFile.path;
 
-      // 2. Validate the downloaded data in a background isolate
-      final isValid = await compute(_validateIndexIsolate, rawData);
-      if (!isValid) {
-        dev.log('[DatabaseSync] $label: Validation failed. Deleting temp file.');
-        if (await tempFile.exists()) {
-          await tempFile.delete();
-        }
+      // Validate UTF-8 + JSON schema and atomically write on a background isolate
+      final savedOk = await Isolate.run(() => _validateAndWriteIndexIsolate(
+            rawBytes: rawBytes,
+            tempPath: tempPath,
+            localPath: localPath,
+          ));
+
+      if (!savedOk) {
+        dev.log('[DatabaseSync] $label: Validation or write failed.');
         return false;
       }
 
-      // 3. Validation passed! Atomically replace the active index file
-      try {
-        await tempFile.rename(localFile.path);
-      } catch (_) {
-        await tempFile.copy(localFile.path);
-        if (await tempFile.exists()) {
-          await tempFile.delete();
-        }
-      }
       _invalidateInMemoryIndex();
 
-      // 4. Save ETag / Last-Modified headers for conditional requests
+      // Save ETag / Last-Modified headers for conditional requests
       final etag = response.headers['etag'];
       final lastModified = response.headers['last-modified'];
       if (etag != null) {
@@ -214,7 +223,6 @@ class DatabaseSyncService {
       return true;
     } catch (e, stack) {
       dev.log('[DatabaseSync] $label sync failed: $e', stackTrace: stack);
-      // Clean up temp file if needed
       try {
         final tempFile = await _localFile(tempFileName);
         if (await tempFile.exists()) {
@@ -269,53 +277,60 @@ class DatabaseSyncService {
       final rogFile = await _localFile(_rogFileName);
       final vegaFile = await _localFile(_vegaFileName);
 
-      final rogExists = await rogFile.exists();
-      final vegaExists = await vegaFile.exists();
+      final existsResults = await Future.wait([
+        rogFile.exists(),
+        vegaFile.exists(),
+      ]);
+      final rogExists = existsResults[0];
+      final vegaExists = existsResults[1];
 
-      String? rogData;
-      String? vegaData;
+      String? rogSeedJson;
+      String? vegaSeedJson;
 
-      // Load Rogmovies index
-      if (rogExists) {
-        rogData = await rogFile.readAsString();
-      } else {
+      // Only touch rootBundle if local file doesn't exist; existing local files
+      // are read directly inside Isolate.run so multi-MB strings never allocate
+      // on the UI isolate heap.
+      if (!rogExists) {
         dev.log('[DatabaseSync] Rog local index not found — loading bundled seed.');
         try {
-          rogData = await rootBundle.loadString('assets/rog_index.json');
+          rogSeedJson = await rootBundle.loadString('assets/rog_index.json');
         } catch (e) {
           dev.log('[DatabaseSync] Failed to load rog seed: $e');
         }
       }
 
-      // Load Vegamovies index
-      if (vegaExists) {
-        vegaData = await vegaFile.readAsString();
-      } else {
+      if (!vegaExists) {
         dev.log('[DatabaseSync] Vega local index not found — loading bundled seed.');
         try {
-          vegaData = await rootBundle.loadString('assets/vega_index.json');
+          vegaSeedJson = await rootBundle.loadString('assets/vega_index.json');
         } catch (e) {
           dev.log('[DatabaseSync] Failed to load vega seed: $e');
         }
       }
 
-      if (rogData == null && vegaData == null) {
+      if (!rogExists && rogSeedJson == null && !vegaExists && vegaSeedJson == null) {
         dev.log('[DatabaseSync] No index data available at all.');
         return [];
       }
 
-      // Parse and merge in a background isolate
-      final parsed = await compute(_parseMergeIndicesIsolate, _DualIndexPayload(
-        rogJson: rogData,
-        vegaJson: vegaData,
-      ));
+      final payload = _DualIndexPayload(
+        rogFilePath: rogExists ? rogFile.path : null,
+        vegaFilePath: vegaExists ? vegaFile.path : null,
+        rogJson: rogSeedJson,
+        vegaJson: vegaSeedJson,
+      );
+
+      // Parse, merge, deduplicate, and pre-build O(1) lookup maps in background isolate
+      final parsed = await Isolate.run(() => _parseMergeIndicesIsolate(payload));
 
       _cachedItems = parsed.items;
       _rogIds = parsed.rogIds;
       _vegaIds = parsed.vegaIds;
-      _cachedById = {for (final item in parsed.items) item.id: item};
+      _cachedById = parsed.byId;
+      _cachedByStringId = parsed.byStringId;
+      _cachedTitleIndex = parsed.titleIndex;
 
-      dev.log('[DatabaseSync] Loaded ${parsed.items.length} items (merged & deduplicated, cached in memory).');
+      dev.log('[DatabaseSync] Loaded ${parsed.items.length} items (merged & indexed off-thread).');
       return parsed.items;
     } catch (e, stack) {
       dev.log('[DatabaseSync] Failed to load local database: $e', stackTrace: stack);
@@ -327,13 +342,13 @@ class DatabaseSyncService {
   // 3rd Party Hosted Index — Download, Cache, Load (DEACTIVATED)
   // ═══════════════════════════════════════════════════════════════════════════
 
-  Future<File> get _3rdPartyFile async {
-    final dir = await getApplicationDocumentsDirectory();
-    return File('${dir.path}/$_3rdPartyFileName');
+  Future<File> get _thirdPartyFile async {
+    final dirPath = await _resolveDocsDirPath();
+    return File('$dirPath/$_thirdPartyFileName');
   }
 
   Future<bool> hasLocal3rdPartyIndex() async {
-    final file = await _3rdPartyFile;
+    final file = await _thirdPartyFile;
     return await file.exists();
   }
 
@@ -361,9 +376,9 @@ class DatabaseSyncService {
   static const String _top10CacheFile = 'top_picks_10.json';
 
   Future<File> _topPicksFile(String folder) async {
-    final dir = await getApplicationDocumentsDirectory();
+    final dirPath = await _resolveDocsDirPath();
     final fileName = folder == 'Top 5' ? _top5CacheFile : _top10CacheFile;
-    return File('${dir.path}/$fileName');
+    return File('$dirPath/$fileName');
   }
 
   /// Sync both Top 5 and Top 10 curated picks from GitHub.
@@ -382,7 +397,6 @@ class DatabaseSyncService {
     try {
       dev.log('[DatabaseSync] Syncing $folder curated picks...');
 
-      // 1. Get directory listing from GitHub API
       final encodedFolder = Uri.encodeComponent(folder);
       final dirUrl = '$_githubApiBase/$encodedFolder';
       final dirResponse = await http.get(
@@ -395,38 +409,33 @@ class DatabaseSyncService {
         return false;
       }
 
-      final List<dynamic> files = jsonDecode(dirResponse.body);
-      if (files.isEmpty) {
+      final bodyStr = dirResponse.body;
+      final fileEntries = await Isolate.run(() => _parseTopPicksDirIsolate(bodyStr));
+
+      final cacheFile = await _topPicksFile(folder);
+      if (fileEntries.isEmpty) {
         dev.log('[DatabaseSync] $folder folder is empty.');
-        // Cache empty map
-        final cacheFile = await _topPicksFile(folder);
-        await cacheFile.writeAsString('{}', flush: true);
+        _topPicksCache[folder] = const {};
+        await Isolate.run(() => File(cacheFile.path).writeAsStringSync('{}', flush: true));
         return true;
       }
 
-      // 2. For each JSON file, extract position number and download content
-      final Map<String, int> positionMap = {}; // position string → tmdb_id
-
-      final downloadFutures = <Future<void>>[];
-      for (final fileEntry in files) {
-        final String name = fileEntry['name']?.toString() ?? '';
-        final String? downloadUrl = fileEntry['download_url']?.toString();
-
-        if (!name.endsWith('.json') || downloadUrl == null) continue;
-
-        // Extract position number from filename (e.g., "1.json" → 1)
-        final posStr = name.replaceAll('.json', '');
-        final pos = int.tryParse(posStr);
-        if (pos == null) continue;
-
-        downloadFutures.add(_fetchTopPickFile(downloadUrl, pos, positionMap));
-      }
+      final Map<String, int> positionMap = {};
+      final downloadFutures = <Future<void>>[
+        for (final entry in fileEntries)
+          _fetchTopPickFile(entry.$2, entry.$1, positionMap),
+      ];
 
       await Future.wait(downloadFutures);
 
-      // 3. Cache the position → tmdb_id map
-      final cacheFile = await _topPicksFile(folder);
-      await cacheFile.writeAsString(jsonEncode(positionMap), flush: true);
+      final cachePath = cacheFile.path;
+      final snapshotMap = Map<String, int>.from(positionMap);
+      _topPicksCache[folder] = {
+        for (final e in snapshotMap.entries) int.parse(e.key): e.value,
+      };
+      await Isolate.run(() {
+        File(cachePath).writeAsStringSync(jsonEncode(snapshotMap), flush: true);
+      });
 
       dev.log('[DatabaseSync] $folder synced: ${positionMap.length} curated picks cached.');
       return true;
@@ -440,12 +449,20 @@ class DatabaseSyncService {
   Future<void> _fetchTopPickFile(
       String downloadUrl, int position, Map<String, int> positionMap) async {
     try {
-      final response = await http.get(Uri.parse(downloadUrl))
+      final response = await http
+          .get(Uri.parse(downloadUrl))
           .timeout(const Duration(seconds: 10));
-      if (response.statusCode == 200) {
-        final data = jsonDecode(response.body);
-        final tmdbId = data['tmdb_id'];
-        if (tmdbId is int && tmdbId > 0) {
+      if (response.statusCode == 200 && response.body.isNotEmpty) {
+        final rawBody = response.body;
+        final tmdbId = await Isolate.run(() {
+          final data = jsonDecode(rawBody);
+          if (data is Map) {
+            final v = data['tmdb_id'];
+            if (v is int && v > 0) return v;
+          }
+          return null;
+        });
+        if (tmdbId != null) {
           positionMap[position.toString()] = tmdbId;
         }
       }
@@ -457,15 +474,22 @@ class DatabaseSyncService {
   /// Load cached Top N picks. Returns {position: tmdb_id} map.
   /// Position is 1-indexed (1 = first slot).
   Future<Map<int, int>> loadTopPicks(String folder) async {
+    final memCached = _topPicksCache[folder];
+    if (memCached != null) return memCached;
+
     try {
       final file = await _topPicksFile(folder);
-      if (!await file.exists()) {
-        return {};
-      }
-      final raw = await file.readAsString();
-      final Map<String, dynamic> parsed = jsonDecode(raw);
-      // Convert string keys back to int
-      return parsed.map((key, value) => MapEntry(int.parse(key), value as int));
+      final filePath = file.path;
+      final loaded = await Isolate.run(() {
+        final f = File(filePath);
+        if (!f.existsSync()) return <int, int>{};
+        final raw = f.readAsStringSync();
+        if (raw.isEmpty) return <int, int>{};
+        final Map<String, dynamic> parsed = jsonDecode(raw) as Map<String, dynamic>;
+        return parsed.map((key, value) => MapEntry(int.parse(key), (value as num).toInt()));
+      });
+      _topPicksCache[folder] = loaded;
+      return loaded;
     } catch (e) {
       dev.log('[DatabaseSync] Failed to load $folder picks: $e');
       return {};
@@ -477,42 +501,87 @@ class DatabaseSyncService {
 // Isolate helpers — run in background threads to avoid blocking UI
 // ═══════════════════════════════════════════════════════════════════════════════
 
-/// Payload for sending both index JSONs to the merge isolate.
 class _DualIndexPayload {
+  final String? rogFilePath;
+  final String? vegaFilePath;
   final String? rogJson;
   final String? vegaJson;
-  _DualIndexPayload({this.rogJson, this.vegaJson});
+
+  const _DualIndexPayload({
+    this.rogFilePath,
+    this.vegaFilePath,
+    this.rogJson,
+    this.vegaJson,
+  });
 }
 
-/// Helper function running in a separate Isolate to validate the index JSON.
+List<(int, String)> _parseTopPicksDirIsolate(String body) {
+  final decoded = jsonDecode(body);
+  if (decoded is! List) return const [];
+  final out = <(int, String)>[];
+  for (final fileEntry in decoded) {
+    if (fileEntry is! Map) continue;
+    final name = fileEntry['name']?.toString() ?? '';
+    final downloadUrl = fileEntry['download_url']?.toString();
+    if (!name.endsWith('.json') || downloadUrl == null) continue;
+    final pos = int.tryParse(name.substring(0, name.length - 5));
+    if (pos != null) {
+      out.add((pos, downloadUrl));
+    }
+  }
+  return out;
+}
+
+bool _validateAndWriteIndexIsolate({
+  required List<int> rawBytes,
+  required String tempPath,
+  required String localPath,
+}) {
+  final tempFile = File(tempPath);
+  try {
+    final rawJson = utf8.decode(rawBytes);
+    if (!_validateIndexIsolate(rawJson)) {
+      return false;
+    }
+    tempFile.writeAsBytesSync(rawBytes, flush: true);
+    try {
+      tempFile.renameSync(localPath);
+    } catch (_) {
+      tempFile.copySync(localPath);
+      if (tempFile.existsSync()) {
+        tempFile.deleteSync();
+      }
+    }
+    return true;
+  } catch (_) {
+    try {
+      if (tempFile.existsSync()) tempFile.deleteSync();
+    } catch (_) {}
+    return false;
+  }
+}
+
 bool _validateIndexIsolate(String rawJson) {
   try {
     final parsed = jsonDecode(rawJson);
     if (parsed is! List) return false;
-    if (parsed.isEmpty) return true; // Empty database is valid
-    
-    // Check if the first element is a list (positional array format)
+    if (parsed.isEmpty) return true;
     final first = parsed.first;
     if (first is! List) return false;
-    
-    // Must contain at least ID (0) and Title (1)
     if (first.length < 2) return false;
-    
     return true;
   } catch (_) {
     return false;
   }
 }
 
-/// Helper function running in a separate Isolate to parse positional arrays to ManifestItems.
 List<ManifestItem> _parseIndexIsolate(String rawJson) {
   try {
-    final List<dynamic> parsedList = jsonDecode(rawJson);
+    final List<dynamic> parsedList = jsonDecode(rawJson) as List<dynamic>;
     return parsedList.map((e) {
       if (e is List) {
         return ManifestItem.fromArray(e);
       }
-      // Fallback for dict format just in case
       if (e is Map<String, dynamic>) {
         return ManifestItem.fromJson(e);
       }
@@ -528,45 +597,56 @@ class _ParsedDualIndexResult {
   final List<ManifestItem> items;
   final Set<int> rogIds;
   final Set<int> vegaIds;
+  final Map<int, ManifestItem> byId;
+  final Map<String, ManifestItem> byStringId;
+  final Map<String, ManifestItem> titleIndex;
 
   const _ParsedDualIndexResult({
     required this.items,
     required this.rogIds,
     required this.vegaIds,
+    required this.byId,
+    required this.byStringId,
+    required this.titleIndex,
   });
 }
 
-/// Parse, merge, and deduplicate both Rog and Vega indices in a background isolate.
-/// Deduplication key = tmdbId + mediaType + seasonDetail.
-/// Same show with different seasons → kept as separate entries.
-/// Same show + same season across both indices → merged (union languages/genres).
 _ParsedDualIndexResult _parseMergeIndicesIsolate(_DualIndexPayload payload) {
   try {
-    final List<ManifestItem> rogItems = payload.rogJson != null
-        ? _parseIndexIsolate(payload.rogJson!)
-        : [];
-    final List<ManifestItem> vegaItems = payload.vegaJson != null
-        ? _parseIndexIsolate(payload.vegaJson!)
-        : [];
+    String? rogJson = payload.rogJson;
+    if (rogJson == null && payload.rogFilePath != null) {
+      final f = File(payload.rogFilePath!);
+      if (f.existsSync()) {
+        rogJson = f.readAsStringSync();
+      }
+    }
 
-    dev.log('[DatabaseSync Isolate] Parsed Rog: ${rogItems.length}, Vega: ${vegaItems.length}');
+    String? vegaJson = payload.vegaJson;
+    if (vegaJson == null && payload.vegaFilePath != null) {
+      final f = File(payload.vegaFilePath!);
+      if (f.existsSync()) {
+        vegaJson = f.readAsStringSync();
+      }
+    }
+
+    final List<ManifestItem> rogItems =
+        rogJson != null && rogJson.isNotEmpty ? _parseIndexIsolate(rogJson) : [];
+    final List<ManifestItem> vegaItems =
+        vegaJson != null && vegaJson.isNotEmpty ? _parseIndexIsolate(vegaJson) : [];
 
     final rogIds = <int>{for (final it in rogItems) it.id};
     final vegaIds = <int>{for (final it in vegaItems) it.id};
 
-    // Merge with deduplication by tmdbId + mediaType + seasonDetail
     final Map<String, ManifestItem> merged = {};
 
     for (final item in rogItems) {
-      final key = item.deduplicationKey;
-      merged[key] = item;
+      merged[item.deduplicationKey] = item;
     }
 
     for (final item in vegaItems) {
       final key = item.deduplicationKey;
-      if (merged.containsKey(key)) {
-        // Duplicate — merge languages and genres
-        final existing = merged[key]!;
+      final existing = merged[key];
+      if (existing != null) {
         final mergedLanguages = {...existing.language, ...item.language}.toList();
         final mergedGenres = {...existing.genres, ...item.genres}.toList();
         merged[key] = existing.copyWith(
@@ -578,17 +658,37 @@ _ParsedDualIndexResult _parseMergeIndicesIsolate(_DualIndexPayload payload) {
       }
     }
 
-    final result = merged.values.toList();
-    dev.log('[DatabaseSync Isolate] Merged result: ${result.length} items '
-        '(${rogItems.length + vegaItems.length - result.length} duplicates removed)');
+    final result = List<ManifestItem>.unmodifiable(merged.values);
+    final byId = <int, ManifestItem>{};
+    final byStringId = <String, ManifestItem>{};
+    final titleIndex = <String, ManifestItem>{};
+
+    for (final item in result) {
+      byId[item.id] = item;
+      byStringId[item.id.toString()] = item;
+      final clean = item.cleanTitle.toLowerCase().trim();
+      if (clean.isNotEmpty) {
+        titleIndex[clean] = item;
+      }
+    }
 
     return _ParsedDualIndexResult(
       items: result,
       rogIds: rogIds,
       vegaIds: vegaIds,
+      byId: byId,
+      byStringId: Map<String, ManifestItem>.unmodifiable(byStringId),
+      titleIndex: Map<String, ManifestItem>.unmodifiable(titleIndex),
     );
   } catch (e) {
     dev.log('[DatabaseSync Isolate] Merge error: $e');
-    return const _ParsedDualIndexResult(items: [], rogIds: {}, vegaIds: {});
+    return const _ParsedDualIndexResult(
+      items: [],
+      rogIds: {},
+      vegaIds: {},
+      byId: {},
+      byStringId: {},
+      titleIndex: {},
+    );
   }
 }

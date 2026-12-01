@@ -1,22 +1,64 @@
 // Auto-generated embedded master catalog for DanieWatch multi-season series
+import 'dart:isolate';
 import 'google_sheets_catalog_service.dart';
 
 class EmbeddedCatalog {
   static const Set<int> _supportedIds = {1399, 44217, 1396};
+  static final Map<int, SeriesCatalogData> _parsedCache = {};
+  static final Map<int, Future<SeriesCatalogData?>> _inFlight = {};
+
   static bool isAvailable(int tmdbId) => _supportedIds.contains(tmdbId);
 
+  /// Offloads parsing of the embedded master catalog for [tmdbId] to a
+  /// background isolate and caches the result so UI-isolate lookups are O(1).
+  static Future<SeriesCatalogData?> getCatalogAsync(int tmdbId) {
+    if (!isAvailable(tmdbId)) return Future.value(null);
+    final cached = _parsedCache[tmdbId];
+    if (cached != null) return Future.value(cached);
+
+    final pending = _inFlight[tmdbId];
+    if (pending != null) return pending;
+
+    final future = Isolate.run(() => _parseCatalogForId(tmdbId)).then((data) {
+      if (data != null) {
+        _parsedCache[tmdbId] = data;
+      }
+      return data;
+    }).whenComplete(() {
+      _inFlight.remove(tmdbId);
+    });
+
+    _inFlight[tmdbId] = future;
+    return future;
+  }
+
+  /// Synchronous lookup returning the cached [SeriesCatalogData] if already
+  /// warmed via [getCatalogAsync], or parsing & caching once on demand.
   static SeriesCatalogData? getCatalog(int tmdbId) {
     if (!isAvailable(tmdbId)) return null;
-    final rows = _masterRows.where((r) => r['tmdb_id'] == tmdbId).toList();
-    if (rows.isEmpty) return null;
+    final cached = _parsedCache[tmdbId];
+    if (cached != null) return cached;
+
+    final parsed = _parseCatalogForId(tmdbId);
+    if (parsed != null) {
+      _parsedCache[tmdbId] = parsed;
+    }
+    return parsed;
+  }
+
+  static SeriesCatalogData? _parseCatalogForId(int tmdbId) {
     final seasonEps = <int, List<CatalogEpisode>>{};
     final seasonBatch = <int, List<CatalogBatchZip>>{};
     final allBatch = <CatalogBatchZip>[];
-    String title = rows.first['title']?.toString() ?? 'Series';
+    String? title;
 
-    for (final row in rows) {
+    for (final row in _masterRows) {
+      if (row['tmdb_id'] != tmdbId) continue;
+      title ??= row['title']?.toString() ?? 'Series';
       final type = row['type']?.toString() ?? '';
-      final sNum = int.tryParse(row['season']?.toString() ?? '') ?? 1;
+      final sNum = row['season'] is int
+          ? row['season'] as int
+          : (int.tryParse(row['season']?.toString() ?? '') ?? 1);
       if (type == 'batch_zip') {
         final bz = CatalogBatchZip.fromJson(row);
         seasonBatch.putIfAbsent(sNum, () => []).add(bz);
@@ -26,6 +68,8 @@ class EmbeddedCatalog {
         seasonEps.putIfAbsent(sNum, () => []).add(ep);
       }
     }
+
+    if (title == null) return null;
     return SeriesCatalogData(
       tmdbId: tmdbId,
       title: title,
