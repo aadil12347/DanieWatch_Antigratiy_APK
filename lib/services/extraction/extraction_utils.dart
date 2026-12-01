@@ -46,8 +46,19 @@ String? extractDoubleAtob(String html) {
   if (match == null) return null;
 
   try {
-    final firstDecode = utf8.decode(base64.decode(match.group(1)!));
-    final secondDecode = utf8.decode(base64.decode(firstDecode));
+    final firstDecode = utf8.decode(base64.decode(match.group(1)!), allowMalformed: true);
+    var secondDecode = utf8.decode(base64.decode(firstDecode.trim()), allowMalformed: true);
+    // Apply any inline JS host replacement such as url = url.replace('old', 'new')
+    final replaceRegex = RegExp(
+      r"""url\s*=\s*url\.replace\(\s*['"]([^'"]+)['"]\s*,\s*['"]([^'"]+)['"]\s*\)""",
+    );
+    for (final rep in replaceRegex.allMatches(html)) {
+      final fromStr = rep.group(1);
+      final toStr = rep.group(2);
+      if (fromStr != null && toStr != null && fromStr.isNotEmpty) {
+        secondDecode = secondDecode.replaceAll(fromStr, toStr);
+      }
+    }
     return secondDecode;
   } catch (e) {
     debugPrint('[ExtractionUtils] Double atob decode failed: $e');

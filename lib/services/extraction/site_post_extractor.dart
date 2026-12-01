@@ -16,6 +16,7 @@ class SitePostButton {
   final bool isBatchZip;
   final bool isEpisodeList;
   final String? sizeLabel;
+  final String? episodeLabel;
 
   SitePostButton({
     required this.text,
@@ -25,11 +26,12 @@ class SitePostButton {
     required this.isBatchZip,
     this.isEpisodeList = false,
     this.sizeLabel,
+    this.episodeLabel,
   });
 
   @override
   String toString() =>
-      'SitePostButton(S$seasonNumber, $quality, isBatch=$isBatchZip, isEpList=$isEpisodeList, size=$sizeLabel, text="$text", href="$href")';
+      'SitePostButton(S$seasonNumber, $quality, isBatch=$isBatchZip, isEpList=$isEpisodeList, size=$sizeLabel, epLabel=$episodeLabel, text="$text", href="$href")';
 }
 
 /// Represents an episode extracted directly from the Nextdrive episode selector page.
@@ -63,6 +65,9 @@ class NextdriveEpisode {
     this.otherResolutions,
     this.otherResolutionSizes,
   }) : alternativeUrls = alternativeUrls ?? [];
+
+  /// Canonical numeric key for sorting and deduplicating single & range episodes.
+  int get canonicalEpisodeKey => episodeNumber ?? rangeStart ?? index;
 
   NextdriveEpisode copyWith({
     String? title,
@@ -135,15 +140,18 @@ class VcloudStreamResult {
     if (fastDlUrl != null &&
         fastDlUrl!.isNotEmpty &&
         (fastDlUrl!.contains('googleusercontent.com') ||
-         fastDlUrl!.contains('fsl') ||
-         fastDlUrl!.contains('r2.') ||
-         fastDlUrl!.contains('.mp4') ||
-         fastDlUrl!.contains('.mkv'))) {
+            fastDlUrl!.contains('fsl') ||
+            fastDlUrl!.contains('r2.') ||
+            fastDlUrl!.contains('.mp4') ||
+            fastDlUrl!.contains('.mkv'))) {
       return fastDlUrl;
     }
-    if (pixeldrainUrl != null && pixeldrainUrl!.isNotEmpty) {
+    if (pixeldrainUrl != null &&
+        pixeldrainUrl!.isNotEmpty &&
+        !pixeldrainUrl!.endsWith('/negn6f')) {
       if (pixeldrainUrl!.contains('/u/')) {
         final id = pixeldrainUrl!.split('/u/').last.split('?').first.trim();
+        if (id == 'negn6f') return null;
         return 'https://pixeldrain.com/api/file/$id';
       }
       return pixeldrainUrl;
@@ -156,7 +164,13 @@ class VcloudStreamResult {
   /// Download fallback:
   /// FSLv2 > FSL > FastDL > Pixeldrain > 10Gbps
   String? get bestDownloadUrl =>
-      fslv2Url ?? fslUrl ?? fastDlUrl ?? pixeldrainUrl ?? tenGbpsUrl;
+      fslv2Url ??
+      fslUrl ??
+      fastDlUrl ??
+      (pixeldrainUrl != null && !pixeldrainUrl!.endsWith('/negn6f')
+          ? pixeldrainUrl
+          : null) ??
+      tenGbpsUrl;
 
   @override
   String toString() =>
@@ -177,22 +191,87 @@ class SitePostExtractor {
     'Accept-Language': 'en-US,en;q=0.9',
   };
 
+  static const List<String> _landingDomainKeywords = [
+    'nexdrive',
+    'nextdrive',
+    'mdrive',
+    'vgmlink',
+    'unilinks',
+    'fxlinks',
+    'gdflix',
+    'gdlink',
+    'fastdl',
+    'filebee',
+    'vegadrive',
+    'hubcloud',
+    'vcloud',
+    'v-cloud',
+    'pixeldrain',
+    'driveleech',
+    'driveseed',
+  ];
+
+  static const List<String> _intermediaryKeywords = [
+    'nexdrive',
+    'nextdrive',
+    'mdrive',
+    'vgmlink',
+    'unilinks',
+    'fxlinks',
+    'gdflix',
+    'gdlink',
+    'fastdl',
+    'filebee',
+    'vegadrive',
+  ];
+
   /// Cache of exact file sizes parsed from VCloud pages (vcloudUrl -> "394.05 MB")
   final Map<String, String> _vcloudSizeCache = {};
+
+  /// Cache of linked companion season post URLs discovered inside post HTML
+  /// (postUrl -> {seasonNumber: linkedPostUrl}).
+  final Map<String, Map<int, String>> _linkedSeasonPostsCache = {};
+
+  static bool isIntermediaryWrapperUrl(String url) {
+    final l = url.toLowerCase();
+    if (l.contains('vcloud') || l.contains('v-cloud') || l.contains('hubcloud')) {
+      return false;
+    }
+    return _intermediaryKeywords.any((d) => l.contains(d));
+  }
+
+  /// Applies inline JS string replacements like `url = url.replace('a', 'b')` to a decoded URL.
+  static String applyJsUrlReplacements(String decodedUrl, String html) {
+    var out = decodedUrl;
+    final replaceRegex = RegExp(
+      r"""url\s*=\s*url\.replace\(\s*['"]([^'"]+)['"]\s*,\s*['"]([^'"]+)['"]\s*\)""",
+    );
+    for (final rep in replaceRegex.allMatches(html)) {
+      final fromStr = rep.group(1);
+      final toStr = rep.group(2);
+      if (fromStr != null && toStr != null && fromStr.isNotEmpty) {
+        out = out.replaceAll(fromStr, toStr);
+      }
+    }
+    return out;
+  }
 
   /// Parses the exact file size string from VCloud/HubCloud page HTML
   static String? parseExactSizeFromHtml(String html) {
     if (html.isEmpty) return null;
-    // Pattern 1: id="size" attribute (e.g. <i id="size">394.05 MB</i>)
-    final idMatch = RegExp(r'''id=["\']size["\'][^>]*>([^<]+)<''', caseSensitive: false).firstMatch(html);
+    final idMatch = RegExp(r'''id=["\']size["\'][^>]*>([^<]+)<''',
+            caseSensitive: false)
+        .firstMatch(html);
     if (idMatch != null) {
       final s = idMatch.group(1)?.trim();
-      if (s != null && s.isNotEmpty && s.toUpperCase() != 'NAN' && !s.startsWith('{')) {
+      if (s != null &&
+          s.isNotEmpty &&
+          s.toUpperCase() != 'NAN' &&
+          !s.startsWith('{')) {
         return s;
       }
     }
 
-    // Pattern 2: Size element (e.g. Size<i id="...">394.05 MB</i> or Size: 394.05 MB)
     final sizeMatch = RegExp(
       r'''Size\s*(?:<[^>]+>|\s|:)*\s*([0-9]+(?:\.[0-9]+)?\s*(?:GB|MB|KB|GiB|MiB|KiB|Bytes|B))\b''',
       caseSensitive: false,
@@ -204,7 +283,6 @@ class SitePostExtractor {
       }
     }
 
-    // Pattern 3: File Size
     final fsMatch = RegExp(
       r'''(?:File\s*Size|FileSize)\s*[:\-]?\s*([0-9]+(?:\.[0-9]+)?\s*(?:GB|MB|KB|GiB|MiB|KiB))\b''',
       caseSensitive: false,
@@ -221,7 +299,9 @@ class SitePostExtractor {
   /// Parses exact bytes integer from a size string like "394.05 MB" or "1.45 GB"
   static int? parseBytesFromSizeString(String? sizeStr) {
     if (sizeStr == null || sizeStr.isEmpty) return null;
-    final match = RegExp(r'([0-9]+(?:\.[0-9]+)?)\s*(GB|MB|KB|Bytes|B)', caseSensitive: false).firstMatch(sizeStr);
+    final match = RegExp(r'([0-9]+(?:\.[0-9]+)?)\s*(GB|MB|KB|Bytes|B)',
+            caseSensitive: false)
+        .firstMatch(sizeStr);
     if (match == null) return null;
     final val = double.tryParse(match.group(1)!);
     if (val == null) return null;
@@ -238,7 +318,6 @@ class SitePostExtractor {
   }
 
   /// Fast, code-only stream fetcher with early socket termination.
-  /// Bypasses downloading heavy HTML/JS once required content (e.g. size or token) is found.
   Future<String> fastFetchStream(
     String url, {
     String? referer,
@@ -247,7 +326,7 @@ class SitePostExtractor {
   }) async {
     final client = HttpClient()..connectionTimeout = const Duration(seconds: 5);
     try {
-      final uri = Uri.parse(url);
+      final uri = Uri.parse(DynamicUrls.rewriteSiteUrl(url));
       final req = await client.getUrl(uri).timeout(timeout);
       req.headers.set(HttpHeaders.userAgentHeader,
           'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36');
@@ -256,7 +335,8 @@ class SitePostExtractor {
       if (referer != null && referer.isNotEmpty) {
         req.headers.set(HttpHeaders.refererHeader, referer);
       } else {
-        req.headers.set(HttpHeaders.refererHeader, '${uri.scheme}://${uri.host}/');
+        req.headers.set(
+            HttpHeaders.refererHeader, '${uri.scheme}://${uri.host}/');
       }
 
       final resp = await req.close().timeout(timeout);
@@ -288,22 +368,16 @@ class SitePostExtractor {
 
     try {
       String targetUrl = vcloudUrl;
-      final lh = targetUrl.toLowerCase();
-      if (lh.contains('nexdrive') ||
-          lh.contains('vgmlink') ||
-          lh.contains('fastdl') ||
-          lh.contains('gdflix') ||
-          lh.contains('filebee')) {
+      if (isIntermediaryWrapperUrl(targetUrl)) {
         final resolved = await extractVcloudFromLandingPublic(targetUrl);
         if (resolved != null && resolved.isNotEmpty) {
           targetUrl = resolved;
         }
       }
 
-      String html = await fetchHtml(targetUrl);
+      final html = await fetchHtml(targetUrl);
       String? size = parseExactSizeFromHtml(html);
 
-      // If not on initial page, check if there's a tokenUrl or redirect
       if (size == null) {
         String? tokenUrl;
         final doubleAtobMatch = RegExp(
@@ -311,8 +385,11 @@ class SitePostExtractor {
             .firstMatch(html);
         if (doubleAtobMatch != null) {
           try {
-            final s1 = utf8.decode(base64.decode(doubleAtobMatch.group(1)!), allowMalformed: true);
-            tokenUrl = utf8.decode(base64.decode(s1.trim()), allowMalformed: true);
+            final s1 = utf8.decode(base64.decode(doubleAtobMatch.group(1)!),
+                allowMalformed: true);
+            final rawDecoded = utf8.decode(base64.decode(s1.trim()),
+                allowMalformed: true);
+            tokenUrl = applyJsUrlReplacements(rawDecoded, html);
           } catch (_) {}
         }
         if (tokenUrl == null) {
@@ -321,13 +398,14 @@ class SitePostExtractor {
                   caseSensitive: false)
               .firstMatch(html);
           if (varUrlMatch != null) {
-            tokenUrl = varUrlMatch.group(1);
+            tokenUrl = applyJsUrlReplacements(varUrlMatch.group(1)!, html);
           }
         }
         if (tokenUrl != null) {
           if (!tokenUrl.startsWith('http')) {
             final p = Uri.parse(targetUrl);
-            tokenUrl = '${p.scheme}://${p.host}${tokenUrl.startsWith('/') ? '' : '/'}$tokenUrl';
+            tokenUrl =
+                '${p.scheme}://${p.host}${tokenUrl.startsWith('/') ? '' : '/'}$tokenUrl';
           }
           final dlHtml = await fetchHtml(tokenUrl, referer: targetUrl);
           size = parseExactSizeFromHtml(dlHtml);
@@ -344,35 +422,59 @@ class SitePostExtractor {
     return null;
   }
 
-  /// Fetch HTML with appropriate Referer, auto-retrying with active mirror domains on failure.
+  /// Fetch HTML with appropriate Referer, prioritizing active verified live domains
+  /// first and rejecting HTTP-200 parked/dead domain landing pages.
   Future<String> fetchHtml(String url, {String? referer}) async {
-    final uri = Uri.parse(url);
+    final normalizedInput = DynamicUrls.rewriteSiteUrl(url);
+    final uri = Uri.parse(normalizedInput);
+    final lowerHost = uri.host.toLowerCase();
 
-    final urlsToTry = <String>[url];
-    if (uri.host.contains('vegamovies.')) {
+    final urlsToTry = <String>[];
+    void addCandidate(String candidate) {
+      if (candidate.isNotEmpty && !urlsToTry.contains(candidate)) {
+        urlsToTry.add(candidate);
+      }
+    }
+
+    if (lowerHost.contains('vegamovies.') || lowerHost.contains('1vegamovies.')) {
       final activeVegaHost = Uri.tryParse(DynamicUrls.vegaBase)?.host;
-      final vegaMirrors = [
-        if (activeVegaHost != null) activeVegaHost,
-        'vegamovies.gallery',
-        'vegamovies.pages.dev',
-        'vegamovies.im',
+      final vegaMirrors = <String>[
+        if (activeVegaHost != null && activeVegaHost.isNotEmpty) activeVegaHost,
+        'vegamovies.latino',
+        'vegamovies.lease',
+        if (!DynamicUrls.isRetiredDomain(uri.host)) uri.host,
       ];
       for (final mirror in vegaMirrors) {
-        final alt = url.replaceFirst(uri.host, mirror);
-        if (!urlsToTry.contains(alt)) urlsToTry.add(alt);
+        addCandidate(uri.replace(host: mirror).toString());
       }
-    } else if (uri.host.contains('rogmovies.')) {
+    } else if (lowerHost.contains('rogmovies.')) {
       final activeRogHost = Uri.tryParse(DynamicUrls.rogBase)?.host;
-      final rogMirrors = [
-        if (activeRogHost != null) activeRogHost,
-        'rogmovies.wtf',
-        'rogmovies.best',
-        'rogmovies.online',
+      final rogMirrors = <String>[
+        if (activeRogHost != null && activeRogHost.isNotEmpty) activeRogHost,
+        'rogmovies.beauty',
+        'rogmovies.cyou',
+        if (!DynamicUrls.isRetiredDomain(uri.host)) uri.host,
       ];
       for (final mirror in rogMirrors) {
-        final alt = url.replaceFirst(uri.host, mirror);
-        if (!urlsToTry.contains(alt)) urlsToTry.add(alt);
+        addCandidate(uri.replace(host: mirror).toString());
       }
+    } else if (lowerHost == 'vcloud.lol' ||
+        lowerHost == 'vcloud.fit' ||
+        lowerHost == 'vcloud.beer' ||
+        lowerHost == 'vcloud.my') {
+      final activeVcloudHost = Uri.tryParse(DynamicUrls.getBase('vcloud'))?.host;
+      final vcloudMirrors = <String>[
+        if (activeVcloudHost != null && activeVcloudHost.isNotEmpty)
+          activeVcloudHost,
+        'vcloud.my',
+        'vcloud.beer',
+        if (lowerHost != 'vcloud.lol') uri.host,
+      ];
+      for (final mirror in vcloudMirrors) {
+        addCandidate(uri.replace(host: mirror).toString());
+      }
+    } else {
+      addCandidate(normalizedInput);
     }
 
     Object? lastError;
@@ -384,7 +486,9 @@ class SitePostExtractor {
           ..._headers,
           'Referer': tryRef,
         }).timeout(const Duration(seconds: 12));
-        if (res.statusCode == 200 && res.body.isNotEmpty) {
+        if (res.statusCode == 200 &&
+            res.body.isNotEmpty &&
+            !DynamicUrls.isParkedOrDeadHtml(res.body)) {
           return res.body;
         }
       } catch (e) {
@@ -394,13 +498,59 @@ class SitePostExtractor {
     throw lastError ?? Exception('Failed to fetch $url');
   }
 
+  /// Checks whether a title/slug covers a target season (either exact season or season range).
+  static bool titleCoversSeason(String text, int targetSeason) {
+    final lower = text.toLowerCase();
+    // Range e.g. "Season 1 - 4", "Season 1 to 3", "Season 2 & 3", "S01-S04", "S01-04"
+    final rangeRegex = RegExp(
+      r'(?:season|s)\s*0*(\d+)\s*(?:[-–—]|to|&|and)\s*(?:season|s)?\s*0*(\d+)',
+      caseSensitive: false,
+    );
+    for (final m in rangeRegex.allMatches(lower)) {
+      final start = int.tryParse(m.group(1) ?? '');
+      final end = int.tryParse(m.group(2) ?? '');
+      if (start != null &&
+          end != null &&
+          targetSeason >= start &&
+          targetSeason <= end) {
+        return true;
+      }
+    }
+
+    // Exact season e.g. "Season 2", "S02", "S2"
+    final exactRegex = RegExp(
+      '(?:season\\s*0*$targetSeason\\b|\\bs0*$targetSeason(?:\\b|e\\d))',
+      caseSensitive: false,
+    );
+    return exactRegex.hasMatch(lower);
+  }
+
+  static bool _titleHasOnlyOtherSeason(String text, int targetSeason) {
+    if (titleCoversSeason(text, targetSeason)) return false;
+    final anySeason = RegExp(
+      r'(?:season\s*0*(\d+)\b|\bs0*(\d+)(?:\b|e\d))',
+      caseSensitive: false,
+    ).allMatches(text);
+    if (anySeason.isEmpty) return false;
+    for (final m in anySeason) {
+      final s = int.tryParse(m.group(1) ?? m.group(2) ?? '');
+      if (s != null && s > 0 && s < 100 && s != targetSeason) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   /// Scores candidate titles/slugs against a query for intelligent disambiguation.
-  /// Prevents false matches like "Vikings: Valhalla" when searching for "Vikings".
+  /// Prevents false matches like "Vikings: Valhalla" when searching for "Vikings",
+  /// and prioritizes matching season / mediaType when requested.
   static int scoreCandidate({
     required String cleanQuery,
     required String candidateTitle,
     required String permalink,
     int? year,
+    int? season,
+    String? mediaType,
   }) {
     final lowQuery = cleanQuery.toLowerCase().trim();
     final lowTitle = candidateTitle.toLowerCase();
@@ -408,12 +558,21 @@ class SitePostExtractor {
 
     int score = 0;
 
-    // Direct containment of query
-    if (lowTitle.contains(lowQuery) || lowSlug.contains(lowQuery.replaceAll(' ', '-'))) {
+    final slugQuery = lowQuery.replaceAll(RegExp(r'[^a-z0-9]+'), '-');
+    if (lowTitle.contains(lowQuery) ||
+        (slugQuery.isNotEmpty && lowSlug.contains(slugQuery))) {
       score += 40;
+      // Bonus if clean title starts directly with query after "download "
+      final stripped =
+          lowTitle.replaceFirst(RegExp(r'^download\s+'), '').trim();
+      if (stripped.startsWith('$lowQuery ') ||
+          stripped.startsWith('$lowQuery(') ||
+          stripped == lowQuery) {
+        score += 20;
+      }
     } else {
-      // Check all words
-      final words = lowQuery.split(RegExp(r'\s+')).where((w) => w.length > 2).toList();
+      final words =
+          lowQuery.split(RegExp(r'\s+')).where((w) => w.length > 2).toList();
       int matchedWords = 0;
       for (final w in words) {
         if (lowTitle.contains(w) || lowSlug.contains(w)) matchedWords++;
@@ -426,419 +585,614 @@ class SitePostExtractor {
     }
 
     // Penalize spin-offs if query doesn't mention them
-    final spinOffKeywords = [
+    const spinOffKeywords = [
       'valhalla',
       'blood origin',
       'better call saul',
       'house of the dragon',
       'the last watch',
-      'movie',
       'el camino',
+      'in conversation',
+      'the challenge',
       'recap',
       'bonus',
-      'special'
+      'special',
     ];
     for (final kw in spinOffKeywords) {
-      if (!lowQuery.contains(kw) && (lowTitle.contains(kw) || lowSlug.contains(kw))) {
-        score -= 60; // Strong penalty for unintended spin-offs
+      if (!lowQuery.contains(kw) &&
+          (lowTitle.contains(kw) || lowSlug.contains(kw))) {
+        score -= 60;
       }
     }
 
-    // Bonus for complete series / multi-season indicators
-    if (lowTitle.contains('complete') ||
-        lowTitle.contains('season 1 -') ||
-        lowTitle.contains('season 1 –') ||
-        lowTitle.contains('all seasons') ||
-        lowTitle.contains('series')) {
-      score += 25;
+    final isTvTarget = mediaType == 'tv' || mediaType == 'series' || season != null;
+    if (isTvTarget) {
+      if (lowTitle.contains('full movie') || lowSlug.contains('full-movie')) {
+        score -= 65;
+      }
+      if (lowTitle.contains('series') ||
+          lowTitle.contains('season') ||
+          lowSlug.contains('season') ||
+          lowSlug.contains('series')) {
+        score += 20;
+      }
+    } else if (mediaType == 'movie') {
+      if (lowTitle.contains('season') && !lowTitle.contains('movie')) {
+        score -= 40;
+      }
     }
 
-    // Bonus for year match
-    if (year != null && (lowTitle.contains(year.toString()) || lowSlug.contains(year.toString()))) {
+    if (season != null) {
+      final combined = '$lowTitle $lowSlug';
+      if (titleCoversSeason(combined, season)) {
+        score += 45;
+      } else if (_titleHasOnlyOtherSeason(combined, season)) {
+        score -= 55;
+      }
+    } else {
+      // Bonus for complete series / multi-season indicators
+      if (lowTitle.contains('complete') ||
+          lowTitle.contains('season 1 -') ||
+          lowTitle.contains('season 1 –') ||
+          lowTitle.contains('all seasons') ||
+          lowTitle.contains('series')) {
+        score += 25;
+      }
+    }
+
+    if (year != null &&
+        (lowTitle.contains(year.toString()) ||
+            lowSlug.contains(year.toString()))) {
       score += 15;
     }
 
     return score;
   }
 
-  /// Find the site post URL for a title or TMDB ID.
-  /// Uses VegaMovies TypeSense search API (/ts-search.php) with candidate scoring
-  /// for reliable JSON results, and falls back to RogMovies HTML search.
+  /// Find the site post URL for a title or TMDB ID (optionally targeting a specific season).
   Future<String?> findPostUrl({
     required String title,
     int? tmdbId,
     int? year,
     String? imdbId,
+    int? season,
+    String? mediaType,
+    bool ignoreCachedTmdb = false,
+    Set<String>? excludeUrls,
   }) async {
-    // 1. Check in-memory post URL map from MovieSiteScraperService
-    if (tmdbId != null) {
+    // 1. Check in-memory post URL map from MovieSiteScraperService (unless searching for another season)
+    if (!ignoreCachedTmdb && season == null && tmdbId != null) {
       final cached = MovieSiteScraperService.instance.getPostUrl(tmdbId);
-      if (cached != null && cached.isNotEmpty) {
-        return cached;
+      if (cached != null &&
+          cached.isNotEmpty &&
+          (excludeUrls == null || !excludeUrls.contains(cached))) {
+        return DynamicUrls.rewriteSiteUrl(cached);
       }
     }
 
-    // 2. Clean query
-    final cleanQuery = title
+    // 2. Clean query (strip quality/platform noise so titles like "Final Table Amazon Prime" match cleanly)
+    var cleanQuery = title
         .replaceAll(RegExp(r'\(.*?\)|\[.*?\]|\{.*?\}'), ' ')
+        .replaceAll(
+          RegExp(
+            r'\b(?:Amazon\s+Prime|Prime\s*Video|NetFlix|JioHotstar|K-Drama\s+Series|K-Drama|Korean\s+with\s+E(?:-Substitle)?|Season\s*\d+)\b',
+            caseSensitive: false,
+          ),
+          ' ',
+        )
+        .replaceAll('|', ' ')
         .replaceAll(RegExp(r'\s+'), ' ')
         .trim();
+    if (cleanQuery.isEmpty) {
+      cleanQuery = title.trim();
+    }
 
-    // 3. Search VegaMovies via TypeSense API (returns JSON, not JS-powered HTML)
+    final queries = <String>[
+      if (season != null) '$cleanQuery Season $season',
+      cleanQuery,
+    ];
+
     final vegaBase = await DynamicUrls()
         .getLatestBaseUrl('vegamovies', fallback: DynamicUrls.vegaBase);
-    try {
-      final tsUrl = '$vegaBase/ts-search.php?q=${Uri.encodeComponent(cleanQuery)}&page=1';
-      final tsRes = await http.get(Uri.parse(tsUrl), headers: _headers)
-          .timeout(const Duration(seconds: 12));
-      if (tsRes.statusCode == 200 && tsRes.body.isNotEmpty) {
-        final data = jsonDecode(tsRes.body) as Map<String, dynamic>;
-        final hits = data['hits'] as List? ?? [];
-        Map<String, dynamic>? bestDoc;
-        int highestScore = -999;
+    final rogBase = await DynamicUrls()
+        .getLatestBaseUrl('rogmovies', fallback: DynamicUrls.rogBase);
 
-        for (final hit in hits) {
-          final doc = hit['document'] as Map<String, dynamic>?;
-          if (doc == null) continue;
-          final permalink = doc['permalink']?.toString() ?? '';
-          final postTitle = doc['post_title']?.toString() ?? '';
-          if (permalink.isEmpty) continue;
+    String? bestUrl;
+    int highestScore = -999;
 
-          final fullUrl = permalink.startsWith('http')
-              ? permalink
-              : '$vegaBase$permalink';
-
-          // Validate it's a post, not a category/tag/page
-          if (fullUrl.contains('/category/') ||
-              fullUrl.contains('/tag/') ||
-              fullUrl.contains('/page/')) {
-            continue;
-          }
-
-          final s = scoreCandidate(
-            cleanQuery: cleanQuery,
-            candidateTitle: postTitle,
-            permalink: fullUrl,
-            year: year,
-          );
-          if (s > highestScore) {
-            highestScore = s;
-            bestDoc = doc;
-          }
-        }
-
-        if (bestDoc != null && highestScore >= 0) {
-          final permalink = bestDoc['permalink']?.toString() ?? '';
-          final fullUrl = permalink.startsWith('http')
-              ? permalink
-              : '$vegaBase$permalink';
-          debugPrint('[SitePostExtractor] Found post via TypeSense ($highestScore pts): $fullUrl');
-          if (tmdbId != null) {
-            MovieSiteScraperService.instance.setPostUrl(tmdbId, fullUrl);
-          }
-          return fullUrl;
-        }
+    void evaluateHit({
+      required String fullUrl,
+      required String candidateTitle,
+      String? candidateImdb,
+    }) {
+      final normalized = DynamicUrls.rewriteSiteUrl(fullUrl);
+      if (excludeUrls != null && excludeUrls.contains(normalized)) return;
+      if (normalized.contains('/category/') ||
+          normalized.contains('/tag/') ||
+          normalized.contains('/page/')) {
+        return;
       }
-    } catch (e) {
-      debugPrint('[SitePostExtractor] TypeSense search error: $e');
+
+      var s = scoreCandidate(
+        cleanQuery: cleanQuery,
+        candidateTitle: candidateTitle,
+        permalink: normalized,
+        year: year,
+        season: season,
+        mediaType: mediaType,
+      );
+
+      if (imdbId != null &&
+          imdbId.isNotEmpty &&
+          candidateImdb != null &&
+          candidateImdb.toLowerCase() == imdbId.toLowerCase()) {
+        s += 50;
+      }
+
+      if (s > highestScore) {
+        highestScore = s;
+        bestUrl = normalized;
+      }
     }
 
-    // 4. Fallback: VegaMovies old ?s= search (may still work for some mirrors)
-    try {
-      final oldSearchUrl = '$vegaBase/?s=${Uri.encodeComponent(cleanQuery)}';
-      final html = await fetchHtml(oldSearchUrl);
-      final doc = html_parser.parse(html);
-      final anchors = doc.querySelectorAll(
-          'article a[href], .poster-card a[href], .entry-title a[href], h2 a[href]');
-      String? bestHref;
-      int highestScore = -999;
+    // 3. Search TypeSense across both Vegamovies and Rogmovies
+    for (final q in queries) {
+      try {
+        final tsFutures = [
+          http
+              .get(
+                Uri.parse(
+                    '$vegaBase/ts-search.php?q=${Uri.encodeComponent(q)}&page=1'),
+                headers: _headers,
+              )
+              .timeout(const Duration(seconds: 10))
+              .catchError((_) => http.Response('', 500)),
+          http
+              .get(
+                Uri.parse(
+                    '$rogBase/ts-search.php?q=${Uri.encodeComponent(q)}&page=1'),
+                headers: _headers,
+              )
+              .timeout(const Duration(seconds: 10))
+              .catchError((_) => http.Response('', 500)),
+        ];
+        final responses = await Future.wait(tsFutures);
+        final bases = [vegaBase, rogBase];
 
-      for (final a in anchors) {
-        final href = a.attributes['href'] ?? '';
-        final text = a.text.trim();
-        if (href.isNotEmpty &&
-            (href.contains('/download-') ||
-                href.contains('vegamovies.') ||
-                href.contains('rogmovies.'))) {
-          if (!href.contains('/category/') &&
-              !href.contains('/tag/') &&
-              !href.contains('/page/')) {
-            final s = scoreCandidate(
-              cleanQuery: cleanQuery,
-              candidateTitle: text,
-              permalink: href,
-              year: year,
-            );
-            if (s > highestScore) {
-              highestScore = s;
-              bestHref = href;
+        for (int idx = 0; idx < responses.length; idx++) {
+          final res = responses[idx];
+          if (res.statusCode != 200 || res.body.isEmpty) continue;
+          try {
+            final data = jsonDecode(res.body) as Map<String, dynamic>;
+            final hits = data['hits'] as List? ?? const [];
+            for (final hit in hits) {
+              final doc = (hit as Map?)?['document'] as Map<String, dynamic>?;
+              if (doc == null) continue;
+              final permalink = doc['permalink']?.toString() ?? '';
+              final postTitle = doc['post_title']?.toString() ?? '';
+              final docImdb = doc['imdb_id']?.toString();
+              if (permalink.isEmpty) continue;
+              final fullUrl = permalink.startsWith('http')
+                  ? permalink
+                  : '${bases[idx]}$permalink';
+              evaluateHit(
+                fullUrl: fullUrl,
+                candidateTitle: postTitle,
+                candidateImdb: docImdb,
+              );
             }
-          }
+          } catch (_) {}
         }
+      } catch (e) {
+        debugPrint('[SitePostExtractor] TypeSense search error ($q): $e');
       }
 
-      if (bestHref != null && highestScore >= 0) {
-        debugPrint('[SitePostExtractor] Found post via Vega fallback ($highestScore pts): $bestHref');
-        if (tmdbId != null) {
-          MovieSiteScraperService.instance.setPostUrl(tmdbId, bestHref);
-        }
-        return bestHref;
+      // If we already found a strong season/title match, no need to run broader queries
+      if (bestUrl != null && highestScore >= 65) {
+        break;
       }
-    } catch (e) {
-      debugPrint('[SitePostExtractor] Old search fallback error: $e');
     }
 
-    // 5. Fallback: RogMovies old ?s= search
-    try {
-      final rogBase = DynamicUrls.rogBase;
-      final rogSearchUrl =
-          '$rogBase/?s=${Uri.encodeComponent(cleanQuery)}';
-      final html = await fetchHtml(rogSearchUrl);
-      final doc = html_parser.parse(html);
-      final anchors = doc.querySelectorAll(
-          'article a[href], .poster-card a[href], .entry-title a[href], h2 a[href]');
-      String? bestHref;
-      int highestScore = -999;
+    if (bestUrl != null && highestScore >= 10) {
+      debugPrint(
+          '[SitePostExtractor] Found post via TypeSense ($highestScore pts): $bestUrl');
+      if (tmdbId != null && season == null && !ignoreCachedTmdb) {
+        MovieSiteScraperService.instance.setPostUrl(tmdbId, bestUrl!);
+      }
+      return bestUrl;
+    }
 
-      for (final a in anchors) {
-        final href = a.attributes['href'] ?? '';
-        final text = a.text.trim();
-        if (href.isNotEmpty &&
-            (href.contains('/download-') ||
-                href.contains('vegamovies.') ||
-                href.contains('rogmovies.'))) {
-          if (!href.contains('/category/') &&
-              !href.contains('/tag/') &&
-              !href.contains('/page/')) {
-            final s = scoreCandidate(
-              cleanQuery: cleanQuery,
-              candidateTitle: text,
-              permalink: href,
-              year: year,
-            );
-            if (s > highestScore) {
-              highestScore = s;
-              bestHref = href;
-            }
+    // 4. Fallback: HTML ?s= search on Vegamovies & Rogmovies
+    for (final searchBase in [vegaBase, rogBase]) {
+      try {
+        final searchQ = season != null ? '$cleanQuery Season $season' : cleanQuery;
+        final html = await fetchHtml(
+          '$searchBase/?s=${Uri.encodeComponent(searchQ)}',
+        );
+        final doc = html_parser.parse(html);
+        final anchors = doc.querySelectorAll(
+          'article a[href], .poster-card a[href], .entry-title a[href], h2 a[href]',
+        );
+        for (final a in anchors) {
+          final href = a.attributes['href'] ?? '';
+          final imgAlt = a.querySelector('img')?.attributes['alt'] ?? '';
+          final text = a.text.trim().isNotEmpty ? a.text.trim() : imgAlt.trim();
+          if (href.isNotEmpty &&
+              (href.contains('/download-') ||
+                  href.contains('vegamovies.') ||
+                  href.contains('rogmovies.'))) {
+            final resolved = href.startsWith('http') ? href : '$searchBase$href';
+            evaluateHit(fullUrl: resolved, candidateTitle: text);
           }
         }
+      } catch (e) {
+        debugPrint('[SitePostExtractor] HTML search fallback error: $e');
       }
+    }
 
-      if (bestHref != null && highestScore >= 0) {
-        debugPrint('[SitePostExtractor] Found post via RogMovies ($highestScore pts): $bestHref');
-        if (tmdbId != null) {
-          MovieSiteScraperService.instance.setPostUrl(tmdbId, bestHref);
-        }
-        return bestHref;
+    if (bestUrl != null && highestScore >= 0) {
+      debugPrint(
+          '[SitePostExtractor] Found post via HTML search ($highestScore pts): $bestUrl');
+      if (tmdbId != null && season == null && !ignoreCachedTmdb) {
+        MovieSiteScraperService.instance.setPostUrl(tmdbId, bestUrl!);
       }
-    } catch (e) {
-      debugPrint('[SitePostExtractor] RogMovies search error: $e');
+      return bestUrl;
     }
     return null;
   }
 
+  /// Extracts linked companion season post URLs inside a post's HTML
+  /// (e.g., Rings of Power Season 3 linking to Season 1 and Season 2 posts).
+  static Map<int, String> parseLinkedSeasonPostsFromHtml(
+    String html, {
+    required String postUrl,
+  }) {
+    final linked = <int, String>{};
+    if (html.isEmpty) return linked;
+
+    final doc = html_parser.parse(html);
+    final contentEl = doc.querySelector(
+            'main.page-body, .page-body, .entry-content, #main-content, div.content-kuss, div.content-area, article') ??
+        doc.body;
+    if (contentEl == null) return linked;
+
+    final normalizedSelf = DynamicUrls.rewriteSiteUrl(postUrl);
+
+    for (final a in contentEl.querySelectorAll('a[href]')) {
+      var href = a.attributes['href']?.trim() ?? '';
+      if (href.isEmpty || href.startsWith('#')) continue;
+      try {
+        href = Uri.parse(normalizedSelf).resolve(href).toString();
+      } catch (_) {}
+      href = DynamicUrls.rewriteSiteUrl(href);
+      if (href == normalizedSelf) continue;
+
+      final lowerHref = href.toLowerCase();
+      if (!lowerHref.contains('/download-') ||
+          lowerHref.contains('/category/') ||
+          lowerHref.contains('/tag/') ||
+          lowerHref.contains('#respond')) {
+        continue;
+      }
+
+      final text = a.text.replaceAll(RegExp(r'\s+'), ' ').trim();
+      if (text.isEmpty || text.length > 52) continue;
+      final sMatch = RegExp(
+        r'\b(?:Season|S)\s*0*(\d+)\b',
+        caseSensitive: false,
+      ).firstMatch(text);
+      if (sMatch != null) {
+        final sNum = int.tryParse(sMatch.group(1)!);
+        if (sNum != null && sNum > 0 && sNum < 100) {
+          linked.putIfAbsent(sNum, () => href);
+        }
+      }
+    }
+    return linked;
+  }
+
+  /// Returns cached linked season URLs for a post (populated during [extractPostButtons]).
+  Map<int, String> getLinkedSeasonPosts(String postUrl) {
+    final normalized = DynamicUrls.rewriteSiteUrl(postUrl);
+    return _linkedSeasonPostsCache[normalized] ??
+        _linkedSeasonPostsCache[postUrl] ??
+        const {};
+  }
+
+  static int _inferDefaultPostSeason(dynamic doc, String postUrl) {
+    final titleText = doc
+            .querySelector('h1.post-title, h1.entry-title, h1, title')
+            ?.text
+            .replaceAll(RegExp(r'\s+'), ' ')
+            .trim() ??
+        '';
+    final combined = '$titleText ${Uri.decodeFull(postUrl)}';
+
+    // If post is a multi-season range like "Season 1 - 4" or "Season 2 & 3", take start season
+    final rangeMatch = RegExp(
+      r'(?:season|s)\s*0*(\d+)\s*(?:[-–—]|to|&|and)\s*(?:season|s)?\s*0*(\d+)',
+      caseSensitive: false,
+    ).firstMatch(combined);
+    if (rangeMatch != null) {
+      final start = int.tryParse(rangeMatch.group(1) ?? '');
+      if (start != null && start > 0 && start < 100) return start;
+    }
+
+    final singleMatch = RegExp(
+      r'(?:season[\s\-]*0*(\d+)|\bs0*(\d+)\b)',
+      caseSensitive: false,
+    ).firstMatch(combined);
+    if (singleMatch != null) {
+      final s = int.tryParse(singleMatch.group(1) ?? singleMatch.group(2) ?? '');
+      if (s != null && s > 0 && s < 100) return s;
+    }
+    return 1;
+  }
+
+  static bool _textMentionsBatchZip(String lowerText) {
+    // Guard against headings like "2160p : (No-Zip File)"
+    final sanitized = lowerText
+        .replaceAll('no-zip', '')
+        .replaceAll('no zip', '')
+        .replaceAll('without zip', '');
+    return sanitized.contains('batch') ||
+        RegExp(r'\bzip\b').hasMatch(sanitized) ||
+        RegExp(r'\bpack\b').hasMatch(sanitized);
+  }
+
+  static String? _extractEpisodeContextLabel(String headingText) {
+    if (headingText.isEmpty) return null;
+    final lower = headingText.toLowerCase();
+    if (lower.contains('episode') ||
+        RegExp(r'\bs\d+\s*e\d+|\be0*\d+\b', caseSensitive: false)
+            .hasMatch(headingText) ||
+        lower.contains('part')) {
+      return headingText;
+    }
+    return null;
+  }
+
+  /// Pure HTML parser for download and episode buttons on a Vegamovies/Rogmovies post page.
+  static List<SitePostButton> parsePostButtonsFromHtml(
+    String html, {
+    required String postUrl,
+  }) {
+    if (html.isEmpty || DynamicUrls.isParkedOrDeadHtml(html)) return [];
+
+    final doc = html_parser.parse(html);
+    final contentEl = doc.querySelector(
+            'main.page-body, .page-body, .entry-content, #main-content, div.content-kuss, div.content-area, article') ??
+        doc.body;
+    if (contentEl == null) return [];
+
+    final defaultSeason = _inferDefaultPostSeason(doc, postUrl);
+    final buttons = <SitePostButton>[];
+    final anchors = contentEl.querySelectorAll('a[href]');
+
+    for (final a in anchors) {
+      var href = a.attributes['href'] ?? '';
+      if (href.isEmpty || href.startsWith('#')) continue;
+
+      try {
+        href = Uri.parse(postUrl).resolve(href).toString();
+      } catch (_) {}
+
+      final lh = href.toLowerCase();
+      final isLanding = _landingDomainKeywords.any((d) => lh.contains(d));
+      if (!isLanding) continue;
+
+      if (lh.contains('telegram') ||
+          lh.contains('t.me') ||
+          lh.contains('facebook') ||
+          lh.contains('twitter') ||
+          lh.contains('category/') ||
+          lh.contains('/tag/') ||
+          lh.contains('signup.php')) {
+        continue;
+      }
+
+      final aText = a.text.trim().replaceAll(RegExp(r'\s+'), ' ');
+      final lowerText = aText.toLowerCase();
+
+      final anchorExplicitNonBatch = lowerText.contains('v-cloud') ||
+          lowerText.contains('vcloud') ||
+          lowerText.contains('g-direct') ||
+          lowerText.contains('instant') ||
+          lowerText.contains('episode') ||
+          lowerText.contains('single');
+
+      // Only check the immediate section heading above a generic button (e.g. "Download Now")
+      // so post-level intros like "Download X All Episodes" never misclassify episode buttons!
+      bool headingHasBatch = false;
+      if (!anchorExplicitNonBatch) {
+        final immediatePrev = a.parent?.previousElementSibling;
+        if (immediatePrev != null) {
+          final prevTag = (immediatePrev.localName ?? '').toLowerCase();
+          final prevLower = immediatePrev.text.toLowerCase();
+          if (RegExp(r'^h[2-6]$').hasMatch(prevTag) &&
+              _textMentionsBatchZip(prevLower)) {
+            headingHasBatch = true;
+          }
+        }
+      }
+
+      final isBatchZip = _textMentionsBatchZip(lowerText) ||
+          lowerText.contains('full season') ||
+          lowerText.contains('complete season') ||
+          headingHasBatch;
+
+      final isEpisodeList = lowerText.contains('episode') ||
+          lowerText.contains('v-cloud') ||
+          lowerText.contains('vcloud') ||
+          lowerText.contains('g-direct') ||
+          lowerText.contains('instant') ||
+          lowerText.contains('direct') ||
+          lowerText.contains('download now') ||
+          (!isBatchZip && lowerText.contains('resumable'));
+
+      String? sizeLabel;
+      final sizeMatch = RegExp(
+        r'\[\s*(\d+(?:\.\d+)?\s*(?:MB|GB)(?:/E)?)\s*\]',
+        caseSensitive: false,
+      ).firstMatch(aText);
+      if (sizeMatch != null) {
+        sizeLabel = sizeMatch.group(1);
+      }
+
+      // Walk upward/backward in DOM to find nearest Quality, Season, and Episode-Range headings
+      String quality = '720p';
+      int seasonNumber = defaultSeason;
+      String? episodeLabel;
+
+      var curr = a.parent;
+      bool foundQuality = false;
+      bool foundSeason = false;
+
+      while (curr != null &&
+          curr != contentEl &&
+          (!foundQuality || !foundSeason || episodeLabel == null)) {
+        var sib = curr.previousElementSibling;
+        while (sib != null &&
+            (!foundQuality || !foundSeason || episodeLabel == null)) {
+          final st = sib.text.replaceAll(RegExp(r'\s+'), ' ').trim();
+          final lowerSt = st.toLowerCase();
+          final tag = (sib.localName ?? '').toLowerCase();
+
+          // Stop walking backward if we hit screenshots or synopsis headers above all download blocks
+          if (lowerSt.contains('screenshots') ||
+              lowerSt.contains('synopsis/plot') ||
+              lowerSt.contains('series info:')) {
+            curr = contentEl;
+            break;
+          }
+
+          if (RegExp(r'^h[1-6]$').hasMatch(tag)) {
+            episodeLabel ??= _extractEpisodeContextLabel(st);
+            if (sizeLabel == null) {
+              final hSize = RegExp(
+                r'\[\s*(\d+(?:\.\d+)?\s*(?:MB|GB)(?:/E)?)\s*\]',
+                caseSensitive: false,
+              ).firstMatch(st);
+              if (hSize != null) {
+                sizeLabel = hSize.group(1);
+              }
+            }
+          }
+
+          // Quality heading
+          if (!foundQuality &&
+              (RegExp(r'^h[1-6]$').hasMatch(tag) ||
+                  lowerSt.contains('web-dl') ||
+                  lowerSt.contains('bluray') ||
+                  lowerSt.contains('hevc') ||
+                  lowerSt.contains('480p') ||
+                  lowerSt.contains('720p') ||
+                  lowerSt.contains('1080p') ||
+                  lowerSt.contains('2160p'))) {
+            if (lowerSt.contains('2160p') || lowerSt.contains('4k')) {
+              quality = '2160p';
+              foundQuality = true;
+            } else if (lowerSt.contains('1080p')) {
+              quality = '1080p';
+              foundQuality = true;
+            } else if (lowerSt.contains('720p')) {
+              quality = '720p';
+              foundQuality = true;
+            } else if (lowerSt.contains('480p')) {
+              quality = '480p';
+              foundQuality = true;
+            }
+          }
+
+          // Season heading (e.g. "Season 1", "S03", "SEASON 3 | Episode 69 To 72")
+          if (!foundSeason && RegExp(r'^h[1-6]$').hasMatch(tag)) {
+            final sMatch = RegExp(
+              r'(?:\bSeason\s*0*(\d+)\b|\bS0*(\d+)(?:\b|E\d))',
+              caseSensitive: false,
+            ).firstMatch(st);
+            if (sMatch != null) {
+              final s = int.tryParse(sMatch.group(1) ?? sMatch.group(2) ?? '');
+              if (s != null && s > 0 && s < 100) {
+                seasonNumber = s;
+                foundSeason = true;
+              }
+            }
+          }
+
+          sib = sib.previousElementSibling;
+        }
+        if (curr != contentEl) {
+          curr = curr?.parent;
+        }
+      }
+
+      if (!buttons.any((b) => b.href == href)) {
+        buttons.add(SitePostButton(
+          text: aText.isNotEmpty ? aText : 'Download',
+          href: href,
+          quality: quality,
+          seasonNumber: seasonNumber,
+          isBatchZip: isBatchZip,
+          isEpisodeList: isEpisodeList,
+          sizeLabel: sizeLabel,
+          episodeLabel: episodeLabel,
+        ));
+      }
+    }
+
+    return buttons;
+  }
 
   /// Parse all download and episode buttons from a Vegamovies/Rogmovies detail post page.
   Future<List<SitePostButton>> extractPostButtons(String postUrl) async {
     try {
-      final html = await fetchHtml(postUrl);
-      final doc = html_parser.parse(html);
-      final contentEl = doc.querySelector(
-              'main.page-body, .page-body, .entry-content, #main-content, div.content-kuss, div.content-area, article') ??
-          doc.body;
-      if (contentEl == null) return [];
-
-      final buttons = <SitePostButton>[];
-      final anchors = contentEl.querySelectorAll('a[href]');
-
-      for (final a in anchors) {
-        var href = a.attributes['href'] ?? '';
-        if (href.isEmpty || href.startsWith('#')) continue;
-
-        try {
-          href = Uri.parse(postUrl).resolve(href).toString();
-        } catch (_) {}
-
-        final lh = href.toLowerCase();
-        final isLanding = [
-          'nexdrive', 'vgmlink', 'gdflix', 'fastdl', 'filebee',
-          'hubcloud', 'vcloud', 'pixeldrain'
-        ].any((d) => lh.contains(d));
-
-        if (!isLanding) continue;
-        if (lh.contains('telegram') ||
-            lh.contains('facebook') ||
-            lh.contains('twitter') ||
-            lh.contains('category/') ||
-            lh.contains('/tag/')) {
-          continue;
-        }
-
-        final aText = a.text.trim().replaceAll(RegExp(r'\s+'), ' ');
-        final lowerText = aText.toLowerCase();
-
-        // Check if nearby heading text mentions batch/zip
-        bool headingHasBatch = false;
-        var checkEl = a.parent;
-        while (checkEl != null && checkEl != contentEl) {
-          final prevSib = checkEl.previousElementSibling;
-          if (prevSib != null) {
-            final prevText = prevSib.text.toLowerCase();
-            final prevTag = (prevSib.localName ?? '').toLowerCase();
-            if (RegExp(r'^h[1-6]$|^p$|^strong$').hasMatch(prevTag) &&
-                (prevText.contains('batch') ||
-                    prevText.contains('zip') ||
-                    prevText.contains('full season') ||
-                    prevText.contains('complete season') ||
-                    prevText.contains('all episodes'))) {
-              headingHasBatch = true;
-              break;
-            }
-          }
-          checkEl = checkEl.parent;
-        }
-
-        final isBatchZip = lowerText.contains('batch') ||
-            lowerText.contains('zip') ||
-            lowerText.contains('pack') ||
-            lowerText.contains('full season') ||
-            lowerText.contains('complete season') ||
-            lowerText.contains('all episodes') ||
-            headingHasBatch;
-
-        final isEpisodeList = lowerText.contains('episode') ||
-            lowerText.contains('v-cloud') ||
-            lowerText.contains('vcloud') ||
-            lowerText.contains('g-direct') ||
-            lowerText.contains('instant') ||
-            lowerText.contains('direct') ||
-            (!isBatchZip && lowerText.contains('resumable'));
-
-        // Extract size label e.g. [3.4GB] or [1.5GB]
-        String? sizeLabel;
-        final sizeMatch = RegExp(r'\[\s*(\d+(?:\.\d+)?\s*(?:MB|GB))\s*\]',
-                caseSensitive: false)
-            .firstMatch(aText);
-        if (sizeMatch != null) {
-          sizeLabel = sizeMatch.group(1);
-        }
-
-        // Walk upward in DOM to find specific Quality and Season headings
-        String quality = '720p';
-        int seasonNumber = 1;
-
-        var curr = a.parent;
-        bool foundQuality = false;
-        bool foundSeason = false;
-
-        while (curr != null &&
-            curr != contentEl &&
-            (!foundQuality || !foundSeason)) {
-          var sib = curr.previousElementSibling;
-          while (sib != null && (!foundQuality || !foundSeason)) {
-            final st = sib.text.replaceAll(RegExp(r'\s+'), ' ').trim();
-            final lowerSt = st.toLowerCase();
-            final tag = (sib.localName ?? '').toLowerCase();
-
-            // Quality heading
-            if (!foundQuality &&
-                (RegExp(r'^h[1-6]$').hasMatch(tag) ||
-                    lowerSt.contains('web-dl') ||
-                    lowerSt.contains('bluray') ||
-                    lowerSt.contains('hevc') ||
-                    lowerSt.contains('480p') ||
-                    lowerSt.contains('720p') ||
-                    lowerSt.contains('1080p'))) {
-              if (lowerSt.contains('2160p') || lowerSt.contains('4k')) {
-                quality = '2160p';
-                foundQuality = true;
-              } else if (lowerSt.contains('1080p')) {
-                quality = '1080p';
-                foundQuality = true;
-              } else if (lowerSt.contains('720p')) {
-                quality = '720p';
-                foundQuality = true;
-              } else if (lowerSt.contains('480p')) {
-                quality = '480p';
-                foundQuality = true;
-              }
-            }
-
-            // Season heading
-            if (!foundSeason) {
-              final sMatch =
-                  RegExp(r'(?:Season|S)\s*0*(\d+)', caseSensitive: false)
-                      .firstMatch(st);
-              if (sMatch != null) {
-                final s = int.tryParse(sMatch.group(1)!);
-                if (s != null && s > 0 && s < 100) {
-                  seasonNumber = s;
-                  foundSeason = true;
-                }
-              }
-            }
-
-            sib = sib.previousElementSibling;
-          }
-          curr = curr.parent;
-        }
-
-        if (!buttons.any((b) => b.href == href)) {
-          buttons.add(SitePostButton(
-            text: aText.isNotEmpty ? aText : 'Download',
-            href: href,
-            quality: quality,
-            seasonNumber: seasonNumber,
-            isBatchZip: isBatchZip,
-            isEpisodeList: isEpisodeList,
-            sizeLabel: sizeLabel,
-          ));
-        }
+      final normalizedUrl = DynamicUrls.rewriteSiteUrl(postUrl);
+      final html = await fetchHtml(normalizedUrl);
+      final linked = parseLinkedSeasonPostsFromHtml(html, postUrl: normalizedUrl);
+      if (linked.isNotEmpty) {
+        _linkedSeasonPostsCache[normalizedUrl] = linked;
       }
-
-      return buttons;
+      return parsePostButtonsFromHtml(html, postUrl: normalizedUrl);
     } catch (e) {
       debugPrint('[SitePostExtractor] Error extracting post buttons: $e');
       return [];
     }
   }
 
+  static bool _isPreferredVcloudButton(SitePostButton b) {
+    final t = b.text.toLowerCase();
+    final h = b.href.toLowerCase();
+    return t.contains('v-cloud') ||
+        t.contains('vcloud') ||
+        t.contains('resumable') ||
+        h.contains('vcloud') ||
+        h.contains('hubcloud');
+  }
+
   /// Get the best Nextdrive episode landing URL for a given season.
-  /// Priority: 720p > 480p > 1080p fallback, checking Nextdrive pages from G-Direct / Instant buttons as well.
   SitePostButton? getBestEpisodeButton(
       List<SitePostButton> buttons, int seasonNumber) {
     var seasonButtons = buttons
         .where((b) => b.seasonNumber == seasonNumber && !b.isBatchZip)
         .toList();
 
-    // Fallback if post is single season and buttons weren't explicitly numbered
-    if (seasonButtons.isEmpty && seasonNumber == 1) {
+    // Fallback ONLY when the post has a single unnumbered season
+    final distinctSeasons = getAvailableSeasons(buttons);
+    if (seasonButtons.isEmpty && distinctSeasons.length == 1 && seasonNumber == 1) {
       seasonButtons = buttons.where((b) => !b.isBatchZip).toList();
     }
 
     if (seasonButtons.isEmpty) return null;
 
-    // Preference: 720p > 480p > 1080p > others.
-    // For each quality, prefer a button with V-Cloud/Resumable in text, but accept G-Direct/Instant
-    // if that quality only has G-Direct (as Nextdrive pages contain VCloud links).
     SitePostButton? pickForQuality(String q) {
       final matches = seasonButtons
           .where((b) => b.quality.toLowerCase() == q.toLowerCase())
           .toList();
       if (matches.isEmpty) return null;
-      final vcloud = matches.firstWhere(
-        (b) {
-          final t = b.text.toLowerCase();
-          final h = b.href.toLowerCase();
-          return t.contains('v-cloud') ||
-              t.contains('vcloud') ||
-              t.contains('resumable') ||
-              h.contains('vcloud') ||
-              h.contains('hubcloud');
-        },
+      return matches.firstWhere(
+        _isPreferredVcloudButton,
         orElse: () => matches.first,
       );
-      return vcloud;
     }
 
     return pickForQuality('720p') ??
@@ -848,38 +1202,228 @@ class SitePostExtractor {
         seasonButtons.first;
   }
 
-  /// Get the best button for each available quality (480p, 720p, 1080p, 2160p) for a given season.
+  /// Get the best single button per quality (480p, 720p, 1080p, 2160p) for a given season.
   Map<String, SitePostButton> getSeasonQualityButtons(
       List<SitePostButton> buttons, int seasonNumber) {
-    var seasonButtons = buttons
+    final groups = getSeasonQualityButtonGroups(buttons, seasonNumber);
+    return {
+      for (final entry in groups.entries)
+        if (entry.value.isNotEmpty) entry.key: entry.value.first,
+    };
+  }
+
+  /// Returns ordered non-batch buttons per quality for [seasonNumber].
+  /// - When a quality has a single episode block with companion buttons (e.g., G-Direct + V-Cloud
+  ///   under the same heading on Vegamovies), selects the V-Cloud button for that block.
+  /// - When a quality has MULTIPLE distinct episode blocks (e.g., Rogmovies ongoing series with
+  ///   separate Download Now buttons for Ep 01-12, Ep 13-16, ..., Ep 69-72), returns ALL block
+  ///   buttons so every episode range in the season is extracted!
+  Map<String, List<SitePostButton>> getSeasonQualityButtonGroups(
+    List<SitePostButton> buttons,
+    int seasonNumber,
+  ) {
+    final seasonButtons = buttons
         .where((b) => b.seasonNumber == seasonNumber && !b.isBatchZip)
         .toList();
-    if (seasonButtons.isEmpty && seasonNumber == 1) {
-      seasonButtons = buttons.where((b) => !b.isBatchZip).toList();
-    }
-    final result = <String, SitePostButton>{};
+
+    final result = <String, List<SitePostButton>>{};
+    if (seasonButtons.isEmpty) return result;
+
     for (final q in ['480p', '720p', '1080p', '2160p']) {
       final matches = seasonButtons
-          .where((b) => b.quality.toLowerCase() == q.toLowerCase())
+          .where((b) => b.quality.toLowerCase() == q)
           .toList();
-      if (matches.isNotEmpty) {
-        // STRICT V-CLOUD ONLY: Prioritize buttons containing V-Cloud, VCloud, or Resumable
+      if (matches.isEmpty) continue;
+
+      // Check if buttons represent multiple distinct episode blocks (e.g. "Download Now" x 15)
+      final allGenericDownloadNow = matches.length > 1 &&
+          matches.every((b) =>
+              b.text.toLowerCase() == 'download now' ||
+              b.text.toLowerCase() == 'download' ||
+              (b.episodeLabel != null && b.episodeLabel!.isNotEmpty));
+
+      if (allGenericDownloadNow) {
+        // Group by episodeLabel when present; if episodeLabel is identical/absent across
+        // multiple "Download Now" blocks (e.g. Part Timers S01), keep all unique hrefs!
+        final byBlock = <String, List<SitePostButton>>{};
+        for (int i = 0; i < matches.length; i++) {
+          final b = matches[i];
+          final hasDistinctBlockText = b.text.toLowerCase() == 'download now' ||
+              b.text.toLowerCase() == 'download';
+          final blockKey = hasDistinctBlockText
+              ? 'block_${i}_${b.href}'
+              : (b.episodeLabel ?? 'default');
+          byBlock.putIfAbsent(blockKey, () => []).add(b);
+        }
+
+        final chosenList = <SitePostButton>[];
+        for (final blockBtns in byBlock.values) {
+          final chosen = blockBtns.firstWhere(
+            _isPreferredVcloudButton,
+            orElse: () => blockBtns.first,
+          );
+          chosenList.add(chosen);
+        }
+        result[q] = chosenList;
+      } else {
+        // Single full-season episode list per quality: prefer V-Cloud button
         final chosen = matches.firstWhere(
-          (b) {
-            final t = b.text.toLowerCase();
-            final h = b.href.toLowerCase();
-            return t.contains('v-cloud') ||
-                t.contains('vcloud') ||
-                t.contains('resumable') ||
-                h.contains('vcloud') ||
-                h.contains('hubcloud');
-          },
+          _isPreferredVcloudButton,
           orElse: () => matches.first,
         );
-        result[q] = chosen;
+        result[q] = [chosen];
       }
     }
+
     return result;
+  }
+
+  /// Extracts and merges episodes across one or more [SitePostButton]s of the same quality,
+  /// automatically falling back to companion non-batch buttons if the primary button yields 0 episodes.
+  Future<List<NextdriveEpisode>> extractEpisodesForQualityButtons(
+    List<SitePostButton> selectedButtons, {
+    List<SitePostButton>? allSeasonButtonsForQuality,
+  }) async {
+    if (selectedButtons.isEmpty) return [];
+
+    final merged = <NextdriveEpisode>[];
+
+    // Process in bounded batches of 5 to keep multi-block Rogmovies posts fast without socket spikes
+    const batchSize = 5;
+    for (int i = 0; i < selectedButtons.length; i += batchSize) {
+      final slice = selectedButtons.skip(i).take(batchSize).toList();
+      final batchResults = await Future.wait(slice.map((btn) async {
+        if (_isDirectVcloud(btn.href)) {
+          final parsed = parseEpisodeMetadataFromTitle(
+            btn.episodeLabel ?? btn.text,
+            defaultIndex: 1,
+          );
+          return <NextdriveEpisode>[
+            NextdriveEpisode(
+              title: parsed.formattedTitle,
+              vcloudUrl: btn.href,
+              index: 1,
+              episodeNumber: parsed.episodeNumber ?? 1,
+              rangeStart: parsed.rangeStart,
+              rangeEnd: parsed.rangeEnd,
+              isComplete: parsed.isComplete,
+            ),
+          ];
+        }
+        return extractNextdriveEpisodes(
+          btn.href,
+          fallbackLabel: btn.episodeLabel,
+        );
+      }));
+
+      for (final list in batchResults) {
+        for (final ep in list) {
+          _mergeEpisodeIntoList(merged, ep);
+        }
+      }
+    }
+
+    // Companion fallback: if selected V-Cloud button returned empty, try G-Direct companion button!
+    if (merged.isEmpty &&
+        allSeasonButtonsForQuality != null &&
+        allSeasonButtonsForQuality.length > selectedButtons.length) {
+      final triedHrefs = selectedButtons.map((b) => b.href).toSet();
+      for (final altBtn in allSeasonButtonsForQuality) {
+        if (triedHrefs.contains(altBtn.href)) continue;
+        final altEps = await extractNextdriveEpisodes(
+          altBtn.href,
+          fallbackLabel: altBtn.episodeLabel,
+        );
+        if (altEps.isNotEmpty) {
+          for (final ep in altEps) {
+            _mergeEpisodeIntoList(merged, ep);
+          }
+          break;
+        }
+      }
+    }
+
+    // Sort chronologically (Ep 1, Ep 2, ... or Ep 1-12, Ep 13-16, ..., Ep 69-72)
+    merged.sort((a, b) {
+      if (a.isComplete != b.isComplete) return a.isComplete ? 1 : -1;
+      final aKey = a.episodeNumber ?? a.rangeStart ?? (10000 + a.index);
+      final bKey = b.episodeNumber ?? b.rangeStart ?? (10000 + b.index);
+      return aKey.compareTo(bKey);
+    });
+
+    for (int i = 0; i < merged.length; i++) {
+      merged[i] = merged[i].copyWith(index: i + 1);
+    }
+
+    return merged;
+  }
+
+  static bool _isDirectVcloud(String url) {
+    final l = url.toLowerCase();
+    return (l.contains('vcloud') ||
+            l.contains('v-cloud') ||
+            l.contains('hubcloud')) &&
+        !l.contains('nexdrive') &&
+        !l.contains('nextdrive');
+  }
+
+  static void _mergeEpisodeIntoList(
+    List<NextdriveEpisode> target,
+    NextdriveEpisode incoming,
+  ) {
+    final existingIdx = target.indexWhere((e) {
+      if (incoming.episodeNumber != null && e.episodeNumber != null) {
+        return e.episodeNumber == incoming.episodeNumber;
+      }
+      if (incoming.rangeStart != null &&
+          incoming.rangeEnd != null &&
+          e.rangeStart != null &&
+          e.rangeEnd != null) {
+        return e.rangeStart == incoming.rangeStart &&
+            e.rangeEnd == incoming.rangeEnd;
+      }
+      return e.title.toLowerCase() == incoming.title.toLowerCase();
+    });
+
+    if (existingIdx < 0) {
+      target.add(incoming);
+      return;
+    }
+
+    final existing = target[existingIdx];
+    final isNewVcloud = incoming.vcloudUrl.toLowerCase().contains('vcloud') ||
+        incoming.vcloudUrl.toLowerCase().contains('hubcloud');
+    final isOldVcloud = existing.vcloudUrl.toLowerCase().contains('vcloud') ||
+        existing.vcloudUrl.toLowerCase().contains('hubcloud');
+
+    final mergedAlts = <String>[...existing.alternativeUrls];
+    if (isNewVcloud && !isOldVcloud) {
+      if (existing.vcloudUrl.isNotEmpty &&
+          !mergedAlts.contains(existing.vcloudUrl)) {
+        mergedAlts.add(existing.vcloudUrl);
+      }
+      for (final a in incoming.alternativeUrls) {
+        if (a.isNotEmpty && a != incoming.vcloudUrl && !mergedAlts.contains(a)) {
+          mergedAlts.add(a);
+        }
+      }
+      target[existingIdx] = existing.copyWith(
+        vcloudUrl: incoming.vcloudUrl,
+        alternativeUrls: mergedAlts,
+      );
+    } else {
+      if (incoming.vcloudUrl.isNotEmpty &&
+          incoming.vcloudUrl != existing.vcloudUrl &&
+          !mergedAlts.contains(incoming.vcloudUrl)) {
+        mergedAlts.add(incoming.vcloudUrl);
+      }
+      for (final a in incoming.alternativeUrls) {
+        if (a.isNotEmpty && a != existing.vcloudUrl && !mergedAlts.contains(a)) {
+          mergedAlts.add(a);
+        }
+      }
+      target[existingIdx] = existing.copyWith(alternativeUrls: mergedAlts);
+    }
   }
 
   /// Get all unique season numbers found in post buttons.
@@ -916,7 +1460,6 @@ class SitePostExtractor {
       if (buttons.isEmpty) return resMap;
 
       if (isMovie) {
-        // Movies: Each non-batch button corresponds to a resolution
         final nonBatch = buttons.where((b) => !b.isBatchZip).toList();
         for (final b in nonBatch) {
           final q = b.quality.toLowerCase();
@@ -940,44 +1483,28 @@ class SitePostExtractor {
           }
         }
       } else {
-        // TV Series: Find season buttons for seasonNumber
         final sNum = seasonNumber ?? 1;
         final targetEpNum = episodeNumber ?? 1;
+        final groups = getSeasonQualityButtonGroups(buttons, sNum);
 
-        final seasonButtons = buttons
-            .where((b) => b.seasonNumber == sNum && !b.isBatchZip)
-            .toList();
-
-        final targetBtns = (seasonButtons.isEmpty && sNum == 1)
-            ? buttons.where((b) => !b.isBatchZip).toList()
-            : seasonButtons;
-
-        for (final b in targetBtns) {
-          final q = b.quality.toLowerCase();
-          if (resMap.containsKey(q)) continue;
-
-          final lh = b.href.toLowerCase();
-          if (lh.contains('nexdrive') ||
-              lh.contains('vgmlink') ||
-              lh.contains('fastdl') ||
-              lh.contains('gdflix') ||
-              lh.contains('filebee')) {
-            try {
-              final episodes = await extractNextdriveEpisodes(b.href);
-              if (episodes.isNotEmpty) {
-                final match = episodes.firstWhere(
-                  (e) => (e.episodeNumber ?? e.index) == targetEpNum,
-                  orElse: () => (targetEpNum <= episodes.length
-                      ? episodes[targetEpNum - 1]
-                      : episodes.first),
-                );
-                resMap[q] = match.vcloudUrl;
-              }
-            } catch (e) {
-              debugPrint('[SitePostExtractor] Error extracting episodes for quality $q: $e');
+        for (final entry in groups.entries) {
+          final q = entry.key;
+          final episodes = await extractEpisodesForQualityButtons(entry.value);
+          if (episodes.isNotEmpty) {
+            final match = episodes.firstWhere(
+              (e) =>
+                  e.canonicalEpisodeKey == targetEpNum ||
+                  (e.rangeStart != null &&
+                      e.rangeEnd != null &&
+                      targetEpNum >= e.rangeStart! &&
+                      targetEpNum <= e.rangeEnd!),
+              orElse: () => (targetEpNum <= episodes.length
+                  ? episodes[targetEpNum - 1]
+                  : episodes.first),
+            );
+            if (match.vcloudUrl.isNotEmpty) {
+              resMap[q] = match.vcloudUrl;
             }
-          } else if (lh.contains('vcloud') || lh.contains('hubcloud')) {
-            resMap[q] = b.href;
           }
         }
       }
@@ -988,16 +1515,15 @@ class SitePostExtractor {
   }
 
   /// Pre-resolves 720p direct stream and exact size for all episodes of the given season.
-  /// Runs in background without blocking UI, prioritizing the first episode.
   Future<void> preResolveSeasonEpisodes(
     List<NextdriveEpisode> episodes, {
     int? priorityIndex,
   }) async {
     if (episodes.isEmpty) return;
 
-    debugPrint('[SitePostExtractor] Starting background pre-resolution for ${episodes.length} episodes...');
+    debugPrint(
+        '[SitePostExtractor] Starting background pre-resolution for ${episodes.length} episodes...');
 
-    // Prioritize the requested episode (or Episode 1)
     final pIdx = (priorityIndex != null &&
             priorityIndex >= 0 &&
             priorityIndex < episodes.length)
@@ -1009,7 +1535,6 @@ class SitePostExtractor {
       if (i != pIdx) orderedIndices.add(i);
     }
 
-    // Resolve in small batches (e.g. 2 concurrent) so connection is not saturated
     const batchSize = 2;
     for (int i = 0; i < orderedIndices.length; i += batchSize) {
       final chunk = orderedIndices.skip(i).take(batchSize).toList();
@@ -1028,18 +1553,17 @@ class SitePostExtractor {
             _vcloudSizeCache[ep.vcloudUrl] = res.fileSize!;
           }
           debugPrint(
-              '[SitePostExtractor] Pre-resolved Ep ${ep.episodeNumber ?? ep.index} (720p): '
+              '[SitePostExtractor] Pre-resolved Ep ${ep.canonicalEpisodeKey} (720p): '
               'stream=${res.onlineStreamUrl != null}, size=${res.fileSize}');
         } catch (e) {
           debugPrint(
-              '[SitePostExtractor] Failed pre-resolving Ep ${ep.episodeNumber ?? ep.index}: $e');
+              '[SitePostExtractor] Failed pre-resolving Ep ${ep.canonicalEpisodeKey}: $e');
         }
       }));
     }
   }
 
   /// Fetches other resolutions (e.g. 480p, 1080p) for a specific episode in a season.
-  /// Parallelizes extraction across buttons and enriches the target episode with pre-cached links and sizes.
   Future<Map<String, String>> fetchOtherResolutionsForEpisode({
     required String postUrl,
     required int seasonNumber,
@@ -1049,7 +1573,6 @@ class SitePostExtractor {
   }) async {
     final Map<String, String> resMap = {};
 
-    // If targetEpisode already has cached otherResolutions, return immediately!
     if (targetEpisode?.otherResolutions != null &&
         targetEpisode!.otherResolutions!.isNotEmpty) {
       return Map<String, String>.from(targetEpisode.otherResolutions!);
@@ -1059,69 +1582,35 @@ class SitePostExtractor {
       final buttons = await extractPostButtons(postUrl);
       if (buttons.isEmpty) return resMap;
 
-      final seasonButtons = buttons
-          .where((b) =>
-              b.seasonNumber == seasonNumber &&
-              !b.isBatchZip &&
-              b.quality.toLowerCase() != currentQuality.toLowerCase())
-          .toList();
+      final groups = getSeasonQualityButtonGroups(buttons, seasonNumber);
+      groups.remove(currentQuality.toLowerCase());
+      if (groups.isEmpty) return resMap;
 
-      if (seasonButtons.isEmpty) return resMap;
-
-      // Group buttons by quality, picking best button per quality
-      final Map<String, SitePostButton> bestPerQuality = {};
-      for (final b in seasonButtons) {
-        final q = b.quality.toLowerCase();
-        if (!bestPerQuality.containsKey(q)) {
-          bestPerQuality[q] = b;
-        } else {
-          final bt = b.text.toLowerCase();
-          if (bt.contains('v-cloud') ||
-              bt.contains('vcloud') ||
-              bt.contains('resumable')) {
-            bestPerQuality[q] = b;
-          }
-        }
-      }
-
-      // Fetch each quality in parallel
-      await Future.wait(bestPerQuality.entries.map((entry) async {
+      await Future.wait(groups.entries.map((entry) async {
         final q = entry.key;
-        final b = entry.value;
-        final lh = b.href.toLowerCase();
-
         try {
-          if (lh.contains('nexdrive') ||
-              lh.contains('vgmlink') ||
-              lh.contains('fastdl') ||
-              lh.contains('gdflix') ||
-              lh.contains('filebee')) {
-            final episodes = await extractNextdriveEpisodes(b.href);
-            if (episodes.isNotEmpty) {
-              final match = episodes.firstWhere(
-                (e) => (e.episodeNumber ?? e.index) == episodeNumber,
-                orElse: () => (episodeNumber <= episodes.length
-                    ? episodes[episodeNumber - 1]
-                    : episodes.first),
-              );
-              if (match.vcloudUrl.isNotEmpty) {
-                resMap[q] = match.vcloudUrl;
-                extractExactFileSizeFromVcloud(match.vcloudUrl).then((size) {
-                  if (size != null && size.isNotEmpty && targetEpisode != null) {
-                    targetEpisode.otherResolutionSizes ??= {};
-                    targetEpisode.otherResolutionSizes![q] = size;
-                  }
-                });
-              }
+          final episodes = await extractEpisodesForQualityButtons(entry.value);
+          if (episodes.isNotEmpty) {
+            final match = episodes.firstWhere(
+              (e) =>
+                  e.canonicalEpisodeKey == episodeNumber ||
+                  (e.rangeStart != null &&
+                      e.rangeEnd != null &&
+                      episodeNumber >= e.rangeStart! &&
+                      episodeNumber <= e.rangeEnd!),
+              orElse: () => (episodeNumber <= episodes.length
+                  ? episodes[episodeNumber - 1]
+                  : episodes.first),
+            );
+            if (match.vcloudUrl.isNotEmpty) {
+              resMap[q] = match.vcloudUrl;
+              extractExactFileSizeFromVcloud(match.vcloudUrl).then((size) {
+                if (size != null && size.isNotEmpty && targetEpisode != null) {
+                  targetEpisode.otherResolutionSizes ??= {};
+                  targetEpisode.otherResolutionSizes![q] = size;
+                }
+              });
             }
-          } else if (lh.contains('vcloud') || lh.contains('hubcloud')) {
-            resMap[q] = b.href;
-            extractExactFileSizeFromVcloud(b.href).then((size) {
-              if (size != null && size.isNotEmpty && targetEpisode != null) {
-                targetEpisode.otherResolutionSizes ??= {};
-                targetEpisode.otherResolutionSizes![q] = size;
-              }
-            });
           }
         } catch (e) {
           debugPrint(
@@ -1164,18 +1653,18 @@ class SitePostExtractor {
             lh.contains('twitter') ||
             lh.contains('t.me') ||
             lh.contains('.fans') ||
+            lh.contains('vglist') ||
             lh.contains('whatsapp')) {
           continue;
         }
-        // First priority: VCloud or HubCloud link
         if (lh.contains('vcloud') || lh.contains('hubcloud')) {
           return href;
         }
-        // Backup: FastDL, Vegadrive, Filebee, Pixeldrain
         if (fallbackUrl == null &&
             (lh.contains('fastdl') ||
                 lh.contains('vegadrive') ||
                 lh.contains('filebee') ||
+                lh.contains('gdflix') ||
                 lh.contains('pixeldrain'))) {
           fallbackUrl = href;
         }
@@ -1191,224 +1680,354 @@ class SitePostExtractor {
   Future<String?> extractVcloudFromLandingPublic(String landingUrl) =>
       _extractVcloudFromLanding(landingUrl);
 
-  /// Extract episodes directly from a Nextdrive episode selector page.
-  /// Strictly extracts the episode titles from the page itself (never TMDB).
-  /// Handles both old format and new format:
-  ///   Old: <h4>Episode 1</h4> <p><a href="vcloud...">...</a></p>
-  ///   New: <h4>-:Episode: 1:-</h4> <p><a href="vcloud...">...</a></p>
-  /// Extract episodes directly from a Nextdrive episode selector page.
-  /// Strictly extracts the episode titles from the page itself (never TMDB).
-  /// Handles both old format and new format:
-  ///   Old: <h4>Episode 1</h4> <p><a href="vcloud...">...</a></p>
-  ///   New: <h4>-:Episode: 1:-</h4> <p><a href="vcloud...">...</a></p>
-  Future<List<NextdriveEpisode>> extractNextdriveEpisodes(
-      String nextdriveUrl) async {
-    try {
-      final html = await fetchHtml(nextdriveUrl);
-      final doc = html_parser.parse(html);
+  static bool _isBoilerplateHeading(String text) {
+    final l = text.toLowerCase().trim();
+    if (l.isEmpty) return true;
+    return l.startsWith('note') ||
+        l.contains('download manager') ||
+        l.contains('like idm') ||
+        l.contains('keep sharing') ||
+        l.contains('winding up') ||
+        l.contains('how to download') ||
+        l.contains('watch tutorial') ||
+        l.contains('leave a comment') ||
+        l.contains('leave a reply') ||
+        l.contains('search movies') ||
+        l.contains('recent updates') ||
+        l.contains('screenshots') ||
+        l.contains('telegram') ||
+        l.contains('official group');
+  }
 
-      final episodes = <NextdriveEpisode>[];
-      final seenUrls = <String>{};
+  /// Parses structured episode/range/complete info from a raw heading or page `<h1>` title.
+  /// Crucially preserves hyphens/dashes during range matching so "Episode 1-5",
+  /// "-:Episodes: 17 – 20:-", "S03E69-72", and "E01 To E12" parse accurately!
+  static ({
+    String formattedTitle,
+    int? episodeNumber,
+    int? rangeStart,
+    int? rangeEnd,
+    bool isComplete,
+  }) parseEpisodeMetadataFromTitle(
+    String rawTitle, {
+    required int defaultIndex,
+  }) {
+    // Strip decorative wrappers like "-:Episodes: 17 – 20:-" ONLY at boundaries/colons,
+    // keeping internal range dashes ("17 - 20", "1-4", "69-72") intact!
+    final trimmed = rawTitle
+        .replaceAll(RegExp(r'^[\s\-:~_*#•]+|[\s\-:~_*#•]+$'), '')
+        .replaceAll(RegExp(r':[\-]+|[\-]+:'), ' ')
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .trim();
 
-      // Search all anchors pointing to vcloud, fastdl, vegadrive, filebee
-      final anchors = doc.querySelectorAll('a[href]');
-      for (final a in anchors) {
-        var href = a.attributes['href'] ?? '';
-        if (href.isEmpty) continue;
-        try {
-          href = Uri.parse(nextdriveUrl).resolve(href).toString();
-        } catch (_) {}
+    // 1. Explicit Episode / Ep / E / Part range:
+    //    e.g. "Episode 1-5", "Episodes 17 – 20", "S03E69-72", "E01 To E12", "Part- 1 & 2"
+    final rangePatterns = <RegExp>[
+      RegExp(
+        r'(?:episode[s]?|ep\.?|part[s]?)\s*[:\.\-]?\s*0*(\d+)\s*(?:[\-–—\+&]|\bto\b|\band\b)\s*(?:e|ep\.?|episode\s*)?0*(\d+)',
+        caseSensitive: false,
+      ),
+      RegExp(
+        r'\b(?:s\d+\s*)?e0*(\d+)\s*(?:[\-–—\+]|\bto\b)\s*(?:e)?0*(\d+)\b',
+        caseSensitive: false,
+      ),
+    ];
 
-        final lhref = href.toLowerCase();
-        final isSupported = lhref.contains('vcloud') ||
-            lhref.contains('hubcloud') ||
-            lhref.contains('fastdl') ||
-            lhref.contains('vegadrive') ||
-            lhref.contains('filebee');
-        if (!isSupported) continue;
-
-        // Skip telegram, social media links
-        if (lhref.contains('telegram') ||
-            lhref.contains('t.me') ||
-            lhref.contains('facebook') ||
-            lhref.contains('twitter') ||
-            lhref.contains('.fans')) {
-          continue;
+    for (final rp in rangePatterns) {
+      final m = rp.firstMatch(trimmed);
+      if (m != null) {
+        final rStart = int.tryParse(m.group(1) ?? '');
+        final rEnd = int.tryParse(m.group(2) ?? '');
+        if (rStart != null && rEnd != null && rEnd >= rStart && rEnd < 2000) {
+          return (
+            formattedTitle: 'Episode $rStart-$rEnd',
+            episodeNumber: null,
+            rangeStart: rStart,
+            rangeEnd: rEnd,
+            isComplete: false,
+          );
         }
-        if (seenUrls.contains(href)) continue;
-        seenUrls.add(href);
+      }
+    }
 
-        // Find heading/text preceding this link or on this link
-        String rawTitle = '';
+    // 2. Explicit single Episode / Ep / S01E05 / E05 match:
+    final singlePatterns = <RegExp>[
+      RegExp(
+        r'(?:episode[s]?|ep\.?)\s*[:\.\-]?\s*0*(\d+)\b',
+        caseSensitive: false,
+      ),
+      RegExp(
+        r'\bs\d+\s*e0*(\d+)\b',
+        caseSensitive: false,
+      ),
+      RegExp(
+        r'(?:^|\s|=)e0*(\d+)\b',
+        caseSensitive: false,
+      ),
+    ];
 
-        // 1. Direct siblings of `a`
-        var aSib = a.previousElementSibling;
-        while (aSib != null) {
-          final st = aSib.text.trim();
-          final tag = (aSib.localName ?? '').toLowerCase();
-          if (st.isNotEmpty &&
-              (RegExp(r'^h[1-6]$').hasMatch(tag) ||
-                  st.toLowerCase().contains('episode') ||
-                  st.toLowerCase().contains('season') ||
-                  st.toLowerCase().contains('complete'))) {
+    for (final sp in singlePatterns) {
+      final m = sp.firstMatch(trimmed);
+      if (m != null) {
+        final epNum = int.tryParse(m.group(1) ?? '');
+        if (epNum != null && epNum > 0 && epNum < 2000) {
+          return (
+            formattedTitle: 'Episode $epNum',
+            episodeNumber: epNum,
+            rangeStart: null,
+            rangeEnd: null,
+            isComplete: false,
+          );
+        }
+      }
+    }
+
+    // 3. Complete season / All episodes pack
+    final lower = trimmed.toLowerCase();
+    final isComplete =
+        lower.contains('complete') || lower.contains('all episode');
+    if (isComplete) {
+      if (lower.contains('all season')) {
+        return (
+          formattedTitle: 'All Seasons Complete',
+          episodeNumber: null,
+          rangeStart: null,
+          rangeEnd: null,
+          isComplete: true,
+        );
+      }
+      if (lower.contains('all episode')) {
+        return (
+          formattedTitle: 'All Episodes Complete',
+          episodeNumber: null,
+          rangeStart: null,
+          rangeEnd: null,
+          isComplete: true,
+        );
+      }
+      final sNumMatch = RegExp(
+        r'(?:season|s)\s*0*(\d+)',
+        caseSensitive: false,
+      ).firstMatch(trimmed);
+      if (sNumMatch != null) {
+        final s = int.tryParse(sNumMatch.group(1)!) ?? 1;
+        return (
+          formattedTitle: 'Season ${s.toString().padLeft(2, '0')} Complete',
+          episodeNumber: null,
+          rangeStart: null,
+          rangeEnd: null,
+          isComplete: true,
+        );
+      }
+      return (
+        formattedTitle: 'Season Complete',
+        episodeNumber: null,
+        rangeStart: null,
+        rangeEnd: null,
+        isComplete: true,
+      );
+    }
+
+    // 4. Fallback
+    return (
+      formattedTitle: 'Episode $defaultIndex',
+      episodeNumber: defaultIndex,
+      rangeStart: null,
+      rangeEnd: null,
+      isComplete: false,
+    );
+  }
+
+  /// Pure HTML parser for Nextdrive / wrapper episode selector pages.
+  /// Handles:
+  /// - Standard per-episode headings (`<h4>-:Episodes: 1:-</h4>`, `<h4>Episode 02</h4>`)
+  /// - Episode range headings (`<h4>-:Episodes: 17 – 20:-</h4>`)
+  /// - Single-block / range / complete NexDrive pages without `<h4>` episode headings
+  ///   (e.g. Rogmovies `Melbourne Mates S01 – Complete`, `Dhai Chaal S01 (Episode 1-4 Added)`,
+  ///   `Heart Beat S03E69-72`, `Heart Beat S03 = E01 To E12`)!
+  static List<NextdriveEpisode> parseNextdriveEpisodesFromHtml(
+    String html, {
+    required String nextdriveUrl,
+    String? fallbackLabel,
+  }) {
+    if (html.isEmpty || DynamicUrls.isParkedOrDeadHtml(html)) return [];
+
+    final doc = html_parser.parse(html);
+    final episodes = <NextdriveEpisode>[];
+    final seenUrls = <String>{};
+
+    // Page-level title from <h1> or <title> for single-block NexDrive pages
+    final pageHeadingEl = doc.querySelector(
+      'h1.post-title, h1.entry-title, article h1, h1, title',
+    );
+    final pageTitleText = pageHeadingEl?.text
+            .replaceAll(RegExp(r'\s+'), ' ')
+            .trim() ??
+        '';
+
+    final contentScope = doc.querySelector(
+          '.entry.themeform, .entry-inner, .entry-content, main, article',
+        ) ??
+        doc.body;
+    if (contentScope == null) return [];
+
+    final anchors = contentScope.querySelectorAll('a[href]');
+    for (final a in anchors) {
+      var href = a.attributes['href'] ?? '';
+      if (href.isEmpty) continue;
+      try {
+        href = Uri.parse(nextdriveUrl).resolve(href).toString();
+      } catch (_) {}
+      href = DynamicUrls.rewriteSiteUrl(href);
+
+      final lhref = href.toLowerCase();
+      final isSupported = lhref.contains('vcloud') ||
+          lhref.contains('v-cloud') ||
+          lhref.contains('hubcloud') ||
+          lhref.contains('fastdl') ||
+          lhref.contains('vegadrive') ||
+          lhref.contains('filebee') ||
+          lhref.contains('gdflix') ||
+          lhref.contains('gdlink');
+      if (!isSupported) continue;
+
+      if (lhref.contains('telegram') ||
+          lhref.contains('t.me') ||
+          lhref.contains('facebook') ||
+          lhref.contains('twitter') ||
+          lhref.contains('vglist') ||
+          lhref.contains('signup.php') ||
+          lhref.contains('.fans')) {
+        continue;
+      }
+      if (seenUrls.contains(href)) continue;
+      seenUrls.add(href);
+
+      // Find nearest non-boilerplate episode heading preceding this link
+      String rawTitle = '';
+
+      bool isCandidateEpisodeHeading(String st, String tag) {
+        if (st.isEmpty || _isBoilerplateHeading(st)) return false;
+        // Skip the top-level post <h1> during per-anchor sibling walk so we know
+        // whether individual per-episode <h4>/<h3> headings exist!
+        if (tag == 'h1') return false;
+        final lower = st.toLowerCase();
+        return RegExp(r'^h[2-6]$').hasMatch(tag) ||
+            lower.contains('episode') ||
+            RegExp(r'\be0*\d+\b', caseSensitive: false).hasMatch(st) ||
+            lower.contains('season') ||
+            lower.contains('complete');
+      }
+
+      // 1. Direct preceding siblings of `a`
+      var aSib = a.previousElementSibling;
+      while (aSib != null) {
+        final st = aSib.text.replaceAll(RegExp(r'\s+'), ' ').trim();
+        final tag = (aSib.localName ?? '').toLowerCase();
+        if (isCandidateEpisodeHeading(st, tag)) {
+          rawTitle = st;
+          break;
+        }
+        aSib = aSib.previousElementSibling;
+      }
+
+      // 2. Preceding siblings of parents (e.g. <h4>-:Episodes: 1:-</h4> above <p><a>)
+      var parent = a.parent;
+      while (parent != null && parent != contentScope && rawTitle.isEmpty) {
+        var sib = parent.previousElementSibling;
+        while (sib != null) {
+          final st = sib.text.replaceAll(RegExp(r'\s+'), ' ').trim();
+          final tag = (sib.localName ?? '').toLowerCase();
+          if (isCandidateEpisodeHeading(st, tag)) {
             rawTitle = st;
             break;
           }
-          aSib = aSib.previousElementSibling;
+          sib = sib.previousElementSibling;
         }
+        parent = parent.parent;
+      }
 
-        // 2. Preceding siblings of parents (e.g. <h4> above <p><a>)
-        var parent = a.parent;
-        while (parent != null && rawTitle.isEmpty) {
-          var sib = parent.previousElementSibling;
-          while (sib != null) {
-            final st = sib.text.trim();
-            final tag = (sib.localName ?? '').toLowerCase();
-            if (st.isNotEmpty &&
-                (RegExp(r'^h[1-6]$').hasMatch(tag) ||
-                    st.toLowerCase().contains('episode') ||
-                    st.toLowerCase().contains('season') ||
-                    st.toLowerCase().contains('complete'))) {
-              rawTitle = st;
-              break;
-            }
-            sib = sib.previousElementSibling;
-          }
-          parent = parent.parent;
+      // 3. Anchor text itself if it explicitly specifies an episode/season/complete label
+      //    (ignoring generic host labels like "V-Cloud [Resumable]", "G-Direct [Instant]", "V-Drive [Multi]")
+      if (rawTitle.isEmpty) {
+        final aText = a.text.replaceAll(RegExp(r'\s+'), ' ').trim();
+        final lowerA = aText.toLowerCase();
+        if (lowerA.contains('episode') ||
+            RegExp(r'\bs\d+\s*e\d+|\be0*\d+\b', caseSensitive: false)
+                .hasMatch(aText) ||
+            lowerA.contains('complete')) {
+          rawTitle = aText;
         }
+      }
 
-        // 3. Fallback to anchor text or title if it contains episode/season info
-        if (rawTitle.isEmpty) {
-          final aText = a.text.trim();
-          if (aText.toLowerCase().contains('episode') ||
-              aText.toLowerCase().contains('season') ||
-              aText.toLowerCase().contains('complete')) {
-            rawTitle = aText;
-          }
+      // 4. Single-block NexDrive page fallback: use page <h1> / <title> or post button's episodeLabel!
+      //    All mirror links (G-Direct, V-Cloud, V-Drive, Filepress) share this same page title
+      //    and therefore merge cleanly into a SINGLE NextdriveEpisode!
+      if (rawTitle.isEmpty) {
+        if (pageTitleText.isNotEmpty) {
+          rawTitle = pageTitleText;
+        } else if (fallbackLabel != null && fallbackLabel.isNotEmpty) {
+          rawTitle = fallbackLabel;
         }
+      }
 
-        // Clean rawTitle — handle both old and new formats:
-        //   Old: "Episode 1", "Episode: 1"
-        //   New: "-:Episode: 1:-", "-:Episode: 3:-"
-        var clean = rawTitle
-            .replaceAll(RegExp(r'[-:~_*#]+'), ' ')
-            .replaceAll(RegExp(r'\s+'), ' ')
-            .trim();
+      final parsed = parseEpisodeMetadataFromTitle(
+        rawTitle,
+        defaultIndex: episodes.length + 1,
+      );
 
-        // Try range match: "Episode 1-5" or "Episode 1 to 5"
-        final rangeMatch = RegExp(
-                r'episode[s]?\s*[:\s]*0*(\d+)\s*[\+\-–—to]+\s*0*(\d+)',
-                caseSensitive: false)
-            .firstMatch(clean);
-        // Try single match: "Episode 1" or "Episode: 1" or "Episode 1"
-        final singleMatch = RegExp(r'episode[s]?\s*[:\s]*0*(\d+)',
-                caseSensitive: false)
-            .firstMatch(clean);
-        final isComplete = clean.toLowerCase().contains('complete') ||
-            clean.toLowerCase().contains('all episode');
-
-        String formattedTitle;
-        int? epNum;
-        int? rStart;
-        int? rEnd;
-
-        if (rangeMatch != null) {
-          rStart = int.tryParse(rangeMatch.group(1)!);
-          rEnd = int.tryParse(rangeMatch.group(2)!);
-          formattedTitle = 'Episode $rStart-$rEnd';
-        } else if (singleMatch != null) {
-          epNum = int.tryParse(singleMatch.group(1)!);
-          formattedTitle = 'Episode ${epNum ?? episodes.length + 1}';
-        } else if (isComplete) {
-          final cl = clean.toLowerCase();
-          if (cl.contains('all season')) {
-            formattedTitle = 'All Seasons Complete';
-          } else if (cl.contains('all episode')) {
-            formattedTitle = 'All Episodes Complete';
-          } else {
-            final sNumMatch =
-                RegExp(r'season\s*0*(\d+)', caseSensitive: false)
-                    .firstMatch(clean);
-            if (sNumMatch != null) {
-              final s = int.tryParse(sNumMatch.group(1)!) ?? 1;
-              formattedTitle =
-                  'Season ${s.toString().padLeft(2, '0')} Complete';
-            } else {
-              formattedTitle = 'Season Complete';
-            }
-          }
-        } else if (clean.isNotEmpty) {
-          formattedTitle = clean;
-        } else {
-          epNum = episodes.length + 1;
-          formattedTitle = 'Episode $epNum';
-        }
-
-        // If an episode with the same episodeNumber or title already exists, attach as alternativeUrl
-        final existingIdx = episodes.indexWhere((e) =>
-            (epNum != null && e.episodeNumber == epNum) ||
-            e.title.toLowerCase() == formattedTitle.toLowerCase());
-        if (existingIdx >= 0) {
-          final existing = episodes[existingIdx];
-          final isNewVcloud = href.toLowerCase().contains('vcloud') ||
-              href.toLowerCase().contains('hubcloud');
-          final isOldVcloud = existing.vcloudUrl.toLowerCase().contains('vcloud') ||
-              existing.vcloudUrl.toLowerCase().contains('hubcloud');
-
-          if (isNewVcloud && !isOldVcloud) {
-            // Priority upgrade: V-Cloud is preferred over FastDL/others as the primary vcloudUrl!
-            final oldPrimary = existing.vcloudUrl;
-            final updatedAlts = List<String>.from(existing.alternativeUrls);
-            if (!updatedAlts.contains(oldPrimary)) {
-              updatedAlts.add(oldPrimary);
-            }
-            episodes[existingIdx] = existing.copyWith(
-              vcloudUrl: href,
-              alternativeUrls: updatedAlts,
-            );
-            debugPrint('[SitePostExtractor] Upgraded Ep ${existing.episodeNumber ?? existing.index} primary to VCloud: $href (was $oldPrimary)');
-          } else {
-            if (!existing.alternativeUrls.contains(href)) {
-              existing.alternativeUrls.add(href);
-            }
-          }
-          continue;
-        }
-
-        episodes.add(NextdriveEpisode(
-          title: formattedTitle,
+      _mergeEpisodeIntoList(
+        episodes,
+        NextdriveEpisode(
+          title: parsed.formattedTitle,
           vcloudUrl: href,
           alternativeUrls: [],
           index: episodes.length + 1,
-          episodeNumber: epNum,
-          rangeStart: rStart,
-          rangeEnd: rEnd,
-          isComplete: isComplete,
-        ));
-      }
+          episodeNumber: parsed.episodeNumber,
+          rangeStart: parsed.rangeStart,
+          rangeEnd: parsed.rangeEnd,
+          isComplete: parsed.isComplete,
+        ),
+      );
+    }
 
-      // Final pass: ensure vcloudUrl is strictly a V-Cloud / HubCloud link if one is available
-      for (int i = 0; i < episodes.length; i++) {
-        final ep = episodes[i];
-        final isPrimaryVcloud = ep.vcloudUrl.toLowerCase().contains('vcloud') ||
-            ep.vcloudUrl.toLowerCase().contains('hubcloud');
-        if (!isPrimaryVcloud) {
-          final vcloudAltIdx = ep.alternativeUrls.indexWhere((u) =>
-              u.toLowerCase().contains('vcloud') ||
-              u.toLowerCase().contains('hubcloud'));
-          if (vcloudAltIdx >= 0) {
-            final vcloudLink = ep.alternativeUrls.removeAt(vcloudAltIdx);
-            final updatedAlts = [ep.vcloudUrl, ...ep.alternativeUrls];
-            episodes[i] = ep.copyWith(
-              vcloudUrl: vcloudLink,
-              alternativeUrls: updatedAlts,
-            );
-            debugPrint('[SitePostExtractor] Re-prioritized Ep ${ep.episodeNumber ?? ep.index} primary to VCloud: $vcloudLink');
-          }
+    // Final pass: ensure vcloudUrl is strictly a V-Cloud / HubCloud link if one is available in alternativeUrls
+    for (int i = 0; i < episodes.length; i++) {
+      final ep = episodes[i];
+      final isPrimaryVcloud = ep.vcloudUrl.toLowerCase().contains('vcloud') ||
+          ep.vcloudUrl.toLowerCase().contains('hubcloud');
+      if (!isPrimaryVcloud) {
+        final vcloudAltIdx = ep.alternativeUrls.indexWhere((u) =>
+            u.toLowerCase().contains('vcloud') ||
+            u.toLowerCase().contains('hubcloud'));
+        if (vcloudAltIdx >= 0) {
+          final vcloudLink = ep.alternativeUrls.removeAt(vcloudAltIdx);
+          final updatedAlts = [ep.vcloudUrl, ...ep.alternativeUrls];
+          episodes[i] = ep.copyWith(
+            vcloudUrl: vcloudLink,
+            alternativeUrls: updatedAlts,
+          );
         }
       }
+    }
 
-      debugPrint('[SitePostExtractor] Extracted ${episodes.length} Nextdrive episodes from $nextdriveUrl');
+    return episodes;
+  }
+
+  /// Extract episodes directly from a Nextdrive episode selector page.
+  Future<List<NextdriveEpisode>> extractNextdriveEpisodes(
+    String nextdriveUrl, {
+    String? fallbackLabel,
+  }) async {
+    try {
+      final html = await fetchHtml(nextdriveUrl);
+      final episodes = parseNextdriveEpisodesFromHtml(
+        html,
+        nextdriveUrl: nextdriveUrl,
+        fallbackLabel: fallbackLabel,
+      );
+      debugPrint(
+          '[SitePostExtractor] Extracted ${episodes.length} Nextdrive episodes from $nextdriveUrl');
       return episodes;
     } catch (e) {
       debugPrint('[SitePostExtractor] Error extracting Nextdrive episodes: $e');
@@ -1423,7 +2042,6 @@ class SitePostExtractor {
     String? referer,
     List<String>? alternativeUrls,
   }) async {
-    // 1. Collect all candidate URLs, prioritizing V-Cloud / HubCloud first over FastDL
     final candidates = <String>[];
     if (vcloudUrl.isNotEmpty) candidates.add(vcloudUrl);
     if (alternativeUrls != null) {
@@ -1434,10 +2052,11 @@ class SitePostExtractor {
       }
     }
 
-    // Sort candidates: vcloud/hubcloud strictly first!
     candidates.sort((a, b) {
-      final aIsVcloud = a.toLowerCase().contains('vcloud') || a.toLowerCase().contains('hubcloud');
-      final bIsVcloud = b.toLowerCase().contains('vcloud') || b.toLowerCase().contains('hubcloud');
+      final aIsVcloud =
+          a.toLowerCase().contains('vcloud') || a.toLowerCase().contains('hubcloud');
+      final bIsVcloud =
+          b.toLowerCase().contains('vcloud') || b.toLowerCase().contains('hubcloud');
       if (aIsVcloud && !bIsVcloud) return -1;
       if (!aIsVcloud && bIsVcloud) return 1;
       return 0;
@@ -1449,12 +2068,15 @@ class SitePostExtractor {
         final res = await _resolveSingleStreamLink(candidate, referer: referer);
         if (res.canStreamOnline ||
             (res.tenGbpsUrl != null && res.tenGbpsUrl!.isNotEmpty) ||
-            (res.pixeldrainUrl != null && res.pixeldrainUrl!.isNotEmpty)) {
+            (res.pixeldrainUrl != null &&
+                res.pixeldrainUrl!.isNotEmpty &&
+                !res.pixeldrainUrl!.endsWith('/negn6f'))) {
           return res;
         }
         fallbackRes ??= res;
       } catch (e) {
-        debugPrint('[SitePostExtractor] Error resolving stream candidate $candidate: $e');
+        debugPrint(
+            '[SitePostExtractor] Error resolving stream candidate $candidate: $e');
       }
     }
 
@@ -1484,21 +2106,26 @@ class SitePostExtractor {
           (lurl.contains('download.php') && lurl.contains('token='))) {
         if (lurl.contains('s3.') || lurl.contains('fslv2')) {
           return VcloudStreamResult(fslv2Url: url);
-        } else if (lurl.contains('googleusercontent.com') || lurl.contains('fastdl')) {
+        } else if (lurl.contains('googleusercontent.com') ||
+            lurl.contains('fastdl')) {
           return VcloudStreamResult(fastDlUrl: url);
         } else if (lurl.contains('pixeldrain')) {
+          if (lurl.endsWith('/negn6f')) return VcloudStreamResult();
           return VcloudStreamResult(pixeldrainUrl: url);
         } else {
           return VcloudStreamResult(fslUrl: url);
         }
       }
 
-      // Case A: FastDL embed link (yields direct Google User Content video stream)
-      if (lurl.contains('fastdl.zip')) {
-        final fHtml = await fetchHtml(url,
-            referer: referer ?? 'https://fastdl.zip/');
+      // Case A: FastDL embed link (supports fastdl.beer, fastdl.zip, fastdl.*, etc.)
+      if (lurl.contains('fastdl.')) {
+        final uri = Uri.tryParse(url);
+        final defaultRef = uri != null && uri.host.isNotEmpty
+            ? '${uri.scheme}://${uri.host}/'
+            : 'https://fastdl.beer/';
+        final fHtml = await fetchHtml(url, referer: referer ?? defaultRef);
         final gMatch = RegExp(
-                r'link=(https://video-downloads\.googleusercontent\.com/[^"\x27\s]+)')
+                r'link=(https://video-downloads\.googleusercontent\.com/[^"\x27\s&]+)')
             .firstMatch(fHtml);
         if (gMatch != null) {
           return VcloudStreamResult(fastDlUrl: gMatch.group(1));
@@ -1509,7 +2136,7 @@ class SitePostExtractor {
           final reurl = reMatch.group(1)!;
           if (reurl.contains('googleusercontent.com')) {
             final inner = RegExp(
-                    r'link=(https://video-downloads\.googleusercontent\.com/[^"\x27\s]+)')
+                    r'link=(https://video-downloads\.googleusercontent\.com/[^"\x27\s&]+)')
                 .firstMatch(reurl);
             if (inner != null) {
               return VcloudStreamResult(fastDlUrl: inner.group(1));
@@ -1523,57 +2150,60 @@ class SitePostExtractor {
       if (lurl.contains('pixeldrain.com/u/') ||
           lurl.contains('pixeldrain.dev/u/')) {
         final id = url.split('/u/').last.split('?').first.trim();
+        if (id == 'negn6f') return VcloudStreamResult();
         return VcloudStreamResult(
             pixeldrainUrl: 'https://pixeldrain.dev/api/file/$id');
       }
 
-      // Case C: Vegadrive landing
-      if (lurl.contains('vegadrive.app/s/') ||
-          lurl.contains('vegadrive.me/d/')) {
+      // Case C: Vegadrive landing (supports vegadrive.app, one.vegadrive.app, vegadrive.me, etc.)
+      if (lurl.contains('vegadrive.')) {
         final vdHtml =
-            await fetchHtml(url, referer: referer ?? 'https://nexdrive.fit/');
+            await fetchHtml(url, referer: referer ?? 'https://nexdrive.beer/');
         final vdDoc = html_parser.parse(vdHtml);
         for (final a in vdDoc.querySelectorAll('a[href]')) {
           final h = a.attributes['href'] ?? '';
           final lh = h.toLowerCase();
           if (lh.contains('vcloud') || lh.contains('hubcloud')) {
-            return _resolveSingleStreamLink(h, referer: url, depth: depth + 1, visited: seen);
+            return _resolveSingleStreamLink(h,
+                referer: url, depth: depth + 1, visited: seen);
           }
         }
       }
 
-      // Case C.2: Nexdrive / VGMLink / GDFlix / FileBee landing page
-      if (lurl.contains('nexdrive') ||
-          lurl.contains('vgmlink') ||
-          lurl.contains('gdflix') ||
-          lurl.contains('filebee')) {
+      // Case C.2: Nexdrive / MDrive / VGMLink / Unilinks / FXLinks / GDFlix / FileBee landing page
+      if (isIntermediaryWrapperUrl(lurl)) {
         try {
           final extractedVcloud = await _extractVcloudFromLanding(url);
           if (extractedVcloud != null && extractedVcloud.isNotEmpty) {
-            return _resolveSingleStreamLink(extractedVcloud, referer: url, depth: depth + 1, visited: seen);
+            return _resolveSingleStreamLink(extractedVcloud,
+                referer: url, depth: depth + 1, visited: seen);
           }
           final episodes = await extractNextdriveEpisodes(url);
           if (episodes.isNotEmpty && episodes.first.vcloudUrl.isNotEmpty) {
-            return _resolveSingleStreamLink(episodes.first.vcloudUrl, referer: url, depth: depth + 1, visited: seen);
+            return _resolveSingleStreamLink(episodes.first.vcloudUrl,
+                referer: url, depth: depth + 1, visited: seen);
           }
         } catch (e) {
           debugPrint('[SitePostExtractor] Error resolving landing page $url: $e');
         }
       }
 
-      // Case D: Standard V-Cloud
+      // Case D: Standard V-Cloud / HubCloud
       final vHtml = await fetchHtml(url, referer: referer);
       String? exactFileSize = parseExactSizeFromHtml(vHtml);
 
-      // 1. Look for double atob
+      // 1. Look for double atob (+ any inline url.replace)
       String? tokenUrl;
       final doubleAtobMatch = RegExp(
               r'atob\(\s*atob\(\s*[\x22\x27]([^\x22\x27]+)[\x22\x27]\s*\)\s*\)')
           .firstMatch(vHtml);
       if (doubleAtobMatch != null) {
         try {
-          final s1 = utf8.decode(base64.decode(doubleAtobMatch.group(1)!), allowMalformed: true);
-          tokenUrl = utf8.decode(base64.decode(s1.trim()), allowMalformed: true);
+          final s1 = utf8.decode(base64.decode(doubleAtobMatch.group(1)!),
+              allowMalformed: true);
+          final rawDecoded =
+              utf8.decode(base64.decode(s1.trim()), allowMalformed: true);
+          tokenUrl = applyJsUrlReplacements(rawDecoded, vHtml);
         } catch (_) {}
       }
       if (tokenUrl == null) {
@@ -1583,9 +2213,10 @@ class SitePostExtractor {
                 .firstMatch(vHtml);
         if (singleAtobMatch != null) {
           try {
-            final s1 = utf8.decode(base64.decode(singleAtobMatch.group(1)!), allowMalformed: true);
+            final s1 = utf8.decode(base64.decode(singleAtobMatch.group(1)!),
+                allowMalformed: true);
             if (s1.contains('/') || s1.startsWith('http')) {
-              tokenUrl = s1;
+              tokenUrl = applyJsUrlReplacements(s1, vHtml);
             }
           } catch (_) {}
         }
@@ -1598,17 +2229,23 @@ class SitePostExtractor {
                 caseSensitive: false)
             .firstMatch(vHtml);
         if (varUrlMatch != null) {
-          tokenUrl = varUrlMatch.group(1);
+          final candidate = varUrlMatch.group(1)!;
+          if (!candidate.startsWith('url')) {
+            tokenUrl = applyJsUrlReplacements(candidate, vHtml);
+          }
         }
       }
 
       // 4. Download button with token=
       if (tokenUrl == null) {
-        final btnMatch = RegExp(r'''<a[^>]+href=['"]([^'"]*token=[^'"]*)['"][^>]*>''', caseSensitive: false).firstMatch(vHtml);
+        final btnMatch = RegExp(
+          r'''<a[^>]+href=['"]([^'"]*token=[^'"]*)['"][^>]*>''',
+          caseSensitive: false,
+        ).firstMatch(vHtml);
         tokenUrl = btnMatch?.group(1);
       }
 
-      // 5. Check for intermediate VCloud / HubCloud landing page (e.g. vcloud.fit/api/index.php?link=...)
+      // 5. Check for intermediate VCloud / HubCloud landing page
       String effectiveReferer = url;
       if (tokenUrl == null) {
         String? intermediateUrl;
@@ -1617,10 +2254,17 @@ class SitePostExtractor {
           final href = a.attributes['href']?.trim() ?? '';
           final text = a.text.trim().toLowerCase();
           final lh = href.toLowerCase();
-          if (href.isEmpty || href == '#' || lh.startsWith('javascript:')) continue;
-          if (lh.contains('telegram') || lh.contains('t.me') || lh.contains('facebook') ||
-              lh.contains('signup') || lh.contains('login') || lh.contains('register') ||
-              lh.contains('terms') || lh.contains('privacy')) {
+          if (href.isEmpty || href == '#' || lh.startsWith('javascript:')) {
+            continue;
+          }
+          if (lh.contains('telegram') ||
+              lh.contains('t.me') ||
+              lh.contains('facebook') ||
+              lh.contains('signup') ||
+              lh.contains('login') ||
+              lh.contains('register') ||
+              lh.contains('terms') ||
+              lh.contains('privacy')) {
             continue;
           }
 
@@ -1629,7 +2273,9 @@ class SitePostExtractor {
               text.contains('download [resume]') ||
               lh.contains('vcloud.zip') ||
               (lh.contains('vcloud') && !lh.contains('index.php')) ||
-              (lh.contains('hubcloud') && !lh.contains('index.php') && !lh.contains('video/'))) {
+              (lh.contains('hubcloud') &&
+                  !lh.contains('index.php') &&
+                  !lh.contains('video/'))) {
             intermediateUrl = href;
             break;
           }
@@ -1641,45 +2287,50 @@ class SitePostExtractor {
             intermediateUrl =
                 '${p.scheme}://${p.host}${intermediateUrl.startsWith('/') ? '' : '/'}$intermediateUrl';
           }
-          debugPrint('[SitePostExtractor] Following intermediate VCloud link: $intermediateUrl');
+          debugPrint(
+              '[SitePostExtractor] Following intermediate VCloud link: $intermediateUrl');
           try {
-            final intermediateHtml = await fetchHtml(intermediateUrl, referer: url);
+            final intermediateHtml =
+                await fetchHtml(intermediateUrl, referer: url);
             exactFileSize ??= parseExactSizeFromHtml(intermediateHtml);
 
-            // Double atob on intermediate page
             final m2 = RegExp(
                     r'atob\(\s*atob\(\s*[\x22\x27]([^\x22\x27]+)[\x22\x27]\s*\)\s*\)')
                 .firstMatch(intermediateHtml);
             if (m2 != null) {
               try {
-                final s1 = utf8.decode(base64.decode(m2.group(1)!));
-                tokenUrl = utf8.decode(base64.decode(s1));
+                final s1 = utf8.decode(base64.decode(m2.group(1)!),
+                    allowMalformed: true);
+                final rawDecoded = utf8.decode(base64.decode(s1.trim()),
+                    allowMalformed: true);
+                tokenUrl =
+                    applyJsUrlReplacements(rawDecoded, intermediateHtml);
               } catch (_) {}
             }
 
-            // Single atob on intermediate page
             if (tokenUrl == null) {
               final m1 = RegExp(
                       r'atob\(\s*[\x22\x27]([^\x22\x27]+)[\x22\x27]\s*\)')
                   .firstMatch(intermediateHtml);
               if (m1 != null) {
                 try {
-                  final s1 = utf8.decode(base64.decode(m1.group(1)!));
+                  final s1 = utf8.decode(base64.decode(m1.group(1)!),
+                      allowMalformed: true);
                   if (s1.contains('/') || s1.startsWith('http')) {
-                    tokenUrl = s1;
+                    tokenUrl = applyJsUrlReplacements(s1, intermediateHtml);
                   }
                 } catch (_) {}
               }
             }
 
-            // var url = '...' on intermediate page
             if (tokenUrl == null) {
               final varUrlMatch = RegExp(
                       r'''(?:location\.href|window\.location|var\s+url)\s*=\s*['"]([^'"]+)['"]''',
                       caseSensitive: false)
                   .firstMatch(intermediateHtml);
               if (varUrlMatch != null) {
-                tokenUrl = varUrlMatch.group(1);
+                tokenUrl = applyJsUrlReplacements(
+                    varUrlMatch.group(1)!, intermediateHtml);
               }
             }
 
@@ -1714,14 +2365,16 @@ class SitePostExtractor {
       String? fastDlUrl;
 
       for (final el in dlDoc.querySelectorAll('a[href]')) {
-        var href = el.attributes['href'] ?? '';
-        var text = el.text.trim().replaceAll(RegExp(r'\s+'), ' ');
+        final href = el.attributes['href'] ?? '';
+        if (href.isEmpty || href == '#') continue;
+        final text = el.text.trim().replaceAll(RegExp(r'\s+'), ' ');
         final lt = text.toLowerCase();
         final lh = href.toLowerCase();
 
         if (lh.contains('telegram') ||
             lh.contains('t.me') ||
             lh.contains('admin') ||
+            lh.contains('signup') ||
             lh.contains('.fans')) {
           continue;
         }
@@ -1741,9 +2394,10 @@ class SitePostExtractor {
             lh.contains('gpdl') ||
             lh.contains('pixel.hubcloud')) {
           tenGbpsUrl ??= href;
-        } else if (lt.contains('pixel') ||
-            lh.contains('pixeldrain') ||
-            lh.contains('sriflix')) {
+        } else if ((lt.contains('pixel') ||
+                lh.contains('pixeldrain') ||
+                lh.contains('sriflix')) &&
+            !lh.endsWith('/negn6f')) {
           pixeldrainUrl ??= href;
         }
       }
@@ -1752,18 +2406,27 @@ class SitePostExtractor {
               caseSensitive: false)
           .firstMatch(dlHtml);
       if (pxlMatch != null && pxlMatch.group(1) != null) {
-        pixeldrainUrl ??= pxlMatch.group(1);
+        final pxlCandidate = pxlMatch.group(1)!;
+        if (!pxlCandidate.endsWith('/negn6f')) {
+          pixeldrainUrl ??= pxlCandidate;
+        }
       }
 
       if (pixeldrainUrl != null && pixeldrainUrl.contains('/u/')) {
         final id = pixeldrainUrl.split('/u/').last.split('?').first.trim();
-        pixeldrainUrl = 'https://pixeldrain.com/api/file/$id';
+        pixeldrainUrl =
+            id == 'negn6f' ? null : 'https://pixeldrain.com/api/file/$id';
       }
 
-      // If 10Gbps is a HubCloud redirect, resolve it to get the direct stream
-      if (tenGbpsUrl != null && (tenGbpsUrl.contains('hubcloud') || tenGbpsUrl.contains('gpdl'))) {
+      // If 10Gbps is a HubCloud redirect, resolve it ONLY if we don't already have FSL/FSLv2
+      // (keeps online stream fast while still resolving 10Gbps when needed for downloads)
+      if (tenGbpsUrl != null &&
+          fslv2Url == null &&
+          fslUrl == null &&
+          (tenGbpsUrl.contains('hubcloud') || tenGbpsUrl.contains('gpdl'))) {
         try {
-          final resolved10g = await VcloudExtractorService().resolveHubCloudRedirect(tenGbpsUrl);
+          final resolved10g =
+              await VcloudExtractorService().resolveHubCloudRedirect(tenGbpsUrl);
           if (resolved10g != null && resolved10g.isNotEmpty) {
             tenGbpsUrl = resolved10g;
           }
@@ -1785,47 +2448,33 @@ class SitePostExtractor {
   }
 
   /// Resolve a Batch/Zip landing button to a direct `.zip` file download link.
-  ///
-  /// Handles multiple resolution chains:
-  ///   1. Direct vcloud/hubcloud link on the batch page
-  ///   2. Nexdrive/FastDL/GDFlix/VGMLink intermediary -> vcloud -> download
-  ///   3. Direct download links (e.g. .zip URLs)
   Future<String?> resolveBatchZipDirectLink(String batchZipLandingUrl) async {
     try {
       final lUrl = batchZipLandingUrl.toLowerCase();
 
-      // If the landing URL itself is already a vcloud/hubcloud URL, resolve it directly
       if (lUrl.contains('vcloud') || lUrl.contains('hubcloud')) {
         final result = await resolveVcloudStream(batchZipLandingUrl);
         final dl = result.bestDownloadUrl;
         if (dl != null && dl.isNotEmpty) return dl;
       }
 
-      // If the landing URL is a nexdrive/fastdl/gdflix/vgmlink intermediary,
-      // first extract vcloud URL from it, then resolve
-      if (lUrl.contains('nexdrive') ||
-          lUrl.contains('fastdl') ||
-          lUrl.contains('gdflix') ||
-          lUrl.contains('vgmlink') ||
-          lUrl.contains('filebee')) {
+      if (isIntermediaryWrapperUrl(lUrl)) {
         final vcloud = await _extractVcloudFromLanding(batchZipLandingUrl);
         if (vcloud != null && vcloud.isNotEmpty) {
-          final result = await resolveVcloudStream(vcloud,
-              referer: batchZipLandingUrl);
+          final result =
+              await resolveVcloudStream(vcloud, referer: batchZipLandingUrl);
           final dl = result.bestDownloadUrl;
           if (dl != null && dl.isNotEmpty) return dl;
         }
-        // Also try hubcloud links on the intermediary page
         final hubcloud = await _extractHubcloudFromLanding(batchZipLandingUrl);
         if (hubcloud != null && hubcloud.isNotEmpty) {
-          final result = await resolveVcloudStream(hubcloud,
-              referer: batchZipLandingUrl);
+          final result =
+              await resolveVcloudStream(hubcloud, referer: batchZipLandingUrl);
           final dl = result.bestDownloadUrl;
           if (dl != null && dl.isNotEmpty) return dl;
         }
       }
 
-      // General case: parse the batch page and find download links
       final html = await fetchHtml(batchZipLandingUrl);
       final doc = html_parser.parse(html);
 
@@ -1838,43 +2487,36 @@ class SitePostExtractor {
         final text = a.text.toLowerCase();
         final lh = href.toLowerCase();
 
-        // Skip social/spam links
         if (lh.contains('telegram') ||
             lh.contains('t.me') ||
             lh.contains('facebook') ||
+            lh.contains('vglist') ||
             lh.contains('twitter')) {
           continue;
         }
 
-        // Direct vcloud/hubcloud link
-        if (lh.contains('vcloud') || lh.contains('hubcloud') ||
-            text.contains('v-cloud') || text.contains('hubcloud')) {
+        if (lh.contains('vcloud') ||
+            lh.contains('hubcloud') ||
+            text.contains('v-cloud') ||
+            text.contains('hubcloud')) {
           vcloudUrl ??= href;
-        }
-        // Intermediary landing page link
-        else if (lh.contains('nexdrive') ||
-            lh.contains('fastdl') ||
-            lh.contains('gdflix') ||
-            lh.contains('vgmlink') ||
-            lh.contains('filebee')) {
+        } else if (isIntermediaryWrapperUrl(lh)) {
           intermediaryUrl ??= href;
         }
       }
 
-      // Try direct vcloud first
       if (vcloudUrl != null && vcloudUrl.isNotEmpty) {
-        final result = await resolveVcloudStream(vcloudUrl,
-            referer: batchZipLandingUrl);
+        final result =
+            await resolveVcloudStream(vcloudUrl, referer: batchZipLandingUrl);
         final dl = result.bestDownloadUrl;
         if (dl != null && dl.isNotEmpty) return dl;
       }
 
-      // Fallback: follow intermediary -> extract vcloud -> resolve
       if (intermediaryUrl != null && intermediaryUrl.isNotEmpty) {
         final vcloud = await _extractVcloudFromLanding(intermediaryUrl);
         if (vcloud != null && vcloud.isNotEmpty) {
-          final result = await resolveVcloudStream(vcloud,
-              referer: intermediaryUrl);
+          final result =
+              await resolveVcloudStream(vcloud, referer: intermediaryUrl);
           final dl = result.bestDownloadUrl;
           if (dl != null && dl.isNotEmpty) return dl;
         }
@@ -1892,7 +2534,8 @@ class SitePostExtractor {
       final doc = html_parser.parse(html);
       for (final a in doc.querySelectorAll('a[href]')) {
         final href = a.attributes['href'] ?? '';
-        if (href.toLowerCase().contains('hubcloud')) {
+        if (href.toLowerCase().contains('hubcloud') &&
+            !href.toLowerCase().contains('signup')) {
           return href;
         }
       }

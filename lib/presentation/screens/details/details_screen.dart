@@ -13,6 +13,7 @@ import '../../../core/utils/responsive.dart';
 import '../../../core/utils/toast_utils.dart';
 import '../../../data/local/download_manager.dart';
 import '../../../domain/models/content_detail.dart';
+import '../../../services/extraction/dynamic_urls.dart';
 import '../../../services/extraction/movie_site_scraper_service.dart';
 import '../../../services/extraction/series_vcloud_repository.dart';
 import '../../../services/extraction/site_post_extractor.dart';
@@ -61,9 +62,152 @@ class _DetailsScreenState extends ConsumerState<DetailsScreen> {
   bool _didInitSeasonFromHistory = false;
   String? _crawledKey;
   Timer? _deferredCrawlTimer;
+  String? _prewarmedMovieKey;
+  Map<String, String>? _cachedMovieResolutions;
+  Future<Map<String, String>>? _moviePrewarmFuture;
+  Timer? _deferredMoviePrewarmTimer;
 
   DetailParams get _detailParams =>
       DetailParams(tmdbId: widget.tmdbId, mediaType: widget.mediaType);
+
+  String _resolvePostUrl(ContentDetail content) {
+    final raw = content.postUrl ??
+        MovieSiteScraperService.instance.getPostUrl(content.id) ??
+        MovieSiteScraperService.instance.getPostUrl(widget.tmdbId) ??
+        '';
+    return raw.isNotEmpty ? DynamicUrls.rewriteSiteUrl(raw) : '';
+  }
+
+  NextdriveEpisode? _matchEpisodeByNumber(
+    List<NextdriveEpisode> episodes,
+    int targetEp,
+  ) {
+    if (episodes.isEmpty) return null;
+    for (final e in episodes) {
+      if (e.canonicalEpisodeKey == targetEp) return e;
+    }
+    for (final e in episodes) {
+      if (e.rangeStart != null &&
+          e.rangeEnd != null &&
+          targetEp >= e.rangeStart! &&
+          targetEp <= e.rangeEnd!) {
+        return e;
+      }
+    }
+    if (episodes.length == 1 && episodes.first.isComplete) {
+      return episodes.first;
+    }
+    return null;
+  }
+
+  String? _selectRawVcloudUrl({
+    String? primary,
+    Iterable<String>? alternatives,
+    Map<String, String>? resolutionMap,
+  }) {
+    bool isRawVcloud(String? u) {
+      if (u == null || u.isEmpty) return false;
+      final l = u.toLowerCase();
+      return SeriesVcloudRepository.isVcloudLink(l) && !_isDirectMediaUrl(l);
+    }
+
+    if (resolutionMap != null && resolutionMap.isNotEmpty) {
+      for (final q in const ['720p', '480p', '1080p', '2160p']) {
+        final u = resolutionMap[q];
+        if (isRawVcloud(u)) return DynamicUrls.rewriteSiteUrl(u!);
+      }
+      for (final u in resolutionMap.values) {
+        if (isRawVcloud(u)) return DynamicUrls.rewriteSiteUrl(u);
+      }
+    }
+    if (isRawVcloud(primary)) return DynamicUrls.rewriteSiteUrl(primary!);
+    if (alternatives != null) {
+      for (final alt in alternatives) {
+        if (isRawVcloud(alt)) return DynamicUrls.rewriteSiteUrl(alt);
+      }
+    }
+    if (primary != null && primary.isNotEmpty && !_isDirectMediaUrl(primary)) {
+      return DynamicUrls.rewriteSiteUrl(primary);
+    }
+    return null;
+  }
+
+  Future<Map<String, String>> _ensureMovieResolutions(
+    ContentDetail content,
+  ) async {
+    if (_cachedMovieResolutions != null &&
+        _cachedMovieResolutions!.isNotEmpty) {
+      return _cachedMovieResolutions!;
+    }
+    if (_moviePrewarmFuture != null) {
+      return _moviePrewarmFuture!;
+    }
+    final fut = () async {
+      try {
+        var postUrl = _resolvePostUrl(content);
+        if (postUrl.isEmpty) {
+          postUrl = await SitePostExtractor.instance.findPostUrl(
+                title: content.title,
+                tmdbId: widget.tmdbId,
+                year: content.releaseYear,
+                imdbId: content.imdbId,
+                mediaType: 'movie',
+              ) ??
+              '';
+          if (postUrl.isNotEmpty) {
+            MovieSiteScraperService.instance.setPostUrl(content.id, postUrl);
+            MovieSiteScraperService.instance.setPostUrl(widget.tmdbId, postUrl);
+          }
+        }
+        if (postUrl.isNotEmpty) {
+          final res = await SitePostExtractor.instance
+              .getAvailableResolutionsForContent(
+            postUrl: postUrl,
+            isMovie: true,
+          );
+          if (res.isNotEmpty) {
+            _cachedMovieResolutions = res;
+            return res;
+          }
+        }
+      } catch (_) {}
+
+      try {
+        final dbMap = await VcloudExtractorService().fetchResolutionLinksMap(
+          tmdbId: widget.tmdbId,
+          mediaType: 'movie',
+          title: content.title,
+        );
+        if (dbMap.isNotEmpty) {
+          _cachedMovieResolutions = dbMap;
+          return dbMap;
+        }
+      } catch (_) {}
+
+      return const <String, String>{};
+    }();
+    _moviePrewarmFuture = fut;
+    try {
+      return await fut;
+    } finally {
+      if (identical(_moviePrewarmFuture, fut)) {
+        _moviePrewarmFuture = null;
+      }
+    }
+  }
+
+  void _scheduleMoviePrewarmIfNeeded(ContentDetail content) {
+    final key = '${content.id}_${content.mediaType}';
+    if (_prewarmedMovieKey == key || !content.isMovie) return;
+    _prewarmedMovieKey = key;
+    _deferredMoviePrewarmTimer?.cancel();
+    _deferredMoviePrewarmTimer = Timer(const Duration(milliseconds: 350), () {
+      if (!mounted) return;
+      _ensureMovieResolutions(content).catchError(
+        (Object _) => const <String, String>{},
+      );
+    });
+  }
 
   @override
   void initState() {
@@ -86,9 +230,11 @@ class _DetailsScreenState extends ConsumerState<DetailsScreen> {
     if (_crawledKey == key || !content.isTv) return;
     _crawledKey = key;
 
-    // Seed initial season from watch history once if available
+    // Seed initial season from watch history once if available, otherwise align
+    // with the post's actual siteSeasonNumbers (e.g. Season 2/3-only posts).
     if (!_didInitSeasonFromHistory) {
       _didInitSeasonFromHistory = true;
+      bool matchedHistory = false;
       final history = ref.read(watchHistoryProvider);
       for (final h in history) {
         if (h.normalizedMediaType == 'tv' &&
@@ -97,7 +243,18 @@ class _DetailsScreenState extends ConsumerState<DetailsScreen> {
             h.season != null &&
             content.seasonNumbers.contains(h.season)) {
           _selectedSeason = h.season!;
+          matchedHistory = true;
           break;
+        }
+      }
+      if (!matchedHistory) {
+        if (content.siteSeasonNumbers != null &&
+            content.siteSeasonNumbers!.isNotEmpty &&
+            !content.siteSeasonNumbers!.contains(_selectedSeason)) {
+          _selectedSeason = content.siteSeasonNumbers!.first;
+        } else if (content.seasonNumbers.isNotEmpty &&
+            !content.seasonNumbers.contains(_selectedSeason)) {
+          _selectedSeason = content.seasonNumbers.first;
         }
       }
     }
@@ -105,10 +262,7 @@ class _DetailsScreenState extends ConsumerState<DetailsScreen> {
     _deferredCrawlTimer?.cancel();
     _deferredCrawlTimer = Timer(const Duration(milliseconds: 450), () {
       if (!mounted) return;
-      final postUrl = content.postUrl ??
-          MovieSiteScraperService.instance.getPostUrl(content.id) ??
-          MovieSiteScraperService.instance.getPostUrl(widget.tmdbId) ??
-          '';
+      final postUrl = _resolvePostUrl(content);
       if (postUrl.isNotEmpty) {
         SeriesVcloudRepository.instance
             .crawlAllSeasonsVcloud(
@@ -124,6 +278,8 @@ class _DetailsScreenState extends ConsumerState<DetailsScreen> {
           tmdbId: widget.tmdbId,
           year: content.releaseYear,
           imdbId: content.imdbId,
+          season: _selectedSeason,
+          mediaType: 'tv',
         )
             .then((pUrl) {
           if (!mounted || pUrl == null || pUrl.isEmpty) return;
@@ -144,6 +300,7 @@ class _DetailsScreenState extends ConsumerState<DetailsScreen> {
   @override
   void dispose() {
     _deferredCrawlTimer?.cancel();
+    _deferredMoviePrewarmTimer?.cancel();
     _scrollController.removeListener(_onScroll);
     _scrollController.dispose();
     _episodeSearchController.dispose();
@@ -162,6 +319,7 @@ class _DetailsScreenState extends ConsumerState<DetailsScreen> {
       data: (content) {
         if (content == null) return _buildErrorScreen('Content not found');
         _scheduleSeriesCrawlIfNeeded(content);
+        _scheduleMoviePrewarmIfNeeded(content);
         return _buildDetailPage(content);
       },
     );
@@ -446,10 +604,7 @@ class _DetailsScreenState extends ConsumerState<DetailsScreen> {
   // ─── Virtualized Episodes Slivers ──────────────────────────────────────────
 
   List<Widget> _buildEpisodesSlivers(ContentDetail content, double hPad) {
-    final postUrl = content.postUrl ??
-        MovieSiteScraperService.instance.getPostUrl(content.id) ??
-        MovieSiteScraperService.instance.getPostUrl(widget.tmdbId) ??
-        '';
+    final postUrl = _resolvePostUrl(content);
     final epParams = NextdriveEpisodeParams(
       tmdbId: content.id,
       title: content.title,
@@ -549,7 +704,7 @@ class _DetailsScreenState extends ConsumerState<DetailsScreen> {
                   addAutomaticKeepAlives: false,
                   itemBuilder: (context, index) {
                     final ep = filtered[index];
-                    final epNum = ep.episodeNumber ?? ep.index;
+                    final epNum = ep.canonicalEpisodeKey;
                     return DetailsEpisodeCard(
                       routeTmdbId: widget.tmdbId,
                       content: content,
@@ -675,10 +830,7 @@ class _DetailsScreenState extends ConsumerState<DetailsScreen> {
       final targetEp = episode ?? 1;
       // Fast-path: if episodes for targetSeason are already loaded, dispatch via
       // _handleNextdrivePlay so pre-resolved streams & resolution maps pass in 0ms!
-      final postUrl = content.postUrl ??
-          MovieSiteScraperService.instance.getPostUrl(content.id) ??
-          MovieSiteScraperService.instance.getPostUrl(widget.tmdbId) ??
-          '';
+      final postUrl = _resolvePostUrl(content);
       final epParams = NextdriveEpisodeParams(
         tmdbId: content.id,
         title: content.title,
@@ -688,9 +840,7 @@ class _DetailsScreenState extends ConsumerState<DetailsScreen> {
       );
       final loadedEps = ref.read(nextdriveEpisodesProvider(epParams)).valueOrNull;
       if (loadedEps != null && loadedEps.isNotEmpty) {
-        final matched = loadedEps
-            .where((e) => (e.episodeNumber ?? e.index) == targetEp)
-            .firstOrNull;
+        final matched = _matchEpisodeByNumber(loadedEps, targetEp);
         if (matched != null) {
           if (_selectedSeason != targetSeason) {
             setState(() => _selectedSeason = targetSeason);
@@ -715,10 +865,7 @@ class _DetailsScreenState extends ConsumerState<DetailsScreen> {
       return;
     }
 
-    final postUrl = content.postUrl ??
-        MovieSiteScraperService.instance.getPostUrl(content.id) ??
-        MovieSiteScraperService.instance.getPostUrl(widget.tmdbId) ??
-        '';
+    final postUrl = _resolvePostUrl(content);
     final epParams = NextdriveEpisodeParams(
       tmdbId: content.id,
       title: content.title,
@@ -727,12 +874,12 @@ class _DetailsScreenState extends ConsumerState<DetailsScreen> {
       posterUrl: content.posterUrl,
     );
     final loadedEps = ref.read(nextdriveEpisodesProvider(epParams)).valueOrNull;
-    final matched = loadedEps
-        ?.where((e) => (e.episodeNumber ?? e.index) == episodeNumber)
-        .firstOrNull;
+    final matched = loadedEps != null
+        ? _matchEpisodeByNumber(loadedEps, episodeNumber > 0 ? episodeNumber : 1)
+        : null;
 
     _startDownload(
-      episodeNumber > 0 ? episodeNumber : 1,
+      episodeNumber > 0 ? episodeNumber : (matched?.canonicalEpisodeKey ?? 1),
       content,
       episodeRuntime: content.runtime,
       nextdriveVcloudUrl: matched?.vcloudUrl,
@@ -742,14 +889,12 @@ class _DetailsScreenState extends ConsumerState<DetailsScreen> {
   }
 
   void _openBatchZipModal(ContentDetail content) {
-    final postUrl = content.postUrl ??
-        MovieSiteScraperService.instance.getPostUrl(content.id) ??
-        MovieSiteScraperService.instance.getPostUrl(widget.tmdbId);
+    final postUrl = _resolvePostUrl(content);
     ref.read(batchZipModalProvider.notifier).state = BatchZipModalState(
       isOpen: true,
       content: content,
       seasonNumber: _selectedSeason,
-      postUrl: postUrl,
+      postUrl: postUrl.isNotEmpty ? postUrl : null,
     );
   }
 
@@ -817,6 +962,25 @@ class _DetailsScreenState extends ConsumerState<DetailsScreen> {
     _heroKey.currentState?.pauseTrailer();
 
     final activeSeason = overrideSeason ?? _selectedSeason;
+    final epNum = episode.canonicalEpisodeKey;
+    final repoEpKey = episode.isComplete ? 9999 : epNum;
+    final initialPostUrl = _resolvePostUrl(content);
+    final cachedVEp = initialPostUrl.isNotEmpty
+        ? SeriesVcloudRepository.instance
+            .getEpisode(initialPostUrl, activeSeason, repoEpKey)
+        : null;
+
+    final Map<String, String> initialResMap = {
+      if (episode.vcloudUrl.isNotEmpty) '720p': episode.vcloudUrl,
+      if (episode.otherResolutions != null) ...episode.otherResolutions!,
+      if (cachedVEp != null) ...cachedVEp.vcloudUrls,
+    };
+    final rawVcloudUrl = _selectRawVcloudUrl(
+      primary: episode.vcloudUrl,
+      alternatives: episode.alternativeUrls,
+      resolutionMap: initialResMap,
+    );
+
     final displayTitle = '${content.title} — ${episode.title}';
     final backdropImageUrl =
         content.backdropUrl != null && content.backdropUrl!.isNotEmpty
@@ -841,6 +1005,7 @@ class _DetailsScreenState extends ConsumerState<DetailsScreen> {
         },
         pageBuilder: (_, __, ___) => VideoPlayerScreen(
           url: '',
+          originalUrl: rawVcloudUrl,
           title: displayTitle,
           tmdbId: widget.tmdbId,
           mediaType: widget.mediaType,
@@ -848,7 +1013,7 @@ class _DetailsScreenState extends ConsumerState<DetailsScreen> {
           imdbId: content.imdbId,
           seasons: content.seasonNumbers,
           season: activeSeason,
-          episode: episode.episodeNumber ?? episode.index,
+          episode: epNum,
           posterUrl: episode.thumbnailUrl ?? content.posterUrl,
           backdropUrl: backdropImageUrl,
           logoUrl: content.logoUrl ?? content.tmdbLogoUrl,
@@ -857,32 +1022,30 @@ class _DetailsScreenState extends ConsumerState<DetailsScreen> {
             if (episode.preResolvedStream?.canStreamOnline == true &&
                 episode.preResolvedStream?.onlineStreamUrl != null) {
               debugPrint(
-                '[Play] Using pre-resolved 720p direct link for Ep ${episode.episodeNumber ?? episode.index}',
+                '[Play] Using pre-resolved 720p direct link for Ep $epNum',
               );
               return episode.preResolvedStream!.onlineStreamUrl!;
             }
 
-            var postUrl = content.postUrl ??
-                MovieSiteScraperService.instance.getPostUrl(content.id) ??
-                MovieSiteScraperService.instance.getPostUrl(widget.tmdbId) ??
-                '';
+            var postUrl = _resolvePostUrl(content);
             if (postUrl.isEmpty) {
               postUrl = await SitePostExtractor.instance.findPostUrl(
                     title: content.title,
                     tmdbId: widget.tmdbId,
                     year: content.releaseYear,
                     imdbId: content.imdbId,
+                    season: activeSeason,
+                    mediaType: 'tv',
                   ) ??
                   '';
             }
-            final epNum = episode.episodeNumber ?? episode.index;
 
             if (postUrl.isNotEmpty) {
               final vStream =
                   await SeriesVcloudRepository.instance.resolvePlaybackStream(
                 postKey: postUrl,
                 seasonNumber: activeSeason,
-                episodeNumber: epNum,
+                episodeNumber: repoEpKey,
                 preferredQuality: '720p',
               );
               if (vStream != null && vStream.isNotEmpty) {
@@ -910,6 +1073,8 @@ class _DetailsScreenState extends ConsumerState<DetailsScreen> {
                       tmdbId: widget.tmdbId,
                       year: content.releaseYear,
                       imdbId: content.imdbId,
+                      season: activeSeason,
+                      mediaType: 'tv',
                     ) ??
                     '';
               }
@@ -927,9 +1092,7 @@ class _DetailsScreenState extends ConsumerState<DetailsScreen> {
                 for (final btn in altButtons) {
                   final altEps = await SitePostExtractor.instance
                       .extractNextdriveEpisodes(btn.href);
-                  final matched = altEps
-                      .where((e) => (e.episodeNumber ?? e.index) == epNum)
-                      .firstOrNull;
+                  final matched = _matchEpisodeByNumber(altEps, epNum);
                   if (matched != null) {
                     final altRes =
                         await SitePostExtractor.instance.resolveVcloudStream(
@@ -947,19 +1110,12 @@ class _DetailsScreenState extends ConsumerState<DetailsScreen> {
 
             return null;
           },
-          initialResolutionMap: {
-            '720p': episode.vcloudUrl,
-            if (episode.otherResolutions != null) ...episode.otherResolutions!,
-          },
+          initialResolutionMap: initialResMap,
           resolutionMapResolver: () async {
-            final epNum = episode.episodeNumber ?? episode.index;
-            var postUrl = content.postUrl ??
-                MovieSiteScraperService.instance.getPostUrl(content.id) ??
-                MovieSiteScraperService.instance.getPostUrl(widget.tmdbId) ??
-                '';
+            var postUrl = _resolvePostUrl(content);
             if (postUrl.isNotEmpty) {
               final vEp = SeriesVcloudRepository.instance
-                  .getEpisode(postUrl, activeSeason, epNum);
+                  .getEpisode(postUrl, activeSeason, repoEpKey);
               if (vEp != null && vEp.vcloudUrls.isNotEmpty) {
                 return Map<String, String>.from(vEp.vcloudUrls);
               }
@@ -987,6 +1143,8 @@ class _DetailsScreenState extends ConsumerState<DetailsScreen> {
                       tmdbId: widget.tmdbId,
                       year: content.releaseYear,
                       imdbId: content.imdbId,
+                      season: activeSeason,
+                      mediaType: 'tv',
                     ) ??
                     '';
               }
@@ -1022,19 +1180,18 @@ class _DetailsScreenState extends ConsumerState<DetailsScreen> {
     if (!mounted) return;
 
     final actualRuntime = episodeRuntime ?? content.runtime;
-    final postUrl = content.postUrl ??
-        MovieSiteScraperService.instance.getPostUrl(content.id) ??
-        MovieSiteScraperService.instance.getPostUrl(widget.tmdbId) ??
-        '';
+    final postUrl = _resolvePostUrl(content);
     final targetSeason = content.isMovie ? 1 : _selectedSeason;
     final targetEpNum = (episodeNumber > 0)
         ? episodeNumber
-        : (episode?.episodeNumber ?? episode?.index ?? 1);
+        : (episode?.canonicalEpisodeKey ?? 1);
+    final repoEpKey =
+        (episode != null && episode.isComplete) ? 9999 : targetEpNum;
 
     SeriesVcloudEpisode? vcloudEp;
     if (content.isTv && postUrl.isNotEmpty) {
       vcloudEp = SeriesVcloudRepository.instance
-          .getEpisode(postUrl, targetSeason, targetEpNum);
+          .getEpisode(postUrl, targetSeason, repoEpKey);
     }
 
     final Map<String, String> resMap = {};
@@ -1561,6 +1718,14 @@ class _DetailsScreenState extends ConsumerState<DetailsScreen> {
     final bool is3rdParty = manifestItem?.is3rdPartyHosted ?? false;
 
     if (content.isMovie) {
+      final movieResMap = _cachedMovieResolutions ??
+          await _ensureMovieResolutions(content).timeout(
+            const Duration(milliseconds: 2500),
+            onTimeout: () => const <String, String>{},
+          );
+      if (!mounted) return;
+
+      final rawMovieVcloudUrl = _selectRawVcloudUrl(resolutionMap: movieResMap);
       final backdropImageUrl =
           content.backdropUrl != null && content.backdropUrl!.isNotEmpty
               ? (content.backdropUrl!.startsWith('/')
@@ -1574,6 +1739,7 @@ class _DetailsScreenState extends ConsumerState<DetailsScreen> {
           reverseTransitionDuration: Duration.zero,
           pageBuilder: (_, __, ___) => VideoPlayerScreen(
             url: '',
+            originalUrl: rawMovieVcloudUrl,
             title: content.title,
             tmdbId: widget.tmdbId,
             mediaType: widget.mediaType,
@@ -1585,19 +1751,37 @@ class _DetailsScreenState extends ConsumerState<DetailsScreen> {
             description: content.overview,
             isDirectLink: false,
             is3rdPartyHosted: is3rdParty,
+            initialResolutionMap:
+                movieResMap.isNotEmpty ? movieResMap : null,
             streamResolver: () async {
-              var postUrl = content.postUrl ??
-                  MovieSiteScraperService.instance.getPostUrl(content.id) ??
-                  MovieSiteScraperService.instance.getPostUrl(widget.tmdbId);
-              if (postUrl == null || postUrl.isEmpty) {
-                postUrl = await SitePostExtractor.instance.findPostUrl(
-                  title: content.title,
-                  tmdbId: widget.tmdbId,
-                  year: content.releaseYear,
-                );
+              if (rawMovieVcloudUrl != null && rawMovieVcloudUrl.isNotEmpty) {
+                try {
+                  final preRes =
+                      await SitePostExtractor.instance.resolveVcloudStream(
+                    rawMovieVcloudUrl,
+                    alternativeUrls: movieResMap.values
+                        .where((u) => u != rawMovieVcloudUrl)
+                        .toList(),
+                  );
+                  if (preRes.canStreamOnline && preRes.onlineStreamUrl != null) {
+                    return preRes.onlineStreamUrl!;
+                  }
+                } catch (_) {}
               }
 
-              if (postUrl != null && postUrl.isNotEmpty) {
+              var postUrl = _resolvePostUrl(content);
+              if (postUrl.isEmpty) {
+                postUrl = await SitePostExtractor.instance.findPostUrl(
+                      title: content.title,
+                      tmdbId: widget.tmdbId,
+                      year: content.releaseYear,
+                      imdbId: content.imdbId,
+                      mediaType: 'movie',
+                    ) ??
+                    '';
+              }
+
+              if (postUrl.isNotEmpty) {
                 final buttons =
                     await SitePostExtractor.instance.extractPostButtons(postUrl);
                 final nonBatch = buttons.where((b) => !b.isBatchZip).toList();
@@ -1713,39 +1897,12 @@ class _DetailsScreenState extends ConsumerState<DetailsScreen> {
               return null;
             },
             resolutionMapResolver: () async {
-              try {
-                final dbMap =
-                    await VcloudExtractorService().fetchResolutionLinksMap(
-                  tmdbId: widget.tmdbId,
-                  mediaType: content.isMovie ? 'movie' : 'tv',
-                  title: content.title,
-                  season: content.isMovie ? null : _selectedSeason,
-                  episode: content.isMovie ? null : 1,
-                );
-                if (dbMap.isNotEmpty) return dbMap;
-              } catch (_) {}
-
-              try {
-                var postUrl = content.postUrl ??
-                    MovieSiteScraperService.instance.getPostUrl(content.id) ??
-                    MovieSiteScraperService.instance.getPostUrl(widget.tmdbId);
-                if (postUrl == null || postUrl.isEmpty) {
-                  postUrl = await SitePostExtractor.instance.findPostUrl(
-                    title: content.title,
-                    tmdbId: widget.tmdbId,
-                    year: content.releaseYear,
-                  );
-                }
-                if (postUrl != null && postUrl.isNotEmpty) {
-                  return await SitePostExtractor.instance
-                      .getAvailableResolutionsForContent(
-                    postUrl: postUrl,
-                    isMovie: content.isMovie,
-                    seasonNumber: _selectedSeason,
-                    episodeNumber: 1,
-                  );
-                }
-              } catch (_) {}
+              if (_cachedMovieResolutions != null &&
+                  _cachedMovieResolutions!.isNotEmpty) {
+                return _cachedMovieResolutions!;
+              }
+              final ensured = await _ensureMovieResolutions(content);
+              if (ensured.isNotEmpty) return ensured;
               return {};
             },
           ),
@@ -1757,10 +1914,7 @@ class _DetailsScreenState extends ConsumerState<DetailsScreen> {
     if (!mounted) return;
 
     if (content.isTv) {
-      final postUrl = content.postUrl ??
-          MovieSiteScraperService.instance.getPostUrl(content.id) ??
-          MovieSiteScraperService.instance.getPostUrl(widget.tmdbId) ??
-          '';
+      final postUrl = _resolvePostUrl(content);
       final targetSeason = season ?? _selectedSeason;
       final targetEpNum = episode ?? 1;
       final epParams = NextdriveEpisodeParams(
@@ -1769,6 +1923,44 @@ class _DetailsScreenState extends ConsumerState<DetailsScreen> {
         seasonNumber: targetSeason,
         postUrl: postUrl,
         posterUrl: content.posterUrl,
+      );
+
+      var loadedEps = ref.read(nextdriveEpisodesProvider(epParams)).valueOrNull;
+      if (loadedEps == null || loadedEps.isEmpty) {
+        try {
+          loadedEps = await ref
+              .read(nextdriveEpisodesProvider(epParams).future)
+              .timeout(
+                const Duration(milliseconds: 2500),
+                onTimeout: () => const <NextdriveEpisode>[],
+              );
+        } catch (_) {
+          loadedEps = const <NextdriveEpisode>[];
+        }
+      }
+      if (!mounted) return;
+
+      final matchedInitialEp = _matchEpisodeByNumber(loadedEps, targetEpNum) ??
+          (loadedEps.isNotEmpty ? loadedEps.first : null);
+      final repoEpKey =
+          (matchedInitialEp != null && matchedInitialEp.isComplete)
+              ? 9999
+              : (matchedInitialEp?.canonicalEpisodeKey ?? targetEpNum);
+      final cachedVEp = postUrl.isNotEmpty
+          ? SeriesVcloudRepository.instance
+              .getEpisode(postUrl, targetSeason, repoEpKey)
+          : null;
+      final Map<String, String> initialTvResMap = {
+        if (matchedInitialEp != null && matchedInitialEp.vcloudUrl.isNotEmpty)
+          '720p': matchedInitialEp.vcloudUrl,
+        if (matchedInitialEp?.otherResolutions != null)
+          ...matchedInitialEp!.otherResolutions!,
+        if (cachedVEp != null) ...cachedVEp.vcloudUrls,
+      };
+      final rawTvVcloudUrl = _selectRawVcloudUrl(
+        primary: matchedInitialEp?.vcloudUrl,
+        alternatives: matchedInitialEp?.alternativeUrls,
+        resolutionMap: initialTvResMap,
       );
 
       final backdropImageUrl =
@@ -1784,6 +1976,7 @@ class _DetailsScreenState extends ConsumerState<DetailsScreen> {
           reverseTransitionDuration: Duration.zero,
           pageBuilder: (_, __, ___) => VideoPlayerScreen(
             url: '',
+            originalUrl: rawTvVcloudUrl,
             title:
                 '${content.title} — S${targetSeason.toString().padLeft(2, '0')}E${targetEpNum.toString().padLeft(2, '0')}',
             tmdbId: widget.tmdbId,
@@ -1792,13 +1985,15 @@ class _DetailsScreenState extends ConsumerState<DetailsScreen> {
             imdbId: content.imdbId,
             seasons: content.seasonNumbers,
             season: targetSeason,
-            episode: targetEpNum,
+            episode: matchedInitialEp?.canonicalEpisodeKey ?? targetEpNum,
             posterUrl: content.posterUrl,
             backdropUrl: backdropImageUrl,
             logoUrl: content.logoUrl ?? content.tmdbLogoUrl,
             description: content.overview,
             isDirectLink: false,
             is3rdPartyHosted: is3rdParty,
+            initialResolutionMap:
+                initialTvResMap.isNotEmpty ? initialTvResMap : null,
             streamResolver: () async {
               List<NextdriveEpisode> episodes =
                   ref.read(nextdriveEpisodesProvider(epParams)).valueOrNull ??
@@ -1810,10 +2005,8 @@ class _DetailsScreenState extends ConsumerState<DetailsScreen> {
 
               if (episodes.isNotEmpty) {
                 final targetEp = (episode != null && episode > 0)
-                    ? episodes.firstWhere(
-                        (e) => (e.episodeNumber ?? e.index) == episode,
-                        orElse: () => episodes.first,
-                      )
+                    ? (_matchEpisodeByNumber(episodes, episode) ??
+                        episodes.first)
                     : episodes.first;
 
                 if (targetEp.preResolvedStream?.canStreamOnline == true &&
@@ -1876,6 +2069,7 @@ class _DetailsScreenState extends ConsumerState<DetailsScreen> {
               return null;
             },
             resolutionMapResolver: () async {
+              if (initialTvResMap.isNotEmpty) return initialTvResMap;
               try {
                 final dbMap =
                     await VcloudExtractorService().fetchResolutionLinksMap(
@@ -1889,17 +2083,15 @@ class _DetailsScreenState extends ConsumerState<DetailsScreen> {
               } catch (_) {}
 
               try {
-                var resolvedPost = content.postUrl ??
-                    MovieSiteScraperService.instance.getPostUrl(content.id) ??
-                    MovieSiteScraperService.instance
-                        .getPostUrl(widget.tmdbId) ??
-                    '';
+                var resolvedPost = _resolvePostUrl(content);
                 if (resolvedPost.isEmpty) {
                   resolvedPost = await SitePostExtractor.instance.findPostUrl(
                         title: content.title,
                         tmdbId: widget.tmdbId,
                         year: content.releaseYear,
                         imdbId: content.imdbId,
+                        season: targetSeason,
+                        mediaType: 'tv',
                       ) ??
                       '';
                 }

@@ -355,11 +355,19 @@ class MovieSiteScraperService {
   String getResolvedMediaType(int fastId, String fallback) =>
       _resolvedMediaTypes[fastId] ?? fallback;
 
-  String? getPostUrl(dynamic fastId) => _postUrlMap[fastId?.toString() ?? ''];
+  String? getPostUrl(dynamic fastId) {
+    final raw = _postUrlMap[fastId?.toString() ?? ''];
+    if (raw == null || raw.isEmpty) return null;
+    final rewritten = DynamicUrls.rewriteSiteUrl(raw);
+    if (rewritten != raw && fastId != null) {
+      _postUrlMap[fastId.toString()] = rewritten;
+    }
+    return rewritten;
+  }
 
   void setPostUrl(dynamic fastId, String postUrl) {
     if (fastId != null && postUrl.isNotEmpty) {
-      _postUrlMap[fastId.toString()] = postUrl;
+      _postUrlMap[fastId.toString()] = DynamicUrls.rewriteSiteUrl(postUrl);
     }
   }
 
@@ -476,40 +484,20 @@ class MovieSiteScraperService {
 
       if (parsed.top10Indian != null) {
         _cachedTop10Indian = parsed.top10Indian;
-        for (final item in _cachedTop10Indian!) {
-          _itemMap[item.id.toString()] = item;
-          if (item.postUrl != null && item.postUrl!.isNotEmpty) {
-            _postUrlMap[item.id.toString()] = item.postUrl!;
-          }
-        }
+        _registerBuiltItems(_cachedTop10Indian!);
       }
       if (parsed.top10HindiDub != null) {
         _cachedTop10HindiDub = parsed.top10HindiDub;
-        for (final item in _cachedTop10HindiDub!) {
-          _itemMap[item.id.toString()] = item;
-          if (item.postUrl != null && item.postUrl!.isNotEmpty) {
-            _postUrlMap[item.id.toString()] = item.postUrl!;
-          }
-        }
+        _registerBuiltItems(_cachedTop10HindiDub!);
       }
       if (parsed.carousel != null) {
         _cachedCarousel = parsed.carousel;
-        for (final item in _cachedCarousel!) {
-          _itemMap[item.id.toString()] = item;
-          if (item.postUrl != null && item.postUrl!.isNotEmpty) {
-            _postUrlMap[item.id.toString()] = item.postUrl!;
-          }
-        }
+        _registerBuiltItems(_cachedCarousel!);
       }
       if (parsed.categories != null) {
         for (final entry in parsed.categories!.entries) {
           _categoryPageCache['${entry.key}_page_1'] = entry.value;
-          for (final item in entry.value) {
-            _itemMap[item.id.toString()] = item;
-            if (item.postUrl != null && item.postUrl!.isNotEmpty) {
-              _postUrlMap[item.id.toString()] = item.postUrl!;
-            }
-          }
+          _registerBuiltItems(entry.value);
         }
       }
 
@@ -604,12 +592,7 @@ class MovieSiteScraperService {
 
       for (final entry in parsedBatch.entries) {
         _categoryPageCache['${entry.key}_page_1'] = entry.value;
-        for (final it in entry.value) {
-          _itemMap[it.id.toString()] = it;
-          if (it.postUrl != null && it.postUrl!.isNotEmpty) {
-            _postUrlMap[it.id.toString()] = it.postUrl!;
-          }
-        }
+        _registerBuiltItems(entry.value);
         result[entry.key] = entry.value;
       }
     }
@@ -1160,16 +1143,20 @@ class MovieSiteScraperService {
   }
 
   static Future<String?> fetchHtml(String url) async {
+    final normalizedUrl = DynamicUrls.rewriteSiteUrl(url);
     try {
       final res = await _dio.get<String>(
-        url,
+        normalizedUrl,
         options: Options(responseType: ResponseType.plain),
       );
-      if (res.statusCode == 200 && res.data != null && res.data!.isNotEmpty) {
+      if (res.statusCode == 200 &&
+          res.data != null &&
+          res.data!.isNotEmpty &&
+          !DynamicUrls.isParkedOrDeadHtml(res.data!)) {
         return res.data;
       }
     } catch (e) {
-      debugPrint('[MovieSiteScraperService] Fetch failed for $url: $e');
+      debugPrint('[MovieSiteScraperService] Fetch failed for $normalizedUrl: $e');
     }
     return null;
   }
@@ -1312,9 +1299,14 @@ class MovieSiteScraperService {
   void _registerBuiltItems(Iterable<ManifestItem> items) {
     for (final item in items) {
       final key = item.id.toString();
-      _itemMap[key] = item;
       if (item.postUrl != null && item.postUrl!.isNotEmpty) {
-        _postUrlMap[key] = item.postUrl!;
+        final normalizedPostUrl = DynamicUrls.rewriteSiteUrl(item.postUrl!);
+        _postUrlMap[key] = normalizedPostUrl;
+        _itemMap[key] = normalizedPostUrl != item.postUrl
+            ? item.copyWith(postUrl: normalizedPostUrl)
+            : item;
+      } else {
+        _itemMap[key] = item;
       }
     }
   }
