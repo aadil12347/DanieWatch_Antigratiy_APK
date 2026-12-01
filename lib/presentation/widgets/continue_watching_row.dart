@@ -4,9 +4,11 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:cached_network_image/cached_network_image.dart';
 import '../providers/watch_history_provider.dart';
+import '../providers/playback_settings_provider.dart';
 import '../../core/theme/app_theme.dart';
 import '../../core/utils/responsive.dart';
 import '../../core/utils/toast_utils.dart';
+import '../../services/vcloud_extractor.dart';
 import '../screens/video_player/video_player_screen.dart';
 import '../providers/detail_provider.dart';
 import '../providers/delete_mode_provider.dart';
@@ -20,9 +22,11 @@ class ContinueWatchingRow extends ConsumerStatefulWidget {
 }
 
 class _ContinueWatchingRowState extends ConsumerState<ContinueWatchingRow> {
-  void _resumePlayback(BuildContext context, WatchHistoryItem item) {
-    if (item.mediaType == 'offline') {
-      final rawUrl = item.playUrl ?? '';
+  void _resumePlayback(BuildContext context, WatchHistoryItem rawItem) {
+    final notifier = ref.read(watchHistoryProvider.notifier);
+
+    if (rawItem.mediaType == 'offline') {
+      final rawUrl = rawItem.playUrl ?? '';
       final localPath = rawUrl.startsWith('file://')
           ? Uri.parse(rawUrl).toFilePath()
           : rawUrl;
@@ -32,15 +36,20 @@ class _ContinueWatchingRowState extends ConsumerState<ContinueWatchingRow> {
           'Offline video file is no longer on this device',
           type: ToastType.warning,
         );
-        ref.read(watchHistoryProvider.notifier).removeItem(
-              item.tmdbId,
-              mediaType: item.mediaType,
-              season: item.season,
-              episode: item.episode,
-            );
+        notifier.removeItem(
+          rawItem.tmdbId,
+          mediaType: rawItem.mediaType,
+          season: rawItem.season,
+          episode: rawItem.episode,
+        );
         return;
       }
     }
+
+    // Enforce strict 1-hour (3,600,000 ms) direct link TTL on tap:
+    // if `playUrl` is >= 1 hour old, actively clear `play_url` in SQLite and
+    // in-memory state while keeping permanent `vcloudUrl` intact!
+    final item = notifier.purgeItemIfExpiredSync(rawItem);
 
     List<int>? seasons;
     String? backdrop = item.backdropUrl ?? item.posterUrl;
@@ -69,6 +78,24 @@ class _ContinueWatchingRowState extends ConsumerState<ContinueWatchingRow> {
     } catch (_) {}
 
     final isOffline = item.mediaType == 'offline';
+    final settingsState = ref.read(playbackSettingsProvider);
+    final preferredWatchQuality =
+        settingsState.isLoaded ? settingsState.watchQuality : null;
+
+    final hasFreshDirectLink = !isOffline && item.hasValidDirectPlayUrl();
+    final savedVcloudUrl = item.vcloudUrl;
+    final hasVcloudUrl =
+        savedVcloudUrl != null && savedVcloudUrl.trim().isNotEmpty;
+
+    final Map<String, String>? initialResMap = (!isOffline && hasVcloudUrl)
+        ? {
+            (item.preferredQuality != null &&
+                    item.preferredQuality!.trim().isNotEmpty)
+                ? item.preferredQuality!
+                : '720p': savedVcloudUrl,
+          }
+        : null;
+
     // Note: VideoPlayerScreen applies WatchHistoryItem.computeResumePosition()
     // (-3.0 seconds rewind, clamped >= 0.0) once on launch so all resume entry
     // points (Continue Watching + Detail Page) start 3s behind without double-subtracting.
@@ -78,8 +105,10 @@ class _ContinueWatchingRowState extends ConsumerState<ContinueWatchingRow> {
         reverseTransitionDuration: const Duration(milliseconds: 160),
         pageBuilder: (_, __, ___) => VideoPlayerScreen(
           title: item.title,
-          url: isOffline ? (item.playUrl ?? '') : '',
-          originalUrl: isOffline ? item.playUrl : null,
+          url: isOffline
+              ? (item.playUrl ?? '')
+              : (hasFreshDirectLink ? item.playUrl! : ''),
+          originalUrl: isOffline ? item.playUrl : savedVcloudUrl,
           tmdbId: item.tmdbId,
           mediaType: item.mediaType,
           season: item.season,
@@ -93,7 +122,33 @@ class _ContinueWatchingRowState extends ConsumerState<ContinueWatchingRow> {
           logoUrl: logo,
           description: desc,
           isOffline: isOffline,
-          isDirectLink: isOffline,
+          isDirectLink: isOffline || hasFreshDirectLink,
+          initialResolutionMap: initialResMap,
+          streamResolver: isOffline
+              ? null
+              : () => notifier.resolveOrExtractPlayUrl(
+                    item,
+                    preferredQuality: preferredWatchQuality,
+                    // When < 1h direct link was passed as `url`, streamResolver is
+                    // only invoked if that CDN link died early — force fresh extraction!
+                    forceReExtract: hasFreshDirectLink,
+                  ),
+          resolutionMapResolver: isOffline
+              ? null
+              : () async {
+                  try {
+                    final dbMap = await VcloudExtractorService()
+                        .fetchResolutionLinksMap(
+                      tmdbId: item.tmdbId,
+                      mediaType: item.normalizedMediaType,
+                      title: item.cleanTitle,
+                      season: item.season,
+                      episode: item.episode,
+                    );
+                    if (dbMap.isNotEmpty) return dbMap;
+                  } catch (_) {}
+                  return initialResMap ?? const <String, String>{};
+                },
         ),
         transitionsBuilder: (context, animation, _, child) {
           if (MediaQuery.disableAnimationsOf(context)) return child;
@@ -314,6 +369,7 @@ class _ContinueWatchingCardState extends State<_ContinueWatchingCard>
         );
       },
       child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
         onTap: onTap,
         onLongPress: onLongPress,
         child: Container(
@@ -345,7 +401,7 @@ class _ContinueWatchingCardState extends State<_ContinueWatchingCard>
               // 1. Live Captured Video Frame Thumbnail (fallback to TMDB backdrop/poster)
               _buildThumbnail(),
 
-              // 2. Cinema Gradient Overlay
+              // 2. Subtle Bottom Scrim ONLY (keeps captured frame 100% clear in center)
               Positioned.fill(
                 child: DecoratedBox(
                   decoration: BoxDecoration(
@@ -353,12 +409,12 @@ class _ContinueWatchingCardState extends State<_ContinueWatchingCard>
                       begin: Alignment.topCenter,
                       end: Alignment.bottomCenter,
                       colors: [
-                        Colors.black.withValues(alpha: 0.10),
-                        Colors.black.withValues(alpha: 0.16),
-                        Colors.black.withValues(alpha: 0.56),
-                        Colors.black.withValues(alpha: 0.90),
+                        Colors.transparent,
+                        Colors.black.withValues(alpha: 0.04),
+                        Colors.black.withValues(alpha: 0.52),
+                        Colors.black.withValues(alpha: 0.88),
                       ],
-                      stops: const [0.0, 0.35, 0.65, 1.0],
+                      stops: const [0.0, 0.45, 0.72, 1.0],
                     ),
                   ),
                 ),
@@ -441,39 +497,7 @@ class _ContinueWatchingCardState extends State<_ContinueWatchingCard>
                 ),
               ),
 
-              // 4. Center Cinema Play Disc
-              if (!isDeleteMode)
-                Center(
-                  child: Container(
-                    width: 40,
-                    height: 40,
-                    decoration: BoxDecoration(
-                      color: const Color(0xCC12141E),
-                      shape: BoxShape.circle,
-                      border: Border.all(
-                        color: Colors.white.withValues(alpha: 0.28),
-                        width: 1.1,
-                      ),
-                      boxShadow: const [
-                        BoxShadow(
-                          color: Colors.black54,
-                          blurRadius: 10,
-                          offset: Offset(0, 3),
-                        ),
-                      ],
-                    ),
-                    child: const Padding(
-                      padding: EdgeInsets.only(left: 2),
-                      child: Icon(
-                        Icons.play_arrow_rounded,
-                        color: Colors.white,
-                        size: 23,
-                      ),
-                    ),
-                  ),
-                ),
-
-              // 5. Delete Action
+              // 4. Delete Action
               if (isDeleteMode)
                 Positioned(
                   top: 8,

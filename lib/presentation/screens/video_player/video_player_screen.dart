@@ -14,6 +14,7 @@ import '../../providers/watch_history_provider.dart';
 import '../../providers/detail_provider.dart';
 import '../../providers/playback_settings_provider.dart';
 import '../../../pip/pip_controller.dart';
+import '../../../services/extraction/series_vcloud_repository.dart';
 import '../../../services/peachify_extractor.dart';
 import 'ambient_pause_overlay.dart';
 import 'frame_capture_helper.dart';
@@ -99,6 +100,8 @@ class _VideoPlayerScreenState extends ConsumerState<VideoPlayerScreen>
   // Latest captured frame path + timestamp for Continue Watching
   String? _latestCapturedThumbnailPath;
   int? _latestThumbnailUpdatedAt;
+  String? _initialHistoryVcloudUrl;
+  String? _lastSavedVcloudUrl;
 
   static final TextStyle _subtitleTextStyle = GoogleFonts.inter(
     color: const Color(0xFFF8F8FA),
@@ -149,6 +152,7 @@ class _VideoPlayerScreenState extends ConsumerState<VideoPlayerScreen>
         if (sameMedia) {
           _latestCapturedThumbnailPath = h.thumbnailPath;
           _latestThumbnailUpdatedAt = h.thumbnailUpdatedAt;
+          _initialHistoryVcloudUrl = h.vcloudUrl;
           if (rawResumeSeconds == null &&
               h.currentTime > 2 &&
               !h.isFinished) {
@@ -183,6 +187,7 @@ class _VideoPlayerScreenState extends ConsumerState<VideoPlayerScreen>
               widget.url.isNotEmpty
           ? widget.url
           : null,
+      originalUrl: widget.originalUrl ?? _initialHistoryVcloudUrl,
       startPosition: effectiveStartPosition,
       seasonNumbers: widget.seasons,
       streamResolver: widget.streamResolver,
@@ -208,6 +213,13 @@ class _VideoPlayerScreenState extends ConsumerState<VideoPlayerScreen>
           unawaited(_captureCurrentVideoFrame());
         }
       });
+    } else if (_hasStartedPlaying &&
+        !_isExiting &&
+        !widget.isOffline &&
+        _controller.activeVcloudUrl != null &&
+        _controller.activeVcloudUrl != _lastSavedVcloudUrl &&
+        _controller.position.inSeconds >= 3) {
+      _saveWatchProgress();
     }
   }
 
@@ -350,6 +362,20 @@ class _VideoPlayerScreenState extends ConsumerState<VideoPlayerScreen>
       }
 
       final now = DateTime.now().millisecondsSinceEpoch;
+      final rawOrig = widget.originalUrl;
+      final resolvedVcloudUrl = widget.isOffline
+          ? null
+          : (_controller.activeVcloudUrl ??
+              ((rawOrig != null && SeriesVcloudRepository.isVcloudLink(rawOrig))
+                  ? rawOrig.trim()
+                  : _initialHistoryVcloudUrl));
+      final resolvedPlayUrl = widget.isOffline
+          ? (widget.originalUrl ?? widget.url)
+          : _controller.activePlayUrl;
+      if (resolvedVcloudUrl != null && resolvedVcloudUrl.isNotEmpty) {
+        _lastSavedVcloudUrl = resolvedVcloudUrl;
+      }
+
       unawaited(
         ref.read(watchHistoryProvider.notifier).saveProgress(
               WatchHistoryItem(
@@ -361,9 +387,14 @@ class _VideoPlayerScreenState extends ConsumerState<VideoPlayerScreen>
                 thumbnailPath: _latestCapturedThumbnailPath,
                 thumbnailUpdatedAt: _latestThumbnailUpdatedAt ??
                     (_latestCapturedThumbnailPath != null ? now : null),
-                playUrl: widget.isOffline
-                    ? (widget.originalUrl ?? widget.url)
-                    : null,
+                vcloudUrl: resolvedVcloudUrl,
+                playUrl: resolvedPlayUrl,
+                playUrlSavedAt:
+                    (resolvedPlayUrl != null && resolvedPlayUrl.isNotEmpty)
+                        ? now
+                        : null,
+                preferredQuality:
+                    widget.isOffline ? null : _controller.selectedResolution,
                 season: widget.season,
                 episode: widget.episode,
                 currentTime: saveSeconds,

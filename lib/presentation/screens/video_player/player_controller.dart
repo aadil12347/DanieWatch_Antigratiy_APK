@@ -13,7 +13,9 @@ import 'package:volume_controller/volume_controller.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
 import '../../../pip/pip_controller.dart';
 import '../../../services/extraction/models.dart';
+import '../../../services/extraction/movie_site_scraper_service.dart';
 import '../../../services/extraction/provider_registry.dart';
+import '../../../services/extraction/series_vcloud_repository.dart';
 import '../../../services/peachify_extractor.dart';
 import '../../../services/vcloud_extractor.dart';
 import '../../../services/extraction/site_post_extractor.dart';
@@ -128,9 +130,49 @@ class PlayerController extends ChangeNotifier {
   final Set<String> _failedResolutionTiers = {};
   bool _isHandlingFallback = false;
   bool _hlsAutoFallbackTried = false;
+  bool _streamResolverFallbackTried = false;
+  bool _vcloudLookupInFlight = false;
   bool _extractionRunning = false;
   bool _extractionCompleted = false;
   Completer<void>? _extractionCompleter;
+
+  String? _activeVcloudUrl;
+
+  /// Permanent raw VCloud/HubCloud URL for the active movie/episode/resolution.
+  String? get activeVcloudUrl => _activeVcloudUrl;
+
+  /// Active extracted direct stream URL (FSLv2, FSL, Pixeldrain, R2, m3u8, or local file).
+  /// Never returns a raw VCloud/NexDrive HTML landing page.
+  String? get activePlayUrl {
+    final url = _currentSource?.url.trim();
+    if (url == null || url.isEmpty) return null;
+    final parsedUri = Uri.tryParse(url);
+    final isLocal = parsedUri?.scheme == 'file' ||
+        url.startsWith('/') ||
+        (parsedUri?.scheme != 'http' && parsedUri?.scheme != 'https');
+    if (isLocal) return url;
+    final lower = url.toLowerCase();
+    if (SeriesVcloudRepository.isVcloudLink(lower) &&
+        !lower.contains('r2.dev') &&
+        !lower.contains('r2.cloudflarestorage.com') &&
+        !lower.contains('fsl') &&
+        !(lower.contains('download.php') && lower.contains('token='))) {
+      return null;
+    }
+    if (lower.contains('nexdrive') ||
+        lower.contains('nextdrive') ||
+        lower.contains('vgmlink') ||
+        lower.contains('gdflix') ||
+        lower.contains('gdlink') ||
+        lower.contains('driveleech') ||
+        lower.contains('driveseed') ||
+        lower.contains('vegadrive') ||
+        lower.contains('filebee') ||
+        (lower.contains('download.php') && !lower.contains('token='))) {
+      return null;
+    }
+    return url;
+  }
 
   // ─── Playback Info ─────────────────────────────────────────────────────
   Duration _position = Duration.zero;
@@ -300,6 +342,7 @@ class PlayerController extends ChangeNotifier {
     int? season,
     int? episode,
     String? directUrl,
+    String? originalUrl,
     double? startPosition,
     List<int>? seasonNumbers,
     int? totalEpisodes,
@@ -319,6 +362,10 @@ class PlayerController extends ChangeNotifier {
     _seasonNumbers = seasonNumbers ?? [];
     _totalEpisodes = totalEpisodes ?? 0;
     _initialDirectUrl = directUrl;
+    _streamResolverFallbackTried = false;
+    if (originalUrl != null && SeriesVcloudRepository.isVcloudLink(originalUrl)) {
+      _activeVcloudUrl = originalUrl.trim();
+    }
     _streamResolver = streamResolver;
     _initialResolutionMap = initialResolutionMap;
     _resolutionMapResolver = resolutionMapResolver;
@@ -355,6 +402,10 @@ class PlayerController extends ChangeNotifier {
       final ps = entry.value;
       final url = ps.url.trim();
       if (url.isEmpty || _isBlocked10GbpsLink(url, entry.key)) continue;
+      if (SeriesVcloudRepository.isVcloudLink(url) &&
+          (_activeVcloudUrl == null || _activeVcloudUrl!.isEmpty)) {
+        _activeVcloudUrl = url;
+      }
       if (_sources.any((s) => s.url == url)) continue;
 
       final q = ps.quality ??
@@ -492,16 +543,15 @@ class PlayerController extends ChangeNotifier {
         final resolvedUrl = await streamResolver();
         if (_isDisposed) return;
         if (resolvedUrl != null && resolvedUrl.trim().isNotEmpty) {
-          final normLabel =
-              _preferredWatchQuality.isAuto ? 'Auto' : '720p';
+          final normLabel = _preferredWatchQuality.isAuto
+              ? 'Auto'
+              : _preferredWatchQuality.shortLabel;
           _selectedResolution = normLabel;
           final initialLink = ExtractorLink(
             sourceName: 'VCloud',
-            displayName: _preferredWatchQuality.isAuto
-                ? 'Auto'
-                : '720P',
+            displayName: normLabel.toUpperCase(),
             url: resolvedUrl,
-            quality: 720,
+            quality: _preferredWatchQuality.targetHeight ?? 720,
           );
           if (!_sources.any((s) => s.url == resolvedUrl)) {
             _sources.insert(0, initialLink);
@@ -614,6 +664,108 @@ class PlayerController extends ChangeNotifier {
     return _selectedResolution.isNotEmpty ? _selectedResolution : 'Auto';
   }
 
+  void _syncActiveVcloudFromResolutions([String? preferredKey]) {
+    if (_availableResolutions.isEmpty) return;
+    final targetNorm = PlaybackQualityHelper.normalizeQualityLabel(
+      preferredKey ?? _selectedResolution,
+    ).toLowerCase();
+
+    for (final entry in _availableResolutions.entries) {
+      final norm =
+          PlaybackQualityHelper.normalizeQualityLabel(entry.key).toLowerCase();
+      if (norm == targetNorm && SeriesVcloudRepository.isVcloudLink(entry.value)) {
+        _activeVcloudUrl = entry.value.trim();
+        return;
+      }
+    }
+    if (_activeVcloudUrl == null || _activeVcloudUrl!.isEmpty) {
+      final p720 = _availableResolutions['720p'];
+      if (p720 != null && SeriesVcloudRepository.isVcloudLink(p720)) {
+        _activeVcloudUrl = p720.trim();
+        return;
+      }
+      for (final entry in _availableResolutions.entries) {
+        if (SeriesVcloudRepository.isVcloudLink(entry.value)) {
+          _activeVcloudUrl = entry.value.trim();
+          return;
+        }
+      }
+    }
+  }
+
+  Future<void> _ensureRawVcloudUrlResolved() async {
+    if (_isDisposed ||
+        _vcloudLookupInFlight ||
+        _tmdbId <= 0 ||
+        (_activeVcloudUrl != null && _activeVcloudUrl!.isNotEmpty)) {
+      return;
+    }
+    _vcloudLookupInFlight = true;
+    try {
+      // 1. Check SeriesVcloudRepository in-memory cache first (0ms)
+      final postUrl = MovieSiteScraperService.instance.getPostUrl(_tmdbId);
+      if (isTvShow && postUrl != null && postUrl.isNotEmpty) {
+        final vEp = SeriesVcloudRepository.instance.getEpisode(
+          postUrl,
+          _season ?? 1,
+          _episode ?? 1,
+        );
+        if (vEp != null && vEp.vcloudUrls.isNotEmpty) {
+          _populateResolutionMap(Map<String, String>.from(vEp.vcloudUrls));
+          if (_activeVcloudUrl != null && _activeVcloudUrl!.isNotEmpty) return;
+        }
+      }
+
+      // 2. Query VcloudExtractorService resolution map
+      final cleanLookupTitle = _title
+          .replaceAll(RegExp(r'\s*[—\-–]\s*.*$'), '')
+          .trim();
+      final dbMap = await VcloudExtractorService()
+          .fetchResolutionLinksMap(
+            tmdbId: _tmdbId,
+            mediaType: isTvShow ? 'tv' : 'movie',
+            title: cleanLookupTitle.isNotEmpty ? cleanLookupTitle : _title,
+            season: _season,
+            episode: _episode,
+          )
+          .timeout(const Duration(seconds: 6), onTimeout: () => const {});
+      if (_isDisposed) return;
+      if (dbMap.isNotEmpty) {
+        _populateResolutionMap(dbMap);
+        if (_activeVcloudUrl != null && _activeVcloudUrl!.isNotEmpty) return;
+      }
+
+      // 3. Fallback: SitePostExtractor resolution links
+      var resolvedPost = postUrl ?? '';
+      if (resolvedPost.isEmpty) {
+        resolvedPost = await SitePostExtractor.instance
+                .findPostUrl(
+                  title: cleanLookupTitle.isNotEmpty ? cleanLookupTitle : _title,
+                  tmdbId: _tmdbId,
+                  year: _year,
+                  imdbId: _imdbId,
+                )
+                .timeout(const Duration(seconds: 6), onTimeout: () => null) ??
+            '';
+      }
+      if (_isDisposed || resolvedPost.isEmpty) return;
+      final siteMap = await SitePostExtractor.instance
+          .getAvailableResolutionsForContent(
+            postUrl: resolvedPost,
+            isMovie: !isTvShow,
+            seasonNumber: _season,
+            episodeNumber: _episode,
+          )
+          .timeout(const Duration(seconds: 6), onTimeout: () => const {});
+      if (!_isDisposed && siteMap.isNotEmpty) {
+        _populateResolutionMap(siteMap);
+      }
+    } catch (_) {
+    } finally {
+      _vcloudLookupInFlight = false;
+    }
+  }
+
   void _populateResolutionMap(Map<String, String> resMap) {
     for (final entry in resMap.entries) {
       final k = entry.key.trim();
@@ -621,6 +773,7 @@ class PlayerController extends ChangeNotifier {
       if (k.isEmpty || v.isEmpty) continue;
       _availableResolutions[k] = v;
     }
+    _syncActiveVcloudFromResolutions();
 
     for (final entry in _availableResolutions.entries) {
       final res = entry.key;
@@ -836,6 +989,9 @@ class PlayerController extends ChangeNotifier {
     _safeNotify();
 
     String playableUrl = source.url.trim();
+    if (SeriesVcloudRepository.isVcloudLink(playableUrl)) {
+      _activeVcloudUrl = playableUrl;
+    }
     final lower = playableUrl.toLowerCase();
     if (!skipServerExtraction &&
         !_isDirectMediaUrl(playableUrl) &&
@@ -878,6 +1034,10 @@ class PlayerController extends ChangeNotifier {
               }
             }
           } catch (_) {}
+        }
+
+        if (SeriesVcloudRepository.isVcloudLink(targetVcloud)) {
+          _activeVcloudUrl = targetVcloud.trim();
         }
 
         final streamRes = await SitePostExtractor.instance.resolveVcloudStream(
@@ -1130,6 +1290,9 @@ class PlayerController extends ChangeNotifier {
 
       // Startup stall watchdog: if network stream hangs before first frame, auto-fallback!
       if (!isLocalFile) {
+        if (_activeVcloudUrl == null || _activeVcloudUrl!.isEmpty) {
+          unawaited(_ensureRawVcloudUrlResolved());
+        }
         _startupStallTimer = Timer(_startupStallTimeout, () {
           if (_isDisposed || gen != _playGeneration) return;
           final vp = _betterPlayerController?.videoPlayerController;
@@ -1252,6 +1415,68 @@ class PlayerController extends ChangeNotifier {
           );
           return;
         }
+      }
+
+      // Tier 2.5: If an initial direct URL (e.g. < 1h cached Continue Watching
+      // link) died early, re-extract immediately via `streamResolver` / `_activeVcloudUrl`!
+      if (_initialDirectUrl != null &&
+          !_streamResolverFallbackTried &&
+          _streamResolver != null) {
+        _streamResolverFallbackTried = true;
+        _statusDetailMessage = 'Refreshing stream link…';
+        _safeNotify();
+        try {
+          final refreshedUrl = await _streamResolver!();
+          if (!_isDisposed &&
+              refreshedUrl != null &&
+              refreshedUrl.trim().isNotEmpty &&
+              !_failedCandidateUrls.contains(refreshedUrl.trim())) {
+            final resLbl =
+                _selectedResolution.isNotEmpty ? _selectedResolution : '720p';
+            showToast(
+              'Refreshed stream • $resLbl',
+              icon: Icons.refresh_rounded,
+            );
+            _isHandlingFallback = false;
+            await _playSource(
+              ExtractorLink(
+                sourceName: 'VCloud',
+                displayName: resLbl,
+                url: refreshedUrl.trim(),
+                quality: PlaybackQualityHelper.parseHeight(resLbl) ?? 720,
+              ),
+              startPosition: effectiveResume,
+              skipServerExtraction: _isDirectMediaUrl(refreshedUrl),
+            );
+            return;
+          }
+        } catch (e) {
+          debugPrint('[PlayerController] Early direct-link refresh error: $e');
+        }
+      }
+
+      if (_initialDirectUrl != null &&
+          _activeVcloudUrl != null &&
+          _activeVcloudUrl!.isNotEmpty &&
+          !_failedCandidateUrls.contains(_activeVcloudUrl!)) {
+        final vUrl = _activeVcloudUrl!;
+        _failedCandidateUrls.add(vUrl);
+        final resLbl =
+            _selectedResolution.isNotEmpty ? _selectedResolution : '720p';
+        _statusDetailMessage = 'Re-extracting from VCloud…';
+        _safeNotify();
+        _isHandlingFallback = false;
+        await _playSource(
+          ExtractorLink(
+            sourceName: 'VCloud',
+            displayName: resLbl,
+            url: vUrl,
+            quality: PlaybackQualityHelper.parseHeight(resLbl) ?? 720,
+          ),
+          startPosition: effectiveResume,
+          skipServerExtraction: false,
+        );
+        return;
       }
 
       // Mark this resolution tier as exhausted for VCloud resolution map
@@ -1432,6 +1657,9 @@ class PlayerController extends ChangeNotifier {
 
     // Clear failure blacklists for manual user selection
     _failedCandidateUrls.remove(targetUrl);
+    if (SeriesVcloudRepository.isVcloudLink(targetUrl)) {
+      _activeVcloudUrl = targetUrl.trim();
+    }
     final cleanLabel = PlaybackQualityHelper.normalizeQualityLabel(resKey);
     _failedResolutionTiers.remove(cleanLabel.toLowerCase());
     _selectedResolution = cleanLabel;
@@ -2691,6 +2919,7 @@ class PlayerController extends ChangeNotifier {
     _failedCandidateUrls.clear();
     _failedResolutionTiers.clear();
     _hlsAutoFallbackTried = false;
+    _streamResolverFallbackTried = false;
     _extractionCompleted = false;
     _state = PlaybackState.extracting;
     _errorMessage = null;

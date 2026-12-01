@@ -126,6 +126,7 @@ void _onStart(ServiceInstance service) async {
 
   // ── State tracking ──
   final Map<String, HlsDownloaderService> downloaders = {};
+  final Map<String, String> downloadUrls = {}; // id → active videoUrl
   final Map<String, String> downloadTitles = {}; // id → display title
   final Map<String, bool> downloadPausedState = {}; // id → isPaused
   final Map<String, int> downloadProgressPct = {}; // id → last 0..100 pct
@@ -423,6 +424,7 @@ void _onStart(ServiceInstance service) async {
     final String outputMp4Path = data['outputMp4Path'];
     final String title = data['title'];
     final String? fileName = data['fileName'];
+    final bool replaceExisting = data['replaceExisting'] == true;
     final Map<String, String>? headers = data['headers'] != null
         ? Map<String, String>.from(data['headers'])
         : null;
@@ -430,8 +432,18 @@ void _onStart(ServiceInstance service) async {
     debugPrint('🟢 Starting download for "$title" (id=$id)');
 
     if (downloaders.containsKey(id)) {
-      debugPrint('⚠ Download $id already in progress, skipping');
-      return;
+      final sameUrl = downloadUrls[id] == videoUrl;
+      final isCurrentlyPaused = downloadPausedState[id] == true;
+      if (!replaceExisting && sameUrl && !isCurrentlyPaused) {
+        debugPrint('⚠ Download $id already in progress, skipping');
+        return;
+      }
+      debugPrint(
+        '🔄 Replacing existing downloader for $id with refreshed URL (preserving .part progress)',
+      );
+      downloaders[id]?.cancel();
+      downloaders.remove(id);
+      downloadUrls.remove(id);
     }
 
     try {
@@ -442,6 +454,7 @@ void _onStart(ServiceInstance service) async {
 
     final downloader = HlsDownloaderService();
     downloaders[id] = downloader;
+    downloadUrls[id] = videoUrl;
     downloadTitles[id] = title;
     downloadPausedState[id] = false;
     final initialPct = downloadProgressPct[id] ?? 0;
@@ -606,6 +619,7 @@ void _onStart(ServiceInstance service) async {
       });
 
       downloaders.remove(id);
+      downloadUrls.remove(id);
       downloadTitles.remove(id);
       downloadPausedState.remove(id);
       downloadProgressPct.remove(id);
@@ -627,6 +641,7 @@ void _onStart(ServiceInstance service) async {
       service.invoke(_eventError, {'id': id, 'error': cleanError});
 
       downloaders.remove(id);
+      downloadUrls.remove(id);
       downloadTitles.remove(id);
       downloadPausedState.remove(id);
       downloadProgressPct.remove(id);
@@ -646,6 +661,7 @@ void _onStart(ServiceInstance service) async {
       service.invoke(_eventLinkExpired, {'id': id, 'error': error});
 
       downloaders.remove(id);
+      downloadUrls.remove(id);
       downloadTitles.remove(id);
       downloadPausedState.remove(id);
       updateSummaryNotification();
@@ -672,6 +688,7 @@ void _onStart(ServiceInstance service) async {
       service.invoke(_eventError, {'id': id, 'error': cleanError});
       await showFailedNotification(id, title, cleanError);
       downloaders.remove(id);
+      downloadUrls.remove(id);
       downloadTitles.remove(id);
       downloadPausedState.remove(id);
       downloadProgressPct.remove(id);
@@ -774,7 +791,12 @@ void _onStart(ServiceInstance service) async {
   service.on(_commandResume).listen((data) async {
     final id = data?['id']?.toString();
     if (id == null) return;
-    if (downloaders.containsKey(id)) {
+    final incomingUrl = data?['videoUrl']?.toString();
+    final canReuseInMemory = downloaders.containsKey(id) &&
+        (incomingUrl == null ||
+            incomingUrl.isEmpty ||
+            downloadUrls[id] == incomingUrl);
+    if (canReuseInMemory) {
       downloaders[id]?.resume();
       downloadPausedState[id] = false;
 
@@ -786,7 +808,10 @@ void _onStart(ServiceInstance service) async {
         isPaused: false,
       );
       updateSummaryNotification();
-    } else if (data != null && data['videoUrl'] != null) {
+    } else if (data != null && incomingUrl != null && incomingUrl.isNotEmpty) {
+      downloaders[id]?.cancel();
+      downloaders.remove(id);
+      downloadUrls.remove(id);
       await startDownloadInternal(Map<String, dynamic>.from(data));
     }
   });
@@ -817,6 +842,7 @@ void _onStart(ServiceInstance service) async {
     }
     idleShutdownTimer?.cancel();
     idleShutdownTimer = null;
+    downloadUrls.clear();
     downloadTitles.clear();
     downloadPausedState.clear();
     downloadProgressPct.clear();
@@ -936,6 +962,7 @@ class BackgroundDownloadService {
     required String outputMp4Path,
     String? fileName,
     Map<String, String>? headers,
+    bool replaceExisting = false,
   }) async {
     await _ensureServiceRunning();
 
@@ -950,6 +977,7 @@ class BackgroundDownloadService {
       'outputMp4Path': outputMp4Path,
       'fileName': fileName,
       'headers': headers,
+      'replaceExisting': replaceExisting,
     });
   }
 

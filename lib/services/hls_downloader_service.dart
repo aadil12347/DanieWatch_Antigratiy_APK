@@ -1,7 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
-import 'dart:typed_data';
 import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:dio/dio.dart';
 import 'package:dio/io.dart';
@@ -24,6 +23,14 @@ class HlsDownloaderService {
   static const int _maxRetries = 3;
   static const int _maxDirectRetries = 5;
   static const List<int> _retryDelaysMs = [0, 500, 1500];
+
+  /// HTTP status codes indicating an expired CDN/direct token that requires
+  /// fresh VCloud link re-extraction.
+  static bool isExpiredStatusCode(int? statusCode) =>
+      statusCode == 401 ||
+      statusCode == 403 ||
+      statusCode == 404 ||
+      statusCode == 410;
 
   late final Dio _dio;
 
@@ -128,24 +135,31 @@ class HlsDownloaderService {
 
   void _startConnectivityMonitor() {
     _connectivitySub?.cancel();
-    _connectivitySub = Connectivity().onConnectivityChanged.listen((results) {
-      final hasConnection = results.any((r) => r != ConnectivityResult.none);
+    try {
+      _connectivitySub = Connectivity().onConnectivityChanged.listen(
+        (results) {
+          final hasConnection =
+              results.any((r) => r != ConnectivityResult.none);
 
-      if (!hasConnection && !_isNetworkPaused) {
-        debugPrint('Network lost — auto-pausing download');
-        _isNetworkPaused = true;
-        if (_activeDirectToken != null && !_activeDirectToken!.isCancelled) {
-          _activeDirectToken!.cancel('Network lost');
-        }
-      } else if (hasConnection && _isNetworkPaused) {
-        debugPrint('Network restored — auto-resuming');
-        Future.delayed(const Duration(milliseconds: 500), () {
-          if (!_isCancelled) {
-            _isNetworkPaused = false;
+          if (!hasConnection && !_isNetworkPaused) {
+            debugPrint('Network lost — auto-pausing download');
+            _isNetworkPaused = true;
+            if (_activeDirectToken != null &&
+                !_activeDirectToken!.isCancelled) {
+              _activeDirectToken!.cancel('Network lost');
+            }
+          } else if (hasConnection && _isNetworkPaused) {
+            debugPrint('Network restored — auto-resuming');
+            Future.delayed(const Duration(milliseconds: 500), () {
+              if (!_isCancelled) {
+                _isNetworkPaused = false;
+              }
+            });
           }
-        });
-      }
-    });
+        },
+        onError: (_) {},
+      );
+    } catch (_) {}
   }
 
   String _resolveUrl(String baseUrl, String relativeUrl) {
@@ -271,8 +285,7 @@ class HlsDownloaderService {
         debugPrint('Download error: $e');
         debugPrint('StackTrace: $stack');
 
-        if (e is DioException &&
-            (e.response?.statusCode == 403 || e.response?.statusCode == 404)) {
+        if (e is DioException && isExpiredStatusCode(e.response?.statusCode)) {
           debugPrint(
             'Playlist URL expired (HTTP ${e.response?.statusCode}) — signaling re-extraction',
           );
@@ -558,7 +571,7 @@ class HlsDownloaderService {
           '${p.basename(seg.localPath)} attempt ${attempt + 1} failed (HTTP $statusCode): ${e.message}',
         );
 
-        if (statusCode == 403 || statusCode == 404) {
+        if (isExpiredStatusCode(statusCode)) {
           if (_playlistRefreshCount < _maxPlaylistRefreshes) {
             final refreshed = await _refreshPlaylistsShared(segments);
             if (refreshed) {
@@ -1087,7 +1100,7 @@ class HlsDownloaderService {
 
           if (e is DioException) {
             final code = e.response?.statusCode;
-            if (code == 403 || code == 404) {
+            if (isExpiredStatusCode(code)) {
               debugPrint(
                 'Direct download URL expired (HTTP $code) — signaling re-extraction',
               );
@@ -1095,7 +1108,7 @@ class HlsDownloaderService {
               onLinkExpired?.call('Direct download URL expired (HTTP $code)');
               return;
             }
-            if (code == 400 || code == 401 || code == 405 || code == 410) {
+            if (code == 400 || code == 405) {
               rethrow;
             }
           }
