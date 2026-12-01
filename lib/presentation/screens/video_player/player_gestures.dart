@@ -27,6 +27,8 @@ class _PlayerGesturesState extends State<PlayerGestures>
   bool _isHorizontalDrag = false;
   bool _isVerticalDrag = false;
   bool _isLeftSide = false;
+  bool _volumeBoundaryTicked = false;
+  bool _brightnessBoundaryTicked = false;
 
   // ─── Double-tap seek ────────────────────────────────────────────────────
   bool _showLeftSeek = false;
@@ -42,17 +44,19 @@ class _PlayerGesturesState extends State<PlayerGestures>
   Duration _seekPreviewPosition = Duration.zero;
   Duration _seekStartPosition = Duration.zero;
 
-  // ─── Volume/Brightness with ValueNotifiers for lag-free localized indicator updates ───
+  // ─── Volume/Brightness with ValueNotifiers for zero-jank localized updates ───
   double _currentVolume = 0.5;
   double _currentBrightness = 0.5;
   final ValueNotifier<double> _volumeNotifier = ValueNotifier<double>(0.5);
   final ValueNotifier<double> _brightnessNotifier = ValueNotifier<double>(0.5);
   final ValueNotifier<bool> _showVolumeNotifier = ValueNotifier<bool>(false);
-  final ValueNotifier<bool> _showBrightnessNotifier = ValueNotifier<bool>(false);
-  final ValueNotifier<bool> _showSeekPreviewNotifier = ValueNotifier<bool>(false);
-  final ValueNotifier<Duration> _seekPreviewPosNotifier = ValueNotifier<Duration>(Duration.zero);
+  final ValueNotifier<bool> _showBrightnessNotifier =
+      ValueNotifier<bool>(false);
+  final ValueNotifier<bool> _showSeekPreviewNotifier =
+      ValueNotifier<bool>(false);
+  final ValueNotifier<Duration> _seekPreviewPosNotifier =
+      ValueNotifier<Duration>(Duration.zero);
 
-  // Platform channel throttlers (independent for brightness vs volume)
   int _lastBrightnessCallMs = 0;
   int _lastVolumeCallMs = 0;
   double? _pendingBrightness;
@@ -63,13 +67,10 @@ class _PlayerGesturesState extends State<PlayerGestures>
   Timer? _brightnessIndicatorTimer;
   bool _brightnessModified = false;
 
-  // ─── Pinch-to-zoom (YouTube style: Zoomed to fill vs Original) ───────────
+  // ─── Pinch-to-zoom (Zoomed to fill vs Original) ─────────────────────────
   final Map<int, Offset> _pointerPositions = {};
   double? _initialPinchDistance;
   bool _pinchTriggered = false;
-  bool _showPinchToast = false;
-  bool _pinchToastIsFill = false;
-  Timer? _pinchToastTimer;
 
   // ─── Animations ────────────────────────────────────────────────────────
   late AnimationController _leftSeekAnim;
@@ -80,11 +81,17 @@ class _PlayerGesturesState extends State<PlayerGestures>
   void initState() {
     super.initState();
     _leftSeekAnim = AnimationController(
-        vsync: this, duration: const Duration(milliseconds: 400));
+      vsync: this,
+      duration: const Duration(milliseconds: 460),
+    );
     _rightSeekAnim = AnimationController(
-        vsync: this, duration: const Duration(milliseconds: 400));
+      vsync: this,
+      duration: const Duration(milliseconds: 460),
+    );
     _speedPillAnim = AnimationController(
-        vsync: this, duration: const Duration(milliseconds: 200));
+      vsync: this,
+      duration: const Duration(milliseconds: 180),
+    );
     widget.controller.volumeNotifier.addListener(_onSharedVolumeChanged);
     _initVolumeAndBrightness();
   }
@@ -187,7 +194,6 @@ class _PlayerGesturesState extends State<PlayerGestures>
     _showBrightnessNotifier.dispose();
     _showSeekPreviewNotifier.dispose();
     _seekPreviewPosNotifier.dispose();
-    _pinchToastTimer?.cancel();
     _seekResetTimer?.cancel();
     _leftSeekAnim.dispose();
     _rightSeekAnim.dispose();
@@ -201,7 +207,6 @@ class _PlayerGesturesState extends State<PlayerGestures>
 
     return Stack(
       children: [
-        // Video layer + gesture detector wrapped with raw multi-touch listener for pinch
         Listener(
           onPointerDown: _onPointerDown,
           onPointerMove: _onPointerMove,
@@ -227,93 +232,39 @@ class _PlayerGesturesState extends State<PlayerGestures>
           ),
         ),
 
-        // YouTube-style Pinch-to-Zoom Toast Pill (Top Center)
-        if (_showPinchToast)
-          Positioned(
-            top: 40,
-            left: 0,
-            right: 0,
-            child: Center(
-              child: TweenAnimationBuilder<double>(
-                tween: Tween<double>(begin: 0.0, end: 1.0),
-                duration: const Duration(milliseconds: 220),
-                curve: Curves.easeOutCubic,
-                builder: (context, val, child) {
-                  return Opacity(
-                    opacity: val,
-                    child: Transform.scale(
-                      scale: 0.90 + (0.10 * val),
-                      child: child,
-                    ),
-                  );
-                },
-                child: Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-                  decoration: BoxDecoration(
-                    color: const Color(0xE614151F),
-                    borderRadius: BorderRadius.circular(24),
-                    border: Border.all(
-                      color: Colors.white.withValues(alpha: 0.20),
-                      width: 1.0,
-                    ),
-                    boxShadow: const [
-                      BoxShadow(
-                        color: Colors.black87,
-                        blurRadius: 18,
-                        offset: Offset(0, 4),
-                      ),
-                    ],
-                  ),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Icon(
-                        _pinchToastIsFill ? Icons.fullscreen_rounded : Icons.fit_screen_rounded,
-                        color: _pinchToastIsFill ? const Color(0xFFE50914) : Colors.white,
-                        size: 18,
-                      ),
-                      const SizedBox(width: 8),
-                      Text(
-                        _pinchToastIsFill ? 'Zoomed to fill' : 'Original',
-                        style: GoogleFonts.inter(
-                          color: Colors.white,
-                          fontSize: 13,
-                          fontWeight: FontWeight.w700,
-                          letterSpacing: 0.1,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-            ),
-          ),
-
-        // Left double-tap seek ripple
+        // Left double-tap curved seek ripple
         if (_showLeftSeek)
           Positioned(
             left: 0,
             top: 0,
             bottom: 0,
-            width: screenWidth * 0.4,
-            child: _SeekRipple(
-              isForward: false,
-              seconds: _seekSeconds,
-              animation: _leftSeekAnim,
+            width: screenWidth * 0.42,
+            child: IgnorePointer(
+              child: RepaintBoundary(
+                child: _SeekRipple(
+                  isForward: false,
+                  seconds: _seekSeconds,
+                  animation: _leftSeekAnim,
+                ),
+              ),
             ),
           ),
 
-        // Right double-tap seek ripple
+        // Right double-tap curved seek ripple
         if (_showRightSeek)
           Positioned(
             right: 0,
             top: 0,
             bottom: 0,
-            width: screenWidth * 0.4,
-            child: _SeekRipple(
-              isForward: true,
-              seconds: _seekSeconds,
-              animation: _rightSeekAnim,
+            width: screenWidth * 0.42,
+            child: IgnorePointer(
+              child: RepaintBoundary(
+                child: _SeekRipple(
+                  isForward: true,
+                  seconds: _seekSeconds,
+                  animation: _rightSeekAnim,
+                ),
+              ),
             ),
           ),
 
@@ -337,7 +288,7 @@ class _PlayerGesturesState extends State<PlayerGestures>
                       color: const Color(0xF012141E),
                       borderRadius: BorderRadius.circular(999),
                       border: Border.all(
-                        color: Colors.white.withValues(alpha: 0.20),
+                        color: Colors.white.withValues(alpha: 0.22),
                         width: 1,
                       ),
                       boxShadow: const [
@@ -384,67 +335,109 @@ class _PlayerGesturesState extends State<PlayerGestures>
               valueListenable: _seekPreviewPosNotifier,
               builder: (context, pos, _) {
                 return Center(
-                  child: _buildSwipeSeekOverlay(pos),
+                  child: IgnorePointer(
+                    child: RepaintBoundary(
+                      child: _buildSwipeSeekOverlay(pos),
+                    ),
+                  ),
                 );
               },
             );
           },
         ),
 
-        // Volume indicator (LEFT side — opposite to right-side drag gesture so hand never blocks it)
-        ValueListenableBuilder<bool>(
-          valueListenable: _showVolumeNotifier,
-          builder: (context, show, _) {
-            if (!show) return const SizedBox.shrink();
-            return Positioned(
-              left: 28,
-              top: 0,
-              bottom: 0,
-              child: Center(
-                child: ValueListenableBuilder<double>(
-                  valueListenable: _volumeNotifier,
-                  builder: (context, vol, _) {
-                    return _VerticalIndicator(
-                      value: vol,
-                      icon: vol > 0.5
-                          ? Icons.volume_up_rounded
-                          : (vol > 0 ? Icons.volume_down_rounded : Icons.volume_mute_rounded),
-                      label: '${(vol * 100).toInt()}%',
-                      title: 'Volume',
-                    );
-                  },
-                ),
+        // Volume HUD Pill (LEFT side — opposite to right-hand swipe)
+        Positioned(
+          left: 28,
+          top: 0,
+          bottom: 0,
+          child: Center(
+            child: IgnorePointer(
+              child: ValueListenableBuilder<bool>(
+                valueListenable: _showVolumeNotifier,
+                builder: (context, show, _) {
+                  return AnimatedSwitcher(
+                    duration: const Duration(milliseconds: 170),
+                    switchInCurve: Curves.easeOutCubic,
+                    switchOutCurve: Curves.easeInCubic,
+                    transitionBuilder: (child, anim) => FadeTransition(
+                      opacity: anim,
+                      child: ScaleTransition(
+                        scale: Tween<double>(begin: 0.92, end: 1.0)
+                            .animate(anim),
+                        child: child,
+                      ),
+                    ),
+                    child: !show
+                        ? const SizedBox.shrink()
+                        : ValueListenableBuilder<double>(
+                            key: const ValueKey('vol-hud'),
+                            valueListenable: _volumeNotifier,
+                            builder: (context, vol, _) {
+                              return _VerticalIndicator(
+                                value: vol,
+                                icon: vol > 0.5
+                                    ? Icons.volume_up_rounded
+                                    : (vol > 0.01
+                                        ? Icons.volume_down_rounded
+                                        : Icons.volume_off_rounded),
+                                label: '${(vol * 100).round()}%',
+                                caption: 'VOL',
+                              );
+                            },
+                          ),
+                  );
+                },
               ),
-            );
-          },
+            ),
+          ),
         ),
 
-        // Brightness indicator (RIGHT side — opposite to left-side drag gesture so hand never blocks it)
-        ValueListenableBuilder<bool>(
-          valueListenable: _showBrightnessNotifier,
-          builder: (context, show, _) {
-            if (!show) return const SizedBox.shrink();
-            return Positioned(
-              right: 28,
-              top: 0,
-              bottom: 0,
-              child: Center(
-                child: ValueListenableBuilder<double>(
-                  valueListenable: _brightnessNotifier,
-                  builder: (context, bri, _) {
-                    return _VerticalIndicator(
-                      value: bri,
-                      icon: bri > 0.6
-                          ? Icons.brightness_7_rounded
-                          : (bri > 0.3 ? Icons.brightness_6_rounded : Icons.brightness_5_rounded),
-                      label: '${(bri * 100).toInt()}%',
-                      title: 'Brightness',
-                    );
-                  },
-                ),
+        // Brightness HUD Pill (RIGHT side — opposite to left-hand swipe)
+        Positioned(
+          right: 28,
+          top: 0,
+          bottom: 0,
+          child: Center(
+            child: IgnorePointer(
+              child: ValueListenableBuilder<bool>(
+                valueListenable: _showBrightnessNotifier,
+                builder: (context, show, _) {
+                  return AnimatedSwitcher(
+                    duration: const Duration(milliseconds: 170),
+                    switchInCurve: Curves.easeOutCubic,
+                    switchOutCurve: Curves.easeInCubic,
+                    transitionBuilder: (child, anim) => FadeTransition(
+                      opacity: anim,
+                      child: ScaleTransition(
+                        scale: Tween<double>(begin: 0.92, end: 1.0)
+                            .animate(anim),
+                        child: child,
+                      ),
+                    ),
+                    child: !show
+                        ? const SizedBox.shrink()
+                        : ValueListenableBuilder<double>(
+                            key: const ValueKey('bri-hud'),
+                            valueListenable: _brightnessNotifier,
+                            builder: (context, bri, _) {
+                              return _VerticalIndicator(
+                                value: bri,
+                                icon: bri > 0.65
+                                    ? Icons.brightness_high_rounded
+                                    : (bri > 0.3
+                                        ? Icons.brightness_medium_rounded
+                                        : Icons.brightness_low_rounded),
+                                label: '${(bri * 100).round()}%',
+                                caption: 'BRI',
+                              );
+                            },
+                          ),
+                  );
+                },
               ),
-            );
-          },
+            ),
+          ),
         ),
       ],
     );
@@ -461,12 +454,15 @@ class _PlayerGesturesState extends State<PlayerGestures>
         : 0.0;
 
     return Container(
-      constraints: const BoxConstraints(minWidth: 176),
+      constraints: const BoxConstraints(minWidth: 184),
       padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 14),
       decoration: BoxDecoration(
         color: const Color(0xF212141E),
         borderRadius: BorderRadius.circular(18),
-        border: Border.all(color: Colors.white.withValues(alpha: 0.16), width: 1),
+        border: Border.all(
+          color: Colors.white.withValues(alpha: 0.16),
+          width: 1,
+        ),
         boxShadow: const [
           BoxShadow(
             color: Colors.black87,
@@ -481,10 +477,10 @@ class _PlayerGesturesState extends State<PlayerGestures>
           Container(
             padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
             decoration: BoxDecoration(
-              color: AppColors.primary.withValues(alpha: 0.20),
+              color: AppColors.primary.withValues(alpha: 0.22),
               borderRadius: BorderRadius.circular(999),
               border: Border.all(
-                color: AppColors.primaryOnGlass.withValues(alpha: 0.35),
+                color: AppColors.primaryOnGlass.withValues(alpha: 0.38),
               ),
             ),
             child: Row(
@@ -539,7 +535,7 @@ class _PlayerGesturesState extends State<PlayerGestures>
           ),
           const SizedBox(height: 10),
           SizedBox(
-            width: 148,
+            width: 152,
             height: 3.5,
             child: ClipRRect(
               borderRadius: BorderRadius.circular(999),
@@ -564,10 +560,14 @@ class _PlayerGesturesState extends State<PlayerGestures>
       widget.controller.showControls();
       return;
     }
+    if (widget.controller.isAmbientPauseVisible) {
+      widget.controller.dismissAmbientPauseToControls();
+      return;
+    }
     widget.controller.toggleControls();
   }
 
-  // ─── Pinch-to-zoom Pointer Handlers (YouTube style) ──────────────────────
+  // ─── Pinch-to-zoom Pointer Handlers ─────────────────────────────────────
 
   void _onPointerDown(PointerDownEvent event) {
     _pointerPositions[event.pointer] = event.position;
@@ -575,7 +575,6 @@ class _PlayerGesturesState extends State<PlayerGestures>
       final pts = _pointerPositions.values.toList();
       _initialPinchDistance = (pts[0] - pts[1]).distance;
       _pinchTriggered = false;
-      // Abort any ongoing vertical / horizontal drag so it doesn't conflict with pinch
       if (_isVerticalDrag) {
         _isVerticalDrag = false;
         _showVolumeNotifier.value = false;
@@ -599,11 +598,9 @@ class _PlayerGesturesState extends State<PlayerGestures>
 
       if (!_pinchTriggered) {
         if (scale >= 1.15) {
-          // Pinch Zoom Out / Spread fingers -> Zoomed to fill (BoxFit.cover)
           _pinchTriggered = true;
           _triggerPinch(fill: true);
         } else if (scale <= 0.85) {
-          // Pinch Zoom In / Contract fingers -> Original / Fit screen (BoxFit.contain)
           _pinchTriggered = true;
           _triggerPinch(fill: false);
         }
@@ -629,40 +626,23 @@ class _PlayerGesturesState extends State<PlayerGestures>
 
   void _triggerPinch({required bool fill}) {
     if (widget.controller.isLocked) return;
-
-    // Subtle crisp tactile vibration on pinch zoom in and out
     HapticFeedback.lightImpact();
-
+    widget.controller.onUserInteraction();
     final targetMode = fill ? VideoResizeMode.fill : VideoResizeMode.fit;
-    widget.controller.setResizeMode(targetMode);
+    widget.controller.setResizeMode(targetMode, showHudToast: true);
     widget.controller.hideControls();
-
-    _pinchToastTimer?.cancel();
-    setState(() {
-      _pinchToastIsFill = fill;
-      _showPinchToast = true;
-    });
-
-    _pinchToastTimer = Timer(const Duration(milliseconds: 1500), () {
-      if (mounted) {
-        setState(() => _showPinchToast = false);
-      }
-    });
   }
 
   // ─── Double-tap seek ────────────────────────────────────────────────────
 
   void _onDoubleTapDown(TapDownDetails details, BuildContext context) {
     if (widget.controller.isLocked || _pointerPositions.length >= 2) return;
-
-    // Suppress double-tap seek if user is actively tapping control buttons (within 700ms)
     if (widget.controller.isActivelyTappingControls) return;
 
     final screenWidth = MediaQuery.of(context).size.width;
     final tapX = details.globalPosition.dx;
 
-    // Center Deadzone: Never activate double-tap seek in the center 35% to 65% of the screen.
-    // This protects the center controls (Skip Backward, Play/Pause, Skip Forward) and the space between them.
+    // Center Deadzone (35%–65%) protects transport buttons
     if (tapX >= screenWidth * 0.35 && tapX <= screenWidth * 0.65) {
       return;
     }
@@ -671,9 +651,9 @@ class _PlayerGesturesState extends State<PlayerGestures>
     final isRight = tapX > screenWidth * 0.65;
     if (!isLeft && !isRight) return;
 
+    widget.controller.onUserInteraction();
     HapticFeedback.lightImpact();
 
-    // YouTube-style cumulative timer: adds 10s on each consecutive tap
     if (_seekResetTimer != null &&
         _seekResetTimer!.isActive &&
         ((isLeft && _showLeftSeek) || (!isLeft && _showRightSeek))) {
@@ -699,7 +679,7 @@ class _PlayerGesturesState extends State<PlayerGestures>
     }
 
     _seekResetTimer?.cancel();
-    _seekResetTimer = Timer(const Duration(milliseconds: 750), () {
+    _seekResetTimer = Timer(const Duration(milliseconds: 780), () {
       if (mounted) {
         setState(() {
           _showLeftSeek = false;
@@ -714,6 +694,8 @@ class _PlayerGesturesState extends State<PlayerGestures>
 
   void _onLongPressStart(LongPressStartDetails details) {
     if (widget.controller.isLocked || _pointerPositions.length >= 2) return;
+    widget.controller.onUserInteraction();
+    HapticFeedback.selectionClick();
     _savedSpeed = widget.controller.playbackSpeed;
     widget.controller.setPlaybackSpeed(2.0);
     setState(() => _isLongPressing = true);
@@ -747,39 +729,53 @@ class _PlayerGesturesState extends State<PlayerGestures>
     final dx = details.globalPosition.dx;
 
     if (dx < screenWidth * 0.30) {
+      widget.controller.onUserInteraction();
       _isLeftSide = true;
       _isVerticalDrag = true;
+      _brightnessBoundaryTicked = false;
       _brightnessIndicatorTimer?.cancel();
       _showBrightnessNotifier.value = true;
     } else if (dx > screenWidth * 0.70) {
+      widget.controller.onUserInteraction();
       _isLeftSide = false;
       _isVerticalDrag = true;
+      _volumeBoundaryTicked = false;
       _volumeIndicatorTimer?.cancel();
       _showVolumeNotifier.value = true;
     } else {
-      // Middle 40% of the screen (30% to 70% width) is a dead zone:
-      // Vertical swipes here do nothing so the user can easily pull down notification shade
-      // or swipe up for system home/PiP gestures without accidental adjustments.
       _isVerticalDrag = false;
     }
   }
 
   void _onVerticalDragUpdate(DragUpdateDetails details) {
-    if (!_isVerticalDrag || widget.controller.isLocked || _pointerPositions.length >= 2) return;
+    if (!_isVerticalDrag ||
+        widget.controller.isLocked ||
+        _pointerPositions.length >= 2) {
+      return;
+    }
 
     final screenHeight = MediaQuery.of(context).size.height;
     final delta = -details.delta.dy / (screenHeight * 0.55);
 
     if (_isLeftSide) {
       _currentBrightness = (_currentBrightness + delta).clamp(0.0, 1.0);
+      final atEdge = _currentBrightness <= 0.001 || _currentBrightness >= 0.999;
+      if (atEdge && !_brightnessBoundaryTicked) {
+        HapticFeedback.selectionClick();
+      }
+      _brightnessBoundaryTicked = atEdge;
       _brightnessNotifier.value = _currentBrightness;
       _throttledSetBrightness(_currentBrightness);
     } else {
       _currentVolume = (_currentVolume + delta).clamp(0.0, 1.0);
+      final atEdge = _currentVolume <= 0.001 || _currentVolume >= 0.999;
+      if (atEdge && !_volumeBoundaryTicked) {
+        HapticFeedback.selectionClick();
+      }
+      _volumeBoundaryTicked = atEdge;
       _volumeNotifier.value = _currentVolume;
       _throttledSetVolume(_currentVolume);
     }
-    // Zero setState here! ValueNotifier updates indicators smoothly without outer overlay rebuilds
   }
 
   void _onVerticalDragEnd(DragEndDetails details) {
@@ -795,10 +791,10 @@ class _PlayerGesturesState extends State<PlayerGestures>
     _isVerticalDrag = false;
     _volumeIndicatorTimer?.cancel();
     _brightnessIndicatorTimer?.cancel();
-    _volumeIndicatorTimer = Timer(const Duration(milliseconds: 600), () {
+    _volumeIndicatorTimer = Timer(const Duration(milliseconds: 650), () {
       if (mounted) _showVolumeNotifier.value = false;
     });
-    _brightnessIndicatorTimer = Timer(const Duration(milliseconds: 600), () {
+    _brightnessIndicatorTimer = Timer(const Duration(milliseconds: 650), () {
       if (mounted) _showBrightnessNotifier.value = false;
     });
   }
@@ -807,6 +803,7 @@ class _PlayerGesturesState extends State<PlayerGestures>
 
   void _onHorizontalDragStart(DragStartDetails details) {
     if (widget.controller.isLocked || _pointerPositions.length >= 2) return;
+    widget.controller.onUserInteraction();
     _isHorizontalDrag = true;
     _seekStartPosition = widget.controller.position;
     _seekPreviewPosition = widget.controller.position;
@@ -815,17 +812,25 @@ class _PlayerGesturesState extends State<PlayerGestures>
   }
 
   void _onHorizontalDragUpdate(DragUpdateDetails details) {
-    if (!_isHorizontalDrag || widget.controller.isLocked || _pointerPositions.length >= 2) return;
+    if (!_isHorizontalDrag ||
+        widget.controller.isLocked ||
+        _pointerPositions.length >= 2) {
+      return;
+    }
 
     final screenWidth = MediaQuery.of(context).size.width;
     final delta = details.delta.dx / screenWidth;
     final totalMs = widget.controller.duration.inMilliseconds;
-    // Scrub factor
-    final seekDeltaMs = (delta * (totalMs > 0 ? totalMs : 60000) * 0.20).toInt();
+    final seekDeltaMs =
+        (delta * (totalMs > 0 ? totalMs : 60000) * 0.20).toInt();
 
-    _seekPreviewPosition = (_seekPreviewPosition + Duration(milliseconds: seekDeltaMs));
-    if (_seekPreviewPosition < Duration.zero) _seekPreviewPosition = Duration.zero;
-    if (_seekPreviewPosition > widget.controller.duration && widget.controller.duration > Duration.zero) {
+    _seekPreviewPosition =
+        _seekPreviewPosition + Duration(milliseconds: seekDeltaMs);
+    if (_seekPreviewPosition < Duration.zero) {
+      _seekPreviewPosition = Duration.zero;
+    }
+    if (_seekPreviewPosition > widget.controller.duration &&
+        widget.controller.duration > Duration.zero) {
       _seekPreviewPosition = widget.controller.duration;
     }
     _seekPreviewPosNotifier.value = _seekPreviewPosition;
@@ -855,7 +860,7 @@ class _PlayerGesturesState extends State<PlayerGestures>
   }
 }
 
-// ─── Seek Ripple Widget ────────────────────────────────────────────────────
+// ─── Curved Cinema Seek Ripple Widget ──────────────────────────────────────
 
 class _SeekRipple extends StatelessWidget {
   final bool isForward;
@@ -870,147 +875,247 @@ class _SeekRipple extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return FadeTransition(
-      opacity: Tween<double>(begin: 0.90, end: 0.0).animate(
-        CurvedAnimation(parent: animation, curve: Curves.easeOutCubic),
-      ),
-      child: Container(
-        decoration: BoxDecoration(
-          gradient: RadialGradient(
-            center: isForward
-                ? const Alignment(0.65, 0.0)
-                : const Alignment(-0.65, 0.0),
-            radius: 0.95,
-            colors: [
-              Colors.white.withValues(alpha: 0.16),
-              AppColors.primary.withValues(alpha: 0.10),
-              Colors.transparent,
-            ],
-            stops: const [0.0, 0.45, 1.0],
-          ),
-        ),
-        child: Column(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            Container(
-              width: 52,
-              height: 52,
+    return AnimatedBuilder(
+      animation: animation,
+      builder: (context, _) {
+        final t = animation.value;
+        final fade = (1.0 - Curves.easeInCubic.transform(t)).clamp(0.0, 1.0);
+        final chevronSlide = (isForward ? 1.0 : -1.0) * (t * 14.0);
+
+        return Opacity(
+          opacity: fade,
+          child: ClipPath(
+            clipper: _EdgeArcClipper(isRight: isForward),
+            child: Container(
               decoration: BoxDecoration(
-                color: const Color(0xCC12141E),
-                shape: BoxShape.circle,
-                border: Border.all(color: Colors.white.withValues(alpha: 0.22)),
+                gradient: RadialGradient(
+                  center: isForward
+                      ? const Alignment(0.75, 0.0)
+                      : const Alignment(-0.75, 0.0),
+                  radius: 0.92,
+                  colors: [
+                    Colors.white.withValues(alpha: 0.20),
+                    AppColors.primary.withValues(alpha: 0.14),
+                    Colors.black.withValues(alpha: 0.06),
+                  ],
+                  stops: const [0.0, 0.55, 1.0],
+                ),
               ),
-              child: Icon(
-                isForward
-                    ? Icons.fast_forward_rounded
-                    : Icons.fast_rewind_rounded,
-                color: Colors.white,
-                size: 28,
-              ),
-            ),
-            const SizedBox(height: 8),
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
-              decoration: BoxDecoration(
-                color: const Color(0xCC12141E),
-                borderRadius: BorderRadius.circular(999),
-                border: Border.all(color: Colors.white.withValues(alpha: 0.16)),
-              ),
-              child: Text(
-                '${isForward ? '+' : '-'}${seconds}s',
-                style: GoogleFonts.inter(
-                  color: Colors.white,
-                  fontSize: 13,
-                  fontWeight: FontWeight.w700,
-                  fontFeatures: AppTheme.tabularNums,
+              child: Center(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Transform.translate(
+                      offset: Offset(chevronSlide, 0),
+                      child: Container(
+                        width: 54,
+                        height: 54,
+                        decoration: BoxDecoration(
+                          color: const Color(0xD912141E),
+                          shape: BoxShape.circle,
+                          border: Border.all(
+                            color: Colors.white.withValues(alpha: 0.24),
+                          ),
+                          boxShadow: const [
+                            BoxShadow(
+                              color: Colors.black54,
+                              blurRadius: 12,
+                              offset: Offset(0, 4),
+                            ),
+                          ],
+                        ),
+                        child: Icon(
+                          isForward
+                              ? Icons.double_arrow_rounded
+                              : Icons.keyboard_double_arrow_left_rounded,
+                          color: Colors.white,
+                          size: 28,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 4,
+                      ),
+                      decoration: BoxDecoration(
+                        color: const Color(0xE612141E),
+                        borderRadius: BorderRadius.circular(999),
+                        border: Border.all(
+                          color: AppColors.primaryOnGlass
+                              .withValues(alpha: 0.40),
+                        ),
+                      ),
+                      child: Text(
+                        '${isForward ? '+' : '-'}${seconds}s',
+                        style: GoogleFonts.inter(
+                          color: Colors.white,
+                          fontSize: 13,
+                          fontWeight: FontWeight.w800,
+                          fontFeatures: AppTheme.tabularNums,
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
               ),
             ),
-          ],
-        ),
-      ),
+          ),
+        );
+      },
     );
   }
 }
 
-// ─── Vertical Volume/Brightness Indicator ──────────────────────────────────
+class _EdgeArcClipper extends CustomClipper<Path> {
+  final bool isRight;
+
+  const _EdgeArcClipper({required this.isRight});
+
+  @override
+  Path getClip(Size size) {
+    final path = Path();
+    if (isRight) {
+      path.moveTo(size.width, 0);
+      path.lineTo(size.width * 0.28, 0);
+      path.quadraticBezierTo(
+        -size.width * 0.16,
+        size.height * 0.5,
+        size.width * 0.28,
+        size.height,
+      );
+      path.lineTo(size.width, size.height);
+      path.close();
+    } else {
+      path.moveTo(0, 0);
+      path.lineTo(size.width * 0.72, 0);
+      path.quadraticBezierTo(
+        size.width * 1.16,
+        size.height * 0.5,
+        size.width * 0.72,
+        size.height,
+      );
+      path.lineTo(0, size.height);
+      path.close();
+    }
+    return path;
+  }
+
+  @override
+  bool shouldReclip(_EdgeArcClipper oldClipper) =>
+      oldClipper.isRight != isRight;
+}
+
+// ─── Vertical Volume/Brightness HUD Pill ───────────────────────────────────
 
 class _VerticalIndicator extends StatelessWidget {
   final double value;
   final IconData icon;
   final String label;
-  final String title;
+  final String caption;
 
   const _VerticalIndicator({
     required this.value,
     required this.icon,
     required this.label,
-    required this.title,
+    required this.caption,
   });
 
   @override
   Widget build(BuildContext context) {
     final clampedValue = value.clamp(0.0, 1.0);
 
-    return Container(
-      width: 44,
-      height: 176,
-      padding: const EdgeInsets.symmetric(vertical: 13),
-      decoration: BoxDecoration(
-        color: const Color(0xF012141E),
-        borderRadius: BorderRadius.circular(999),
-        border: Border.all(color: Colors.white.withValues(alpha: 0.16), width: 1),
-        boxShadow: [
-          BoxShadow(
-            color: Colors.black.withValues(alpha: 0.55),
-            blurRadius: 18,
-            offset: const Offset(0, 6),
+    return RepaintBoundary(
+      child: Container(
+        width: 48,
+        height: 184,
+        padding: const EdgeInsets.symmetric(vertical: 12),
+        decoration: BoxDecoration(
+          color: const Color(0xF212141E),
+          borderRadius: BorderRadius.circular(999),
+          border: Border.all(
+            color: Colors.white.withValues(alpha: 0.18),
+            width: 1,
           ),
-        ],
-      ),
-      child: Column(
-        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-        children: [
-          Icon(icon, color: Colors.white, size: 19),
-          Expanded(
-            child: Padding(
-              padding: const EdgeInsets.symmetric(vertical: 11),
-              child: Container(
-                width: 5,
-                decoration: BoxDecoration(
-                  color: Colors.white.withValues(alpha: 0.16),
-                  borderRadius: BorderRadius.circular(999),
-                ),
-                alignment: Alignment.bottomCenter,
-                child: FractionallySizedBox(
-                  heightFactor: clampedValue,
-                  child: Container(
-                    decoration: BoxDecoration(
-                      gradient: const LinearGradient(
-                        begin: Alignment.bottomCenter,
-                        end: Alignment.topCenter,
-                        colors: [
-                          AppColors.primary,
-                          Color(0xFFFF4D5A),
+          boxShadow: [
+            BoxShadow(
+              color: Colors.black.withValues(alpha: 0.60),
+              blurRadius: 20,
+              offset: const Offset(0, 6),
+            ),
+          ],
+        ),
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          children: [
+            Icon(
+              icon,
+              color: clampedValue <= 0.01
+                  ? Colors.white.withValues(alpha: 0.55)
+                  : Colors.white,
+              size: 19,
+            ),
+            Expanded(
+              child: Padding(
+                padding: const EdgeInsets.symmetric(vertical: 10),
+                child: Container(
+                  width: 6,
+                  decoration: BoxDecoration(
+                    color: Colors.white.withValues(alpha: 0.14),
+                    borderRadius: BorderRadius.circular(999),
+                  ),
+                  alignment: Alignment.bottomCenter,
+                  child: FractionallySizedBox(
+                    heightFactor: clampedValue,
+                    child: Container(
+                      decoration: BoxDecoration(
+                        gradient: const LinearGradient(
+                          begin: Alignment.bottomCenter,
+                          end: Alignment.topCenter,
+                          colors: [
+                            AppColors.primary,
+                            Color(0xFFFF4D5A),
+                          ],
+                        ),
+                        borderRadius: BorderRadius.circular(999),
+                        boxShadow: [
+                          BoxShadow(
+                            color: AppColors.primary.withValues(alpha: 0.45),
+                            blurRadius: 6,
+                          ),
                         ],
                       ),
-                      borderRadius: BorderRadius.circular(999),
                     ),
                   ),
                 ),
               ),
             ),
-          ),
-          Text(
-            label,
-            style: GoogleFonts.inter(
-              color: Colors.white,
-              fontSize: 10.5,
-              fontWeight: FontWeight.w700,
-              fontFeatures: AppTheme.tabularNums,
+            Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  label,
+                  style: GoogleFonts.inter(
+                    color: Colors.white,
+                    fontSize: 10.5,
+                    fontWeight: FontWeight.w800,
+                    fontFeatures: AppTheme.tabularNums,
+                  ),
+                ),
+                Text(
+                  caption,
+                  style: GoogleFonts.inter(
+                    color: Colors.white.withValues(alpha: 0.45),
+                    fontSize: 8,
+                    fontWeight: FontWeight.w700,
+                    letterSpacing: 0.6,
+                  ),
+                ),
+              ],
             ),
-          ),
-        ],
+          ],
+        ),
       ),
     );
   }

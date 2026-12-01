@@ -1,10 +1,7 @@
 library;
 
-/// Player controller — manages BetterPlayer lifecycle and state.
-///
-/// Replaces the extraction and playback state management that was
-/// embedded in the old 5000+ line video_player_screen.dart.
-/// Uses BetterPlayer (ExoPlayer wrapper) for all playback — no WebView.
+/// Player controller — manages BetterPlayer lifecycle, default watch quality,
+/// resilient multi-tier quality/server fallback, and ambient pause state.
 
 import 'dart:async';
 import 'dart:io';
@@ -17,8 +14,10 @@ import 'package:wakelock_plus/wakelock_plus.dart';
 import '../../../pip/pip_controller.dart';
 import '../../../services/extraction/models.dart';
 import '../../../services/extraction/provider_registry.dart';
+import '../../../services/peachify_extractor.dart';
 import '../../../services/vcloud_extractor.dart';
 import '../../../services/extraction/site_post_extractor.dart';
+import '../../providers/playback_settings_provider.dart';
 
 /// Playback state for the UI to observe.
 enum PlaybackState {
@@ -38,11 +37,33 @@ enum VideoResizeMode {
   zoom,
 }
 
+/// Lightweight toast message surfaced inside the video player HUD.
+@immutable
+class PlayerToastMessage {
+  final int id;
+  final String message;
+  final IconData icon;
+  final bool isWarning;
+
+  const PlayerToastMessage({
+    required this.id,
+    required this.message,
+    required this.icon,
+    this.isWarning = false,
+  });
+}
+
 class PlayerController extends ChangeNotifier {
+  /// Inactivity timeout while paused before transitioning into Ambient Pause Info View.
+  static const Duration ambientPauseInactivityDelay =
+      Duration(milliseconds: 3300);
+
+  /// Startup stall timeout before first frame on network streams before triggering fallback.
+  static const Duration _startupStallTimeout = Duration(seconds: 12);
+
   // ─── Lifecycle Guard ───────────────────────────────────────────────────
   bool _isDisposed = false;
 
-  /// Safe notifyListeners — no-op if disposed.
   void _safeNotify() {
     if (!_isDisposed) notifyListeners();
   }
@@ -58,7 +79,41 @@ class PlayerController extends ChangeNotifier {
   String? _errorMessage;
   String? get errorMessage => _errorMessage;
 
-  // ─── Sources ───────────────────────────────────────────────────────────
+  String? _statusDetailMessage;
+  String? get statusDetailMessage => _statusDetailMessage;
+
+  bool _hasFirstFrameInitialized = false;
+  bool get hasFirstFrameInitialized => _hasFirstFrameInitialized;
+
+  // ─── HUD Toast Notifier ────────────────────────────────────────────────
+  final ValueNotifier<PlayerToastMessage?> toastNotifier =
+      ValueNotifier<PlayerToastMessage?>(null);
+  Timer? _toastTimer;
+  int _toastCounter = 0;
+
+  void showToast(
+    String message, {
+    IconData icon = Icons.high_quality_rounded,
+    bool isWarning = false,
+    Duration duration = const Duration(milliseconds: 2600),
+  }) {
+    if (_isDisposed) return;
+    _toastTimer?.cancel();
+    final id = ++_toastCounter;
+    toastNotifier.value = PlayerToastMessage(
+      id: id,
+      message: message,
+      icon: icon,
+      isWarning: isWarning,
+    );
+    _toastTimer = Timer(duration, () {
+      if (!_isDisposed && toastNotifier.value?.id == id) {
+        toastNotifier.value = null;
+      }
+    });
+  }
+
+  // ─── Sources & Fallback Tracking ───────────────────────────────────────
   final List<ExtractorLink> _sources = [];
   List<ExtractorLink> get sources => List.unmodifiable(_sources);
 
@@ -69,12 +124,23 @@ class PlayerController extends ChangeNotifier {
   Map<String, ProviderStatus> get providerStatuses =>
       Map.unmodifiable(_providerStatuses);
 
+  final Set<String> _failedCandidateUrls = {};
+  final Set<String> _failedResolutionTiers = {};
+  bool _isHandlingFallback = false;
+  bool _hlsAutoFallbackTried = false;
+  bool _extractionRunning = false;
+  bool _extractionCompleted = false;
+  Completer<void>? _extractionCompleter;
+
   // ─── Playback Info ─────────────────────────────────────────────────────
   Duration _position = Duration.zero;
   Duration get position => _position;
   Duration? _targetSeekPosition;
   Duration? _targetRelativeSeekPosition;
   DateTime? _lastRelativeSeekTime;
+
+  bool _hasUserManuallySeeked = false;
+  bool get hasUserManuallySeeked => _hasUserManuallySeeked;
 
   Duration _duration = Duration.zero;
   Duration get duration => _duration;
@@ -125,13 +191,16 @@ class PlayerController extends ChangeNotifier {
   bool _controlsVisible = true;
   bool get controlsVisible => _controlsVisible;
 
+  bool _isAmbientPauseVisible = false;
+  bool get isAmbientPauseVisible => _isAmbientPauseVisible;
+
   bool _isLocked = false;
   bool get isLocked => _isLocked;
 
   bool _isInPip = false;
   bool get isInPip => _isInPip;
 
-  // ─── Audio/Subtitle Tracks ─────────────────────────────────────────────
+  // ─── Audio / Subtitle / HLS Variant Tracks ─────────────────────────────
   List<BetterPlayerAsmsAudioTrack> _audioTracks = [];
   List<BetterPlayerAsmsAudioTrack> get audioTracks => _audioTracks;
   BetterPlayerAsmsAudioTrack? _currentAudioTrack;
@@ -140,7 +209,15 @@ class PlayerController extends ChangeNotifier {
   List<BetterPlayerSubtitlesSource> _subtitleSources = [];
   List<BetterPlayerSubtitlesSource> get subtitleSources => _subtitleSources;
   BetterPlayerSubtitlesSource? _currentSubtitleSource;
-  BetterPlayerSubtitlesSource? get currentSubtitleSource => _currentSubtitleSource;
+  BetterPlayerSubtitlesSource? get currentSubtitleSource =>
+      _currentSubtitleSource;
+
+  List<BetterPlayerAsmsTrack> _hlsTracks = [];
+  List<BetterPlayerAsmsTrack> get hlsTracks => List.unmodifiable(_hlsTracks);
+  BetterPlayerAsmsTrack? _currentHlsTrack;
+  BetterPlayerAsmsTrack? get currentHlsTrack => _currentHlsTrack;
+  bool _userManuallyPickedQuality = false;
+  bool _appliedPreferredHlsTrackForSource = false;
 
   List<String> _currentCues = [];
   List<String> get currentCues => _currentCues;
@@ -148,7 +225,10 @@ class PlayerController extends ChangeNotifier {
   bool _subtitlesExplicitlyDisabled = true;
   bool get subtitlesExplicitlyDisabled => _subtitlesExplicitlyDisabled;
 
-  // ─── Available Resolutions & Servers ────────────────────────────────────
+  // ─── Preferred & Available Resolutions / Servers ────────────────────────
+  DefaultWatchQuality _preferredWatchQuality = DefaultWatchQuality.p720;
+  DefaultWatchQuality get preferredWatchQuality => _preferredWatchQuality;
+
   final Map<String, String> _availableResolutions = {};
   Map<String, String> get availableResolutions => _availableResolutions;
 
@@ -177,10 +257,15 @@ class PlayerController extends ChangeNotifier {
   Future<String?> Function()? _streamResolver;
   Map<String, String>? _initialResolutionMap;
   Future<Map<String, String>> Function()? _resolutionMapResolver;
+  Future<Map<String, String>>? _inFlightResolutionMapFuture;
+  Map<String, PeachifyStream>? _extractedStreams;
 
   // ─── Timers ────────────────────────────────────────────────────────────
   Timer? _controlsTimer;
+  Timer? _ambientPauseTimer;
   Timer? _positionTimer;
+  Timer? _startupStallTimer;
+  Timer? _hlsTrackSyncTimer;
 
   // ─── Episode Navigation ────────────────────────────────────────────────
   int? get season => _season;
@@ -192,18 +277,20 @@ class PlayerController extends ChangeNotifier {
   List<int> get seasonNumbers => _seasonNumbers;
   int _totalEpisodes = 0;
   int get totalEpisodes => _totalEpisodes;
-  bool get hasNextEpisode => isTvShow && _episode != null && _episode! < _totalEpisodes;
-  bool get hasPreviousEpisode => isTvShow && _episode != null && _episode! > 1;
+  bool get hasNextEpisode =>
+      isTvShow && _episode != null && _episode! < _totalEpisodes;
+  bool get hasPreviousEpisode =>
+      isTvShow && _episode != null && _episode! > 1;
 
   // ─── Callbacks ─────────────────────────────────────────────────────────
   Function(Duration position, Duration duration)? onProgressUpdate;
   VoidCallback? onPlaybackComplete;
+  VoidCallback? onPlayerPaused;
   void Function(int season, int episode)? onNextEpisode;
   void Function(int season, int episode)? onPreviousEpisode;
 
   // ─── Initialize ────────────────────────────────────────────────────────
 
-  /// Initialize the player and start extraction.
   Future<void> initialize({
     required String title,
     required int tmdbId,
@@ -219,6 +306,8 @@ class PlayerController extends ChangeNotifier {
     Future<String?> Function()? streamResolver,
     Map<String, String>? initialResolutionMap,
     Future<Map<String, String>> Function()? resolutionMapResolver,
+    Map<String, PeachifyStream>? extractedStreams,
+    DefaultWatchQuality? preferredWatchQuality,
   }) async {
     _title = title;
     _tmdbId = tmdbId;
@@ -233,9 +322,9 @@ class PlayerController extends ChangeNotifier {
     _streamResolver = streamResolver;
     _initialResolutionMap = initialResolutionMap;
     _resolutionMapResolver = resolutionMapResolver;
+    _extractedStreams = extractedStreams;
     _subtitlesExplicitlyDisabled = true;
 
-    // Single shared VolumeController listener for gestures + bottom volume control
     try {
       VolumeController.instance.showSystemUI = false;
       VolumeController.instance.addListener((vol) {
@@ -245,7 +334,72 @@ class PlayerController extends ChangeNotifier {
       });
     } catch (_) {}
 
+    // Hydrate user's DefaultWatchQuality from SharedPreferences if not explicitly passed
+    try {
+      _preferredWatchQuality = preferredWatchQuality ??
+          await PlaybackSettingsNotifier.loadSavedWatchQuality();
+    } catch (_) {
+      _preferredWatchQuality =
+          preferredWatchQuality ?? DefaultWatchQuality.defaultValue;
+    }
+    _selectedResolution = _preferredWatchQuality.isAuto
+        ? 'Auto'
+        : _preferredWatchQuality.shortLabel;
+
     await _launchInitialFlow(startPosition: startPosition);
+  }
+
+  void _ingestExtractedStreams(Map<String, PeachifyStream>? streams) {
+    if (streams == null || streams.isEmpty) return;
+    for (final entry in streams.entries) {
+      final ps = entry.value;
+      final url = ps.url.trim();
+      if (url.isEmpty || _isBlocked10GbpsLink(url, entry.key)) continue;
+      if (_sources.any((s) => s.url == url)) continue;
+
+      final q = ps.quality ??
+          PlaybackQualityHelper.parseHeight(entry.key) ??
+          PlaybackQualityHelper.parseHeight(ps.type) ??
+          0;
+      final isM3u8 = ps.type.toLowerCase().contains('hls') ||
+          ps.type.toLowerCase().contains('m3u8') ||
+          url.toLowerCase().contains('.m3u8');
+
+      _sources.add(
+        ExtractorLink(
+          sourceName: ps.providerName.isNotEmpty ? ps.providerName : entry.key,
+          displayName: q > 0
+              ? '${ps.providerName} (${q}p)'
+              : (entry.key.isNotEmpty ? entry.key : ps.providerName),
+          url: url,
+          quality: q,
+          type: isM3u8 ? LinkType.m3u8 : LinkType.infer,
+          headers: ps.headers,
+        ),
+      );
+    }
+  }
+
+  bool _isBlocked10GbpsLink(String url, String name) {
+    final lowerUrl = url.toLowerCase();
+    final lowerName = name.toLowerCase();
+    return lowerName.contains('server 3') ||
+        lowerName.contains('10gbps') ||
+        lowerUrl.contains('hubcloud') ||
+        lowerUrl.contains('gpdl');
+  }
+
+  Future<Map<String, String>> _ensureResolutionMapLoaded({
+    Duration timeout = const Duration(milliseconds: 4200),
+  }) async {
+    if (_resolutionMapResolver == null) return _availableResolutions;
+    _inFlightResolutionMapFuture ??= _resolveBackgroundResolutions(
+      _resolutionMapResolver!,
+    );
+    try {
+      await _inFlightResolutionMapFuture!.timeout(timeout);
+    } catch (_) {}
+    return _availableResolutions;
   }
 
   Future<void> _launchInitialFlow({double? startPosition}) async {
@@ -253,129 +407,315 @@ class PlayerController extends ChangeNotifier {
     final streamResolver = _streamResolver;
     final initialResolutionMap = _initialResolutionMap;
     final resolutionMapResolver = _resolutionMapResolver;
+    final prefValue = _preferredWatchQuality.value; // 'auto', '1080p', '720p', '480p', '360p'
 
+    _ingestExtractedStreams(_extractedStreams);
+
+    if (initialResolutionMap != null && initialResolutionMap.isNotEmpty) {
+      _populateResolutionMap(initialResolutionMap);
+    }
+    if (resolutionMapResolver != null) {
+      _inFlightResolutionMapFuture =
+          _resolveBackgroundResolutions(resolutionMapResolver);
+    }
+
+    // 1. Offline file or direct explicit media URL
     if (directUrl != null && directUrl.isNotEmpty) {
-      // Direct link mode — skip extraction
-      _sources.add(ExtractorLink(
+      final link = ExtractorLink(
         sourceName: 'Direct',
         displayName: 'Direct Link',
         url: directUrl,
-      ));
-      await _playSource(_sources.first,
-          startPosition: startPosition, skipServerExtraction: true);
-    } else if (streamResolver != null) {
-      _state = PlaybackState.extracting;
-      _safeNotify();
+      );
+      if (!_sources.any((s) => s.url == directUrl)) {
+        _sources.insert(0, link);
+      }
+      await _playSource(
+        link,
+        startPosition: startPosition,
+        skipServerExtraction: true,
+      );
+      return;
+    }
+
+    _state = PlaybackState.extracting;
+    _statusDetailMessage = null;
+    _safeNotify();
+
+    // 2. If user chose a non-720p fixed Watch Quality (e.g. 1080p, 480p, 360p),
+    // resolve available resolutions first so we honor their exact preference!
+    final wantsNonDefaultFixedTier = !_preferredWatchQuality.isAuto &&
+        _preferredWatchQuality != DefaultWatchQuality.p720;
+
+    if (wantsNonDefaultFixedTier &&
+        (_availableResolutions.isNotEmpty || resolutionMapResolver != null)) {
+      if (!_hasMatchingTierInMap(_availableResolutions, prefValue) &&
+          resolutionMapResolver != null) {
+        await _ensureResolutionMapLoaded();
+      }
+      if (_isDisposed) return;
+
+      final rankedEntries = PlaybackQualityHelper.rankResolutionMap(
+        _availableResolutions,
+        preferredQuality: prefValue,
+      );
+      if (rankedEntries.isNotEmpty) {
+        final chosen = rankedEntries.first;
+        final chosenNorm =
+            PlaybackQualityHelper.normalizeQualityLabel(chosen.key);
+        final prefNorm = _preferredWatchQuality.shortLabel;
+        _selectedResolution = chosenNorm;
+        if (chosenNorm.toLowerCase() != prefNorm.toLowerCase()) {
+          _statusDetailMessage =
+              '$prefNorm unavailable • Playing $chosenNorm';
+          showToast(
+            '$prefNorm unavailable • Switched to $chosenNorm',
+            icon: Icons.swap_vert_circle_rounded,
+            isWarning: true,
+          );
+        }
+        // Kick off background extraction for additional backup sources
+        unawaited(
+          _startExtraction(startPosition: startPosition, isBackground: true),
+        );
+        await _playResolutionEntry(
+          chosen.key,
+          chosen.value,
+          startPosition: startPosition,
+        );
+        return;
+      }
+    }
+
+    // 3. Fast-path streamResolver (pre-resolved 720p / primary stream)
+    if (streamResolver != null) {
       try {
         final resolvedUrl = await streamResolver();
         if (_isDisposed) return;
-        if (resolvedUrl != null && resolvedUrl.isNotEmpty) {
+        if (resolvedUrl != null && resolvedUrl.trim().isNotEmpty) {
+          final normLabel =
+              _preferredWatchQuality.isAuto ? 'Auto' : '720p';
+          _selectedResolution = normLabel;
           final initialLink = ExtractorLink(
             sourceName: 'VCloud',
-            displayName: 'Auto (720p)',
+            displayName: _preferredWatchQuality.isAuto
+                ? 'Auto'
+                : '720P',
             url: resolvedUrl,
             quality: 720,
           );
-          _sources.add(initialLink);
-
-          // Populate initial resolutions if provided
-          if (initialResolutionMap != null && initialResolutionMap.isNotEmpty) {
-            _populateResolutionMap(initialResolutionMap);
+          if (!_sources.any((s) => s.url == resolvedUrl)) {
+            _sources.insert(0, initialLink);
           }
 
-          await _playSource(_sources.first,
-              startPosition: startPosition, skipServerExtraction: true);
+          unawaited(
+            _startExtraction(startPosition: startPosition, isBackground: true),
+          );
 
-          // Background resolution resolver
-          if (resolutionMapResolver != null) {
-            _resolveBackgroundResolutions(resolutionMapResolver);
-          }
-
-          // Run extraction in background to load all other resolutions & servers for switching
-          _startExtraction(startPosition: startPosition, isBackground: true);
+          await _playSource(
+            initialLink,
+            startPosition: startPosition,
+            skipServerExtraction: _isDirectMediaUrl(resolvedUrl),
+          );
           return;
         }
       } catch (e) {
         debugPrint('[PlayerController] streamResolver error: $e');
       }
-      // Fallback to provider extraction if streamResolver did not yield a link
-      if (!_isDisposed) {
-        await _startExtraction(startPosition: startPosition);
-      }
-    } else {
-      // Start extraction from all providers
-      _state = PlaybackState.extracting;
-      _safeNotify();
-      if (initialResolutionMap != null && initialResolutionMap.isNotEmpty) {
-        _populateResolutionMap(initialResolutionMap);
-      }
-      if (resolutionMapResolver != null) {
-        _resolveBackgroundResolutions(resolutionMapResolver);
-      }
-      await _startExtraction(startPosition: startPosition);
     }
+
+    if (_isDisposed) return;
+
+    // 4. Try ranked resolutions from initialResolutionMap / resolutionMapResolver
+    if (_availableResolutions.isEmpty && resolutionMapResolver != null) {
+      await _ensureResolutionMapLoaded();
+    }
+    if (_isDisposed) return;
+
+    if (_availableResolutions.isNotEmpty) {
+      final ranked = PlaybackQualityHelper.rankResolutionMap(
+        _availableResolutions,
+        preferredQuality: prefValue,
+      );
+      if (ranked.isNotEmpty) {
+        final best = ranked.first;
+        _selectedResolution =
+            PlaybackQualityHelper.normalizeQualityLabel(best.key);
+        unawaited(
+          _startExtraction(startPosition: startPosition, isBackground: true),
+        );
+        await _playResolutionEntry(
+          best.key,
+          best.value,
+          startPosition: startPosition,
+        );
+        return;
+      }
+    }
+
+    // 5. Try pre-supplied extractedStreams ranked by preferred quality
+    if (_sources.isNotEmpty) {
+      final rankedSources = _rankExtractorLinks(_sources, prefValue);
+      final first = rankedSources.first;
+      _selectedResolution = _labelForSource(first);
+      unawaited(
+        _startExtraction(startPosition: startPosition, isBackground: true),
+      );
+      await _playSource(first, startPosition: startPosition);
+      return;
+    }
+
+    // 6. Full provider extraction fallback
+    await _startExtraction(startPosition: startPosition);
+  }
+
+  bool _hasMatchingTierInMap(Map<String, String> map, String preferredQuality) {
+    final targetH = DefaultWatchQuality.fromValue(preferredQuality).targetHeight;
+    if (targetH == null) return map.isNotEmpty;
+    for (final entry in map.entries) {
+      if (entry.value.trim().isEmpty) continue;
+      final h = PlaybackQualityHelper.parseHeight(entry.key);
+      if (h != null && (h - targetH).abs() <= 120) return true;
+    }
+    return false;
+  }
+
+  List<ExtractorLink> _rankExtractorLinks(
+    Iterable<ExtractorLink> links,
+    String preferredQuality,
+  ) {
+    return PlaybackQualityHelper.rankCandidates<ExtractorLink>(
+      links,
+      preferredQuality: preferredQuality,
+      heightOf: (s) => s.quality > 0
+          ? s.quality
+          : PlaybackQualityHelper.parseHeight(s.displayName),
+      labelOf: (s) => s.displayName,
+      isAutoOf: (s) =>
+          s.quality <= 0 &&
+          (PlaybackQualityHelper.isAutoLabel(s.displayName) ||
+              s.url.toLowerCase().contains('.m3u8')),
+    );
+  }
+
+  String _labelForSource(ExtractorLink s) {
+    if (s.quality > 0) {
+      return PlaybackQualityHelper.normalizeQualityLabel(
+        null,
+        height: s.quality,
+      );
+    }
+    final parsed = PlaybackQualityHelper.parseHeight(s.displayName);
+    if (parsed != null) {
+      return PlaybackQualityHelper.normalizeQualityLabel(null, height: parsed);
+    }
+    if (s.url.toLowerCase().contains('.m3u8') && _preferredWatchQuality.isAuto) {
+      return 'Auto';
+    }
+    return _selectedResolution.isNotEmpty ? _selectedResolution : 'Auto';
   }
 
   void _populateResolutionMap(Map<String, String> resMap) {
-    _availableResolutions.addAll(resMap);
-
-    // If current source matches a resolution, set _selectedResolution
-    for (final k in resMap.keys) {
-      if (_currentSource != null &&
-          (_currentSource!.displayName.toLowerCase().contains(k.toLowerCase()) ||
-           (_currentSource!.quality > 0 && '${_currentSource!.quality}p'.toLowerCase() == k.toLowerCase()))) {
-        _selectedResolution = k;
-        break;
-      }
+    for (final entry in resMap.entries) {
+      final k = entry.key.trim();
+      final v = entry.value.trim();
+      if (k.isEmpty || v.isEmpty) continue;
+      _availableResolutions[k] = v;
     }
 
-    for (final entry in resMap.entries) {
-      final res = entry.key; // e.g. "480p", "720p", "1080p", "2160p"
+    for (final entry in _availableResolutions.entries) {
+      final res = entry.key;
       final url = entry.value;
-      if (url.isEmpty) continue;
+      if (url.isEmpty || _isBlocked10GbpsLink(url, res)) continue;
 
-      int qVal = 720;
-      if (res.contains('480')) {
-        qVal = 480;
-      } else if (res.contains('1080')) {
-        qVal = 1080;
-      } else if (res.contains('2160') || res.contains('4k')) {
-        qVal = 2160;
-      }
-
-      // Check if resolution is already in _sources
-      final alreadyExists = _sources.any((s) =>
-          s.quality == qVal ||
-          s.displayName.toLowerCase().contains(res.toLowerCase()));
+      final qVal = PlaybackQualityHelper.parseHeight(res) ?? 720;
+      final alreadyExists = _sources.any(
+        (s) =>
+            s.url == url ||
+            (s.quality == qVal && s.sourceName == 'VCloud'),
+      );
 
       if (!alreadyExists) {
-        _sources.add(ExtractorLink(
-          sourceName: 'VCloud',
-          displayName: res.toUpperCase(),
-          url: url,
-          quality: qVal,
-        ));
+        _sources.add(
+          ExtractorLink(
+            sourceName: 'VCloud',
+            displayName: PlaybackQualityHelper.normalizeQualityLabel(
+              res,
+              height: qVal,
+            ),
+            url: url,
+            quality: qVal,
+          ),
+        );
       }
     }
     _safeNotify();
   }
 
-  void _resolveBackgroundResolutions(
-      Future<Map<String, String>> Function() resolver) async {
+  Future<Map<String, String>> _resolveBackgroundResolutions(
+    Future<Map<String, String>> Function() resolver,
+  ) async {
     try {
       final resMap = await resolver();
       if (!_isDisposed && resMap.isNotEmpty) {
         _populateResolutionMap(resMap);
       }
+      return resMap;
     } catch (e) {
       debugPrint('[PlayerController] Error resolving background resolutions: $e');
+      return const {};
     }
+  }
+
+  Future<void> _playResolutionEntry(
+    String resKey,
+    String rawUrl, {
+    double? startPosition,
+  }) async {
+    final qVal = PlaybackQualityHelper.parseHeight(resKey) ?? 720;
+    final link = ExtractorLink(
+      sourceName: 'VCloud',
+      displayName:
+          PlaybackQualityHelper.normalizeQualityLabel(resKey, height: qVal),
+      url: rawUrl,
+      quality: qVal,
+    );
+    await _playSource(
+      link,
+      startPosition: startPosition,
+      skipServerExtraction: _isDirectMediaUrl(rawUrl),
+    );
   }
 
   // ─── Extraction ────────────────────────────────────────────────────────
 
-  Future<void> _startExtraction({double? startPosition, bool isBackground = false}) async {
-    bool firstLinkPlayed = isBackground;
+  Future<void> _startExtraction({
+    double? startPosition,
+    bool isBackground = false,
+  }) async {
+    if (_extractionRunning) {
+      if (!isBackground && _extractionCompleter != null) {
+        await _extractionCompleter!.future;
+      }
+      return;
+    }
+    _extractionRunning = true;
+    final completer = Completer<void>();
+    _extractionCompleter = completer;
+
+    bool firstLinkDispatched = isBackground;
+    Timer? selectionGraceTimer;
+    final newlyDiscovered = <ExtractorLink>[];
+
+    void dispatchBestDiscovered() {
+      if (firstLinkDispatched || _isDisposed || newlyDiscovered.isEmpty) return;
+      firstLinkDispatched = true;
+      selectionGraceTimer?.cancel();
+      final ranked =
+          _rankExtractorLinks(newlyDiscovered, _preferredWatchQuality.value);
+      final chosen = ranked.first;
+      _selectedResolution = _labelForSource(chosen);
+      unawaited(_playSource(chosen, startPosition: startPosition));
+    }
 
     try {
       await ProviderRegistry().extractAll(
@@ -388,28 +728,35 @@ class PlayerController extends ChangeNotifier {
         episode: _episode,
         onLinkFound: (link) {
           if (_isDisposed) return;
-
-          // STRICT RULE: Never play online with 10Gbps / Server 3 links!
-          final lowerUrl = link.url.toLowerCase();
-          final lowerName = link.displayName.toLowerCase();
-          if (lowerName.contains('server 3') ||
-              lowerName.contains('10gbps') ||
-              lowerUrl.contains('hubcloud') ||
-              lowerUrl.contains('gpdl')) {
-            debugPrint('[PlayerController] Skipping 10Gbps link for online play: ${link.displayName}');
+          if (_isBlocked10GbpsLink(link.url, link.displayName)) {
             return;
           }
 
-          // Avoid duplicate links
           if (!_sources.any((s) => s.url == link.url)) {
             _sources.add(link);
             _safeNotify();
           }
 
-          // Auto-play the first link found (priority 720p > 480p > 1080p from provider)
-          if (!firstLinkPlayed && !isBackground) {
-            firstLinkPlayed = true;
-            _playSource(link, startPosition: startPosition);
+          if (!firstLinkDispatched && !isBackground) {
+            newlyDiscovered.add(link);
+            final linkH = link.quality > 0
+                ? link.quality
+                : PlaybackQualityHelper.parseHeight(link.displayName);
+            final targetH = _preferredWatchQuality.targetHeight;
+            final exactPreferredMatch = _preferredWatchQuality.isAuto ||
+                (targetH != null &&
+                    linkH != null &&
+                    (linkH - targetH).abs() <= 100);
+
+            if (exactPreferredMatch) {
+              dispatchBestDiscovered();
+            } else {
+              // Brief 350ms window to let user's preferred resolution arrive
+              selectionGraceTimer ??= Timer(
+                const Duration(milliseconds: 350),
+                dispatchBestDiscovered,
+              );
+            }
           }
         },
         onProviderStatus: (providerName, status) {
@@ -419,20 +766,31 @@ class PlayerController extends ChangeNotifier {
         },
       );
 
+      selectionGraceTimer?.cancel();
+      if (!firstLinkDispatched && !isBackground && newlyDiscovered.isNotEmpty) {
+        dispatchBestDiscovered();
+      }
+
+      _extractionCompleted = true;
       if (_isDisposed) return;
-      if (_sources.isEmpty && !isBackground) {
+      if (_sources.isEmpty && !isBackground && _currentSource == null) {
         _state = PlaybackState.error;
-        _errorMessage = 'No streaming sources found';
+        _errorMessage = 'No streaming sources found for this title.';
         _safeNotify();
       }
     } catch (e) {
+      selectionGraceTimer?.cancel();
       debugPrint('[PlayerController] Extraction error: $e');
+      _extractionCompleted = true;
       if (_isDisposed) return;
-      if (_sources.isEmpty && !isBackground) {
+      if (_sources.isEmpty && !isBackground && _currentSource == null) {
         _state = PlaybackState.error;
-        _errorMessage = 'Extraction failed: $e';
+        _errorMessage = 'Unable to extract video stream. Tap Retry to try again.';
         _safeNotify();
       }
+    } finally {
+      _extractionRunning = false;
+      if (!completer.isCompleted) completer.complete();
     }
   }
 
@@ -451,7 +809,6 @@ class PlayerController extends ChangeNotifier {
         (lower.contains('download.php') && lower.contains('token='));
   }
 
-  /// Play a specific source.
   int _playGeneration = 0;
 
   Future<void> _playSource(
@@ -461,34 +818,72 @@ class PlayerController extends ChangeNotifier {
   }) async {
     if (_isDisposed) return;
     final int gen = ++_playGeneration;
+    _startupStallTimer?.cancel();
+    _hlsTrackSyncTimer?.cancel();
+    _ambientPauseTimer?.cancel();
+    _isAmbientPauseVisible = false;
+    _appliedPreferredHlsTrackForSource = false;
+
     _state = PlaybackState.buffering;
     _currentSource = source;
     _errorMessage = null;
     if (startPosition != null && startPosition > 0) {
-      _targetSeekPosition = Duration(milliseconds: (startPosition * 1000).toInt());
+      _targetSeekPosition =
+          Duration(milliseconds: (startPosition * 1000).round());
     } else {
       _targetSeekPosition = null;
     }
     _safeNotify();
 
-    String playableUrl = source.url;
+    String playableUrl = source.url.trim();
     final lower = playableUrl.toLowerCase();
     if (!skipServerExtraction &&
         !_isDirectMediaUrl(playableUrl) &&
         (lower.contains('vcloud') ||
-         lower.contains('v-cloud') ||
-         lower.contains('hubcloud') ||
-         lower.contains('nexdrive') ||
-         lower.contains('vgmlink') ||
-         lower.contains('fastdl') ||
-         lower.contains('vegadrive') ||
-         lower.contains('gdflix') ||
-         lower.contains('filebee') ||
-         lower.contains('download.php') ||
-         lower.contains('/drive/'))) {
+            lower.contains('v-cloud') ||
+            lower.contains('hubcloud') ||
+            lower.contains('nexdrive') ||
+            lower.contains('vgmlink') ||
+            lower.contains('fastdl') ||
+            lower.contains('vegadrive') ||
+            lower.contains('gdflix') ||
+            lower.contains('filebee') ||
+            lower.contains('download.php') ||
+            lower.contains('/drive/'))) {
       try {
-        final streamRes =
-            await SitePostExtractor.instance.resolveVcloudStream(playableUrl);
+        String targetVcloud = playableUrl;
+        List<String> altUrls = const [];
+        if (lower.contains('nexdrive') ||
+            lower.contains('vgmlink') ||
+            lower.contains('fastdl') ||
+            lower.contains('gdflix') ||
+            lower.contains('filebee')) {
+          try {
+            final landingVcloud = await SitePostExtractor.instance
+                .extractVcloudFromLandingPublic(playableUrl);
+            if (landingVcloud != null && landingVcloud.isNotEmpty) {
+              targetVcloud = landingVcloud;
+            } else {
+              final eps = await SitePostExtractor.instance
+                  .extractNextdriveEpisodes(playableUrl);
+              if (eps.isNotEmpty) {
+                final epMatch = (_episode != null && _episode! > 0)
+                    ? eps.firstWhere(
+                        (e) => (e.episodeNumber ?? e.index) == _episode,
+                        orElse: () => eps.first,
+                      )
+                    : eps.first;
+                targetVcloud = epMatch.vcloudUrl;
+                altUrls = epMatch.alternativeUrls;
+              }
+            }
+          } catch (_) {}
+        }
+
+        final streamRes = await SitePostExtractor.instance.resolveVcloudStream(
+          targetVcloud,
+          alternativeUrls: altUrls,
+        );
 
         final newServers = <String, String>{};
         if (streamRes.fslv2Url != null && streamRes.fslv2Url!.isNotEmpty) {
@@ -500,7 +895,8 @@ class PlayerController extends ChangeNotifier {
         if (streamRes.fastDlUrl != null && streamRes.fastDlUrl!.isNotEmpty) {
           newServers['FastDL [Google]'] = streamRes.fastDlUrl!;
         }
-        if (streamRes.pixeldrainUrl != null && streamRes.pixeldrainUrl!.isNotEmpty) {
+        if (streamRes.pixeldrainUrl != null &&
+            streamRes.pixeldrainUrl!.isNotEmpty) {
           final px = streamRes.pixeldrainUrl!;
           final cleanPx = px.contains('/u/')
               ? 'https://pixeldrain.dev/api/file/${px.split('/u/').last.split('?').first.trim()}'
@@ -513,7 +909,7 @@ class PlayerController extends ChangeNotifier {
         }
 
         if (streamRes.canStreamOnline && streamRes.onlineStreamUrl != null) {
-          playableUrl = streamRes.onlineStreamUrl!; // Strictly FSLv2 > FSL > FastDL > Pixeldrain
+          playableUrl = streamRes.onlineStreamUrl!;
           if (playableUrl == streamRes.fslv2Url) {
             _selectedServer = 'Server 2 (FSLv2)';
           } else if (playableUrl == streamRes.fslUrl) {
@@ -525,7 +921,7 @@ class PlayerController extends ChangeNotifier {
           }
         } else {
           final servers =
-              await VcloudExtractorService().extractVcloud(playableUrl);
+              await VcloudExtractorService().extractVcloud(targetVcloud);
           final vcloudServers = <String, String>{};
           if (servers.containsKey('Server 2') &&
               servers['Server 2']!.isNotEmpty) {
@@ -544,23 +940,19 @@ class PlayerController extends ChangeNotifier {
             _currentServers = vcloudServers;
           }
 
-          if (servers.containsKey('Server 2') &&
-              servers['Server 2']!.isNotEmpty) {
-            playableUrl = servers['Server 2']!;
-            _selectedServer = 'Server 2 (FSLv2)';
-          } else if (servers.containsKey('Server 1') &&
-              servers['Server 1']!.isNotEmpty) {
-            playableUrl = servers['Server 1']!;
-            _selectedServer = 'Server 1 (FSL)';
-          } else if (servers.containsKey('PixelServer') &&
-              servers['PixelServer']!.isNotEmpty) {
-            playableUrl = servers['PixelServer']!;
-            _selectedServer = 'Pixeldrain';
+          if (vcloudServers.isNotEmpty) {
+            final firstServer = vcloudServers.entries.first;
+            _selectedServer = firstServer.key;
+            playableUrl = firstServer.value;
+          } else {
+            playableUrl = '';
           }
         }
       } catch (e) {
         debugPrint(
-            '[PlayerController] Error resolving target resolution stream: $e');
+          '[PlayerController] Error resolving target resolution stream: $e',
+        );
+        playableUrl = '';
       }
     } else {
       if (_selectedServer.isEmpty) {
@@ -568,22 +960,29 @@ class PlayerController extends ChangeNotifier {
           _selectedServer = 'Server 2 (FSLv2)';
         } else if (playableUrl.contains('fsl') || playableUrl.contains('s1.')) {
           _selectedServer = 'Server 1 (FSL)';
-        } else if (playableUrl.contains('fastdl') || playableUrl.contains('googleusercontent')) {
+        } else if (playableUrl.contains('fastdl') ||
+            playableUrl.contains('googleusercontent')) {
           _selectedServer = 'FastDL [Google]';
         } else if (playableUrl.contains('pixeldrain')) {
           _selectedServer = 'Pixeldrain';
         } else {
-          _selectedServer = source.displayName.isNotEmpty ? source.displayName : 'Server 1';
+          _selectedServer =
+              source.displayName.isNotEmpty ? source.displayName : 'Server 1';
         }
       }
-      if (_currentServers.isEmpty) {
+      if (_currentServers.isEmpty && playableUrl.isNotEmpty) {
         _currentServers[_selectedServer] = playableUrl;
       }
     }
 
     if (_isDisposed || gen != _playGeneration) return;
     if (playableUrl.trim().isEmpty) {
-      _tryNextSource(source, startPosition: startPosition);
+      _failedCandidateUrls.add(source.url);
+      await _handlePlaybackFailureAndFallback(
+        failedSource: source,
+        resumeSeconds: startPosition,
+        reason: 'Empty stream URL',
+      );
       return;
     }
 
@@ -599,7 +998,6 @@ class PlayerController extends ChangeNotifier {
       fileSize: source.fileSize,
     );
 
-    // Update in _sources list
     final srcIdx =
         _sources.indexWhere((s) => s.displayName == source.displayName);
     if (srcIdx >= 0) {
@@ -608,16 +1006,20 @@ class PlayerController extends ChangeNotifier {
     _currentSource = targetSource;
 
     try {
-      // Dispose previous controller if exists
       _betterPlayerController?.removeEventsListener(_onPlayerEvent);
       _betterPlayerController?.dispose();
       _betterPlayerController = null;
+      _hlsTracks = [];
+      _currentHlsTrack = null;
 
       final parsedUri = Uri.tryParse(targetSource.url);
       final isFileScheme = parsedUri?.scheme == 'file';
-      final isHttpScheme = parsedUri?.scheme == 'http' || parsedUri?.scheme == 'https';
-      final isLocalFile = isFileScheme || targetSource.url.startsWith('/') || !isHttpScheme;
-      final localFilePath = isFileScheme ? parsedUri!.toFilePath() : targetSource.url;
+      final isHttpScheme =
+          parsedUri?.scheme == 'http' || parsedUri?.scheme == 'https';
+      final isLocalFile =
+          isFileScheme || targetSource.url.startsWith('/') || !isHttpScheme;
+      final localFilePath =
+          isFileScheme ? parsedUri!.toFilePath() : targetSource.url;
 
       final lowerPath = (parsedUri?.path ?? targetSource.url).toLowerCase();
       final isHls = !isLocalFile &&
@@ -688,13 +1090,12 @@ class PlayerController extends ChangeNotifier {
               ),
             );
 
-      // Create player configuration
       final playerConfig = BetterPlayerConfiguration(
         autoPlay: true,
         looping: false,
         fit: _getBetterPlayerFit(),
         controlsConfiguration: const BetterPlayerControlsConfiguration(
-          showControls: false, // We use custom controls
+          showControls: false,
         ),
         subtitlesConfiguration: const BetterPlayerSubtitlesConfiguration(
           fontSize: 16,
@@ -705,8 +1106,8 @@ class PlayerController extends ChangeNotifier {
           alignment: Alignment.bottomCenter,
         ),
         allowedScreenSleep: false,
-        startAt: startPosition != null
-            ? Duration(milliseconds: (startPosition * 1000).toInt())
+        startAt: startPosition != null && startPosition > 0
+            ? Duration(milliseconds: (startPosition * 1000).round())
             : null,
       );
 
@@ -715,128 +1116,375 @@ class PlayerController extends ChangeNotifier {
         betterPlayerDataSource: dataSource,
       );
 
-      // Ensure volume is at 1.0 (full volume)
       try {
         _betterPlayerController!.setVolume(1.0);
       } catch (_) {}
 
       if (startPosition != null && startPosition > 0) {
         _targetSeekPosition =
-            Duration(milliseconds: (startPosition * 1000).toInt());
+            Duration(milliseconds: (startPosition * 1000).round());
       }
 
-      // Listen to events
       _betterPlayerController!.addEventsListener(_onPlayerEvent);
-
-      // Start position tracking
       _startPositionTracking();
 
-      debugPrint('[PlayerController] Playing: ${targetSource.displayName} (${targetSource.url})');
-    } catch (e) {
-      debugPrint('[PlayerController] Play error: $e');
-      // Auto-try next source on failure
-      _tryNextSource(targetSource, startPosition: startPosition);
-    }
-  }
+      // Startup stall watchdog: if network stream hangs before first frame, auto-fallback!
+      if (!isLocalFile) {
+        _startupStallTimer = Timer(_startupStallTimeout, () {
+          if (_isDisposed || gen != _playGeneration) return;
+          final vp = _betterPlayerController?.videoPlayerController;
+          final isInit = vp?.value.initialized ?? false;
+          if (!isInit) {
+            debugPrint(
+              '[PlayerController] Startup stall timeout (${_startupStallTimeout.inSeconds}s) on ${targetSource.displayName}',
+            );
+            final resumeSec = (_targetSeekPosition ?? _position).inMilliseconds /
+                1000.0;
+            unawaited(
+              _handlePlaybackFailureAndFallback(
+                failedSource: targetSource,
+                resumeSeconds: resumeSec > 0 ? resumeSec : startPosition,
+                reason: 'Connection timed out',
+              ),
+            );
+          }
+        });
+      }
 
-  /// If the current source fails, automatically try the next available source.
-  void _tryNextSource(ExtractorLink failedSource, {double? startPosition}) {
-    if (_isDisposed) return;
-    final idx = _sources.indexOf(failedSource);
-    if (idx >= 0 && idx + 1 < _sources.length) {
-      debugPrint('[PlayerController] Auto-trying next source...');
-      _playSource(_sources[idx + 1], startPosition: startPosition);
-    } else {
-      _state = PlaybackState.error;
-      _errorMessage = 'Playback failed for all sources';
+      debugPrint(
+        '[PlayerController] Playing: ${targetSource.displayName} (${targetSource.url})',
+      );
       _safeNotify();
+    } catch (e) {
+      debugPrint('[PlayerController] Play setup error: $e');
+      await _handlePlaybackFailureAndFallback(
+        failedSource: targetSource,
+        resumeSeconds: startPosition,
+        reason: e.toString(),
+      );
     }
   }
 
-  /// Switch resolution (e.g. "480p", "720p", "1080p", "2160p" / "4k") with timestamp preservation.
+  /// Resilient multi-tier automatic quality & mirror fallback engine.
+  Future<void> _handlePlaybackFailureAndFallback({
+    ExtractorLink? failedSource,
+    double? resumeSeconds,
+    String? reason,
+  }) async {
+    if (_isDisposed || _isHandlingFallback) return;
+    _isHandlingFallback = true;
+    _startupStallTimer?.cancel();
+
+    try {
+      final failedUrl = failedSource?.url ?? _currentSource?.url ?? '';
+      if (failedUrl.isNotEmpty) {
+        _failedCandidateUrls.add(failedUrl);
+      }
+      final failedLabel = _selectedResolution.isNotEmpty
+          ? _selectedResolution
+          : (failedSource != null ? _labelForSource(failedSource) : 'Stream');
+
+      final effectiveResume = resumeSeconds ??
+          ((_targetSeekPosition != null && _targetSeekPosition! > Duration.zero)
+              ? _targetSeekPosition!.inMilliseconds / 1000.0
+              : (_position > Duration.zero
+                  ? _position.inMilliseconds / 1000.0
+                  : null));
+
+      // Tier 1: If a specific HLS variant track failed on an HLS master playlist,
+      // fall back to HLS Adaptive Auto (`BetterPlayerAsmsTrack.defaultTrack()`).
+      if (_currentHlsTrack != null &&
+          !_hlsAutoFallbackTried &&
+          _betterPlayerController != null) {
+        _hlsAutoFallbackTried = true;
+        final prevHlsLabel = PlaybackQualityHelper.normalizeQualityLabel(
+          null,
+          height: _currentHlsTrack!.height,
+        );
+        _currentHlsTrack = null;
+        _selectedResolution = 'Auto';
+        _statusDetailMessage = '$prevHlsLabel unavailable • Switched to Auto';
+        showToast(
+          '$prevHlsLabel unavailable • Switched to Auto',
+          icon: Icons.swap_vert_circle_rounded,
+          isWarning: true,
+        );
+        try {
+          _betterPlayerController!
+              .setTrack(BetterPlayerAsmsTrack.defaultTrack());
+          await _betterPlayerController!.retryDataSource();
+          _safeNotify();
+          return;
+        } catch (_) {}
+      }
+
+      // Tier 2: Try remaining direct mirror servers for the SAME resolution first
+      // (e.g. FSLv2 -> FSL -> FastDL -> Pixeldrain)
+      if (_currentServers.isNotEmpty) {
+        for (final serverEntry in _currentServers.entries) {
+          final srvUrl = serverEntry.value.trim();
+          if (srvUrl.isEmpty ||
+              _failedCandidateUrls.contains(srvUrl) ||
+              _isBlocked10GbpsLink(srvUrl, serverEntry.key)) {
+            continue;
+          }
+          debugPrint(
+            '[PlayerController] Failing over to alternate mirror server: ${serverEntry.key}',
+          );
+          _selectedServer = serverEntry.key;
+          _statusDetailMessage = 'Switching mirror • ${serverEntry.key}';
+          showToast(
+            'Switched mirror • ${serverEntry.key}',
+            icon: Icons.dns_rounded,
+          );
+          _isHandlingFallback = false;
+          await _playSource(
+            ExtractorLink(
+              sourceName: serverEntry.key,
+              displayName: serverEntry.key,
+              url: srvUrl,
+              quality: _currentSource?.quality ??
+                  PlaybackQualityHelper.parseHeight(_selectedResolution) ??
+                  720,
+            ),
+            startPosition: effectiveResume,
+            skipServerExtraction: true,
+          );
+          return;
+        }
+      }
+
+      // Mark this resolution tier as exhausted for VCloud resolution map
+      final normFailedTier =
+          PlaybackQualityHelper.normalizeQualityLabel(failedLabel).toLowerCase();
+      _failedResolutionTiers.add(normFailedTier);
+      _currentServers = {};
+      _selectedServer = '';
+
+      // Tier 3: Cascade through remaining qualities in `_availableResolutions`
+      // (awaiting `_inFlightResolutionMapFuture` if still loading!)
+      if (_availableResolutions.length <= 1 && _resolutionMapResolver != null) {
+        await _ensureResolutionMapLoaded(
+          timeout: const Duration(milliseconds: 3500),
+        );
+      }
+      if (_isDisposed) return;
+
+      final remainingResMap = <String, String>{};
+      for (final entry in _availableResolutions.entries) {
+        final normKey =
+            PlaybackQualityHelper.normalizeQualityLabel(entry.key).toLowerCase();
+        final url = entry.value.trim();
+        if (url.isEmpty ||
+            _failedCandidateUrls.contains(url) ||
+            _failedResolutionTiers.contains(normKey) ||
+            _isBlocked10GbpsLink(url, entry.key)) {
+          continue;
+        }
+        remainingResMap[entry.key] = url;
+      }
+
+      if (remainingResMap.isNotEmpty) {
+        final rankedNext = PlaybackQualityHelper.rankResolutionMap(
+          remainingResMap,
+          preferredQuality: _preferredWatchQuality.value,
+        );
+        if (rankedNext.isNotEmpty) {
+          final nextEntry = rankedNext.first;
+          final nextLabel =
+              PlaybackQualityHelper.normalizeQualityLabel(nextEntry.key);
+          debugPrint(
+            '[PlayerController] Quality fallback: $failedLabel -> $nextLabel',
+          );
+          _selectedResolution = nextLabel;
+          _statusDetailMessage =
+              '$failedLabel unavailable • Switched to $nextLabel';
+          showToast(
+            '$failedLabel unavailable • Switched to $nextLabel',
+            icon: Icons.swap_vert_circle_rounded,
+            isWarning: true,
+          );
+          _isHandlingFallback = false;
+          await _playResolutionEntry(
+            nextEntry.key,
+            nextEntry.value,
+            startPosition: effectiveResume,
+          );
+          return;
+        }
+      }
+
+      // Tier 4: Try any untried `_sources` (including `extractedStreams` & `ProviderRegistry`)
+      var untriedSources = _sources
+          .where(
+            (s) =>
+                s.url.trim().isNotEmpty &&
+                !_failedCandidateUrls.contains(s.url.trim()) &&
+                !_isBlocked10GbpsLink(s.url, s.displayName),
+          )
+          .toList();
+
+      // Tier 5: If background extraction is still running or hasn't run yet, wait for it
+      if (untriedSources.isEmpty && !_extractionCompleted) {
+        _statusDetailMessage =
+            '$failedLabel unavailable • Finding backup stream…';
+        _safeNotify();
+        await _startExtraction(
+          startPosition: effectiveResume,
+          isBackground: true,
+        );
+        if (_isDisposed) return;
+        untriedSources = _sources
+            .where(
+              (s) =>
+                  s.url.trim().isNotEmpty &&
+                  !_failedCandidateUrls.contains(s.url.trim()) &&
+                  !_isBlocked10GbpsLink(s.url, s.displayName),
+            )
+            .toList();
+      }
+
+      if (untriedSources.isNotEmpty) {
+        final rankedSources = _rankExtractorLinks(
+          untriedSources,
+          _preferredWatchQuality.value,
+        );
+        final nextSource = rankedSources.first;
+        final nextLabel = _labelForSource(nextSource);
+        _selectedResolution = nextLabel;
+        final toastText = nextLabel.toLowerCase() != failedLabel.toLowerCase()
+            ? '$failedLabel unavailable • Switched to $nextLabel'
+            : 'Switched to backup server • ${nextSource.sourceName}';
+        _statusDetailMessage = toastText;
+        showToast(
+          toastText,
+          icon: Icons.swap_vert_circle_rounded,
+          isWarning: true,
+        );
+        _isHandlingFallback = false;
+        await _playSource(
+          nextSource,
+          startPosition: effectiveResume,
+          skipServerExtraction: _isDirectMediaUrl(nextSource.url),
+        );
+        return;
+      }
+
+      // All resolutions, mirrors, and providers exhausted -> show fatal error screen
+      _state = PlaybackState.error;
+      _isPlaying = false;
+      _syncWakelockAndPip();
+      _errorMessage =
+          'Playback unavailable across all qualities${reason != null ? " ($reason)" : ""}. Tap Retry to try again.';
+      _safeNotify();
+    } finally {
+      _isHandlingFallback = false;
+    }
+  }
+
+  /// Switch resolution manually (e.g. "480p", "720p", "1080p", "4K") with timestamp preservation.
   Future<void> switchResolution(String resKey) async {
+    onUserInteraction();
+    _userManuallyPickedQuality = true;
+
+    // Check if switching to "Auto" on an HLS stream
+    if (PlaybackQualityHelper.isAutoLabel(resKey) && _hlsTracks.isNotEmpty) {
+      selectHlsTrack(null);
+      return;
+    }
+
     final targetUrl = _availableResolutions[resKey] ??
         _availableResolutions.entries
             .firstWhere(
-              (e) => e.key.toLowerCase().contains(resKey.toLowerCase()),
-              orElse: () => const MapEntry('', ''),
+              (e) =>
+                  PlaybackQualityHelper.normalizeQualityLabel(e.key)
+                      .toLowerCase() ==
+                  PlaybackQualityHelper.normalizeQualityLabel(resKey)
+                      .toLowerCase(),
+              orElse: () => _availableResolutions.entries.firstWhere(
+                (e) => e.key.toLowerCase().contains(resKey.toLowerCase()),
+                orElse: () => const MapEntry('', ''),
+              ),
             )
             .value;
+
+    // If no separate URL map entry, check if an HLS variant track matches `resKey`
+    if (targetUrl.isEmpty && _hlsTracks.isNotEmpty) {
+      final targetH = PlaybackQualityHelper.parseHeight(resKey);
+      if (targetH != null) {
+        final matchTrack = PlaybackQualityHelper.pickBestCandidate(
+          _hlsTracks,
+          preferredQuality: resKey,
+          heightOf: (t) => t.height,
+          bandwidthOf: (t) => t.bitrate,
+        );
+        if (matchTrack != null) {
+          selectHlsTrack(matchTrack);
+          return;
+        }
+      }
+    }
 
     if (targetUrl.isEmpty) {
       debugPrint('[PlayerController] switchResolution: No link found for $resKey');
       return;
     }
 
-    _selectedResolution = resKey;
-    final currentPos = _position;
-    final startSeconds = currentPos.inMilliseconds / 1000.0;
+    // Clear failure blacklists for manual user selection
+    _failedCandidateUrls.remove(targetUrl);
+    final cleanLabel = PlaybackQualityHelper.normalizeQualityLabel(resKey);
+    _failedResolutionTiers.remove(cleanLabel.toLowerCase());
+    _selectedResolution = cleanLabel;
+    _currentServers = {};
+    _selectedServer = '';
 
-    int qVal = 720;
-    if (resKey.contains('480')) {
-      qVal = 480;
-    } else if (resKey.contains('1080')) {
-      qVal = 1080;
-    } else if (resKey.contains('2160') || resKey.contains('4k')) {
-      qVal = 2160;
-    }
+    final startSeconds = _position.inMilliseconds / 1000.0;
+    showToast('Switching quality • $cleanLabel');
 
-    _state = PlaybackState.buffering;
-    _safeNotify();
+    await _playResolutionEntry(
+      resKey,
+      targetUrl,
+      startPosition: startSeconds > 0 ? startSeconds : null,
+    );
+  }
 
-    String streamUrl = targetUrl;
-    final lower = targetUrl.toLowerCase();
-    if (!_isDirectMediaUrl(targetUrl) &&
-        (lower.contains('vcloud') ||
-         lower.contains('v-cloud') ||
-         lower.contains('hubcloud') ||
-         lower.contains('nexdrive') ||
-         lower.contains('vgmlink') ||
-         lower.contains('fastdl') ||
-         lower.contains('download.php') ||
-         lower.contains('/drive/'))) {
-      try {
-        final res = await SitePostExtractor.instance.resolveVcloudStream(targetUrl);
-        if (res.canStreamOnline && res.onlineStreamUrl != null) {
-          streamUrl = res.onlineStreamUrl!;
-        } else {
-          final servers = await VcloudExtractorService().extractVcloud(targetUrl);
-          if (servers.containsKey('Server 2') && servers['Server 2']!.isNotEmpty) {
-            streamUrl = servers['Server 2']!;
-          } else if (servers.containsKey('Server 1') &&
-              servers['Server 1']!.isNotEmpty) {
-            streamUrl = servers['Server 1']!;
-          } else if (servers.containsKey('PixelServer') && servers['PixelServer']!.isNotEmpty) {
-            streamUrl = servers['PixelServer']!;
-          }
-        }
-      } catch (e) {
-        debugPrint('[PlayerController] Error resolving resolution link: $e');
+  /// Select a specific HLS variant track (or `null` for Adaptive Auto).
+  void selectHlsTrack(BetterPlayerAsmsTrack? track) {
+    onUserInteraction();
+    _userManuallyPickedQuality = true;
+    final bp = _betterPlayerController;
+    if (bp == null) return;
+
+    try {
+      if (track == null) {
+        bp.setTrack(BetterPlayerAsmsTrack.defaultTrack());
+        _currentHlsTrack = null;
+        _selectedResolution = 'Auto';
+        showToast('Quality • Auto (Adaptive)');
+      } else {
+        bp.setTrack(track);
+        _currentHlsTrack = track;
+        final label = PlaybackQualityHelper.normalizeQualityLabel(
+          null,
+          height: track.height,
+        );
+        _selectedResolution = label;
+        showToast('Quality • $label');
       }
+      _safeNotify();
+    } catch (e) {
+      debugPrint('[PlayerController] Error setting HLS track: $e');
     }
-
-    if (_isDisposed) return;
-
-    final targetSource = ExtractorLink(
-      sourceName: 'VCloud',
-      displayName: resKey.toUpperCase(),
-      url: streamUrl,
-      quality: qVal,
-    );
-
-    await _playSource(
-      targetSource,
-      startPosition: startSeconds,
-      skipServerExtraction: _isDirectMediaUrl(streamUrl),
-    );
   }
 
   /// Switch to a different direct server (e.g. "Server 2 (FSLv2)", "Server 1 (FSL)", "FastDL", "Pixeldrain")
   Future<void> switchServer(String serverName, String streamUrl) async {
     if (streamUrl.isEmpty) return;
+    onUserInteraction();
+    _failedCandidateUrls.remove(streamUrl);
     _selectedServer = serverName;
-    final currentPos = _position;
-    final startSeconds = currentPos.inMilliseconds / 1000.0;
+    final startSeconds = _position.inMilliseconds / 1000.0;
+    showToast('Server • $serverName', icon: Icons.dns_rounded);
 
     final targetSource = ExtractorLink(
       sourceName: serverName,
@@ -845,23 +1493,37 @@ class PlayerController extends ChangeNotifier {
       quality: _currentSource?.quality ?? 720,
     );
 
-    await _playSource(targetSource,
-        startPosition: startSeconds, skipServerExtraction: true);
+    await _playSource(
+      targetSource,
+      startPosition: startSeconds > 0 ? startSeconds : null,
+      skipServerExtraction: true,
+    );
   }
 
   /// Switch to a different source / resolution with timestamp preservation.
   Future<void> switchSource(ExtractorLink source) async {
-    final currentPos = _position;
-    await _playSource(source,
-        startPosition: currentPos.inMilliseconds / 1000.0);
+    onUserInteraction();
+    _failedCandidateUrls.remove(source.url);
+    _selectedResolution = _labelForSource(source);
+    final startSeconds = _position.inMilliseconds / 1000.0;
+    showToast('Source • ${source.displayName}', icon: Icons.dns_rounded);
+    await _playSource(
+      source,
+      startPosition: startSeconds > 0 ? startSeconds : null,
+    );
   }
 
   void _onPlayerEvent(BetterPlayerEvent event) {
     if (_isDisposed) return;
     switch (event.betterPlayerEventType) {
       case BetterPlayerEventType.initialized:
+        _startupStallTimer?.cancel();
+        _hasFirstFrameInitialized = true;
+        _statusDetailMessage = null;
         _state = PlaybackState.playing;
         _isPlaying = true;
+        _isAmbientPauseVisible = false;
+        _ambientPauseTimer?.cancel();
         _syncWakelockAndPip();
         _betterPlayerController?.setVolume(1.0);
         if (_playbackSpeed != 1.0) {
@@ -872,11 +1534,11 @@ class PlayerController extends ChangeNotifier {
           _duration = _betterPlayerController!
               .videoPlayerController!.value.duration!;
         }
-        if (_targetSeekPosition != null && _targetSeekPosition! > Duration.zero) {
+        if (_targetSeekPosition != null &&
+            _targetSeekPosition! > Duration.zero) {
           final currentPos =
               _betterPlayerController?.videoPlayerController?.value.position ??
                   Duration.zero;
-          // Only seek if `startAt` didn't already position ExoPlayer within 2s
           if ((currentPos - _targetSeekPosition!).abs() >
               const Duration(seconds: 2)) {
             _betterPlayerController?.seekTo(_targetSeekPosition!);
@@ -890,39 +1552,47 @@ class PlayerController extends ChangeNotifier {
           buffered: _buffered,
         );
         _updateTracksAndSubtitles();
+        _scheduleDelayedHlsTrackCheck();
+        _resetControlsTimer();
         _safeNotify();
         break;
       case BetterPlayerEventType.play:
+        _startupStallTimer?.cancel();
         _state = PlaybackState.playing;
         _isPlaying = true;
+        _isAmbientPauseVisible = false;
+        _ambientPauseTimer?.cancel();
         _syncWakelockAndPip();
         _betterPlayerController?.setVolume(1.0);
-        if (_audioTracks.isEmpty) {
+        if (_audioTracks.isEmpty || _hlsTracks.isEmpty) {
           _updateTracksAndSubtitles();
         }
+        _resetControlsTimer();
         _safeNotify();
         break;
       case BetterPlayerEventType.pause:
         _state = PlaybackState.paused;
         _isPlaying = false;
         _syncWakelockAndPip();
+        onPlayerPaused?.call();
+        _scheduleOrCancelAmbientPause();
         _safeNotify();
         break;
       case BetterPlayerEventType.bufferingStart:
         _state = PlaybackState.buffering;
+        _isAmbientPauseVisible = false;
+        _ambientPauseTimer?.cancel();
         _safeNotify();
         break;
       case BetterPlayerEventType.bufferingEnd:
         _state = _isPlaying ? PlaybackState.playing : PlaybackState.paused;
-        if (_audioTracks.isEmpty) {
+        if (_audioTracks.isEmpty || _hlsTracks.isEmpty) {
           _updateTracksAndSubtitles();
         }
+        _scheduleOrCancelAmbientPause();
         _safeNotify();
         break;
       case BetterPlayerEventType.changedSubtitles:
-        _updateTracksAndSubtitles();
-        _safeNotify();
-        break;
       case BetterPlayerEventType.tracksChanged:
         _updateTracksAndSubtitles();
         _safeNotify();
@@ -937,55 +1607,92 @@ class PlayerController extends ChangeNotifier {
       case BetterPlayerEventType.finished:
         _state = PlaybackState.completed;
         _isPlaying = false;
+        _isAmbientPauseVisible = false;
+        _ambientPauseTimer?.cancel();
+        _controlsVisible = true;
         _syncWakelockAndPip();
         onPlaybackComplete?.call();
         _safeNotify();
         break;
       case BetterPlayerEventType.exception:
-        final exDesc = event.parameters?['exception'];
+        final exDesc = event.parameters?['exception']?.toString();
         debugPrint('[PlayerController] Playback exception: $exDesc');
-        final resumeSec = (_targetSeekPosition ?? _position).inMilliseconds / 1000.0;
-        if (_currentServers.length > 1) {
-          final serverEntries = _currentServers.entries.toList();
-          final currentIdx = serverEntries.indexWhere((e) => e.key == _selectedServer);
-          final nextIdx = (currentIdx >= 0) ? currentIdx + 1 : 0;
-          if (nextIdx < serverEntries.length) {
-            final nextEntry = serverEntries[nextIdx];
-            debugPrint('[PlayerController] Auto failing over to backup server: ${nextEntry.key}');
-            _selectedServer = nextEntry.key;
-            _playSource(
-              ExtractorLink(
-                sourceName: nextEntry.key,
-                displayName: nextEntry.key,
-                url: nextEntry.value,
-                quality: _currentSource?.quality ?? 720,
-              ),
-              startPosition: resumeSec,
-              skipServerExtraction: true,
-            );
-            break;
-          }
-        }
-        if (_currentSource != null) {
-          final idx = _sources.indexOf(_currentSource!);
-          if (idx >= 0 && idx + 1 < _sources.length) {
-            _tryNextSource(_currentSource!, startPosition: resumeSec);
-            break;
-          }
-        }
-        _state = PlaybackState.error;
-        _isPlaying = false;
-        _syncWakelockAndPip();
-        _errorMessage = 'Playback error: ${exDesc ?? "Unknown error"}';
-        _safeNotify();
+        final resumeSec =
+            (_targetSeekPosition ?? _position).inMilliseconds / 1000.0;
+        unawaited(
+          _handlePlaybackFailureAndFallback(
+            failedSource: _currentSource,
+            resumeSeconds: resumeSec > 0 ? resumeSec : null,
+            reason: exDesc,
+          ),
+        );
         break;
       default:
         break;
     }
   }
 
+  void _scheduleDelayedHlsTrackCheck() {
+    _hlsTrackSyncTimer?.cancel();
+    _hlsTrackSyncTimer = Timer(const Duration(milliseconds: 650), () {
+      if (_isDisposed || _betterPlayerController == null) return;
+      _syncHlsTracksAndApplyDefault();
+    });
+  }
+
+  void _syncHlsTracksAndApplyDefault() {
+    final bp = _betterPlayerController;
+    if (bp == null) return;
+    final rawAsms = bp.betterPlayerAsmsTracks;
+    if (rawAsms.isEmpty) return;
+
+    // Filter meaningful video variant tracks and deduplicate by height
+    final byHeight = <int, BetterPlayerAsmsTrack>{};
+    for (final t in rawAsms) {
+      final h = t.height ?? 0;
+      if (h <= 0) continue;
+      final existing = byHeight[h];
+      if (existing == null || (t.bitrate ?? 0) > (existing.bitrate ?? 0)) {
+        byHeight[h] = t;
+      }
+    }
+    if (byHeight.isEmpty) return;
+
+    final sorted = byHeight.values.toList()
+      ..sort((a, b) => (b.height ?? 0).compareTo(a.height ?? 0));
+    _hlsTracks = sorted;
+
+    if (!_appliedPreferredHlsTrackForSource && !_userManuallyPickedQuality) {
+      _appliedPreferredHlsTrackForSource = true;
+      if (_preferredWatchQuality.isAuto) {
+        _currentHlsTrack = null;
+        _selectedResolution = 'Auto';
+      } else {
+        final chosen = PlaybackQualityHelper.pickBestCandidate<BetterPlayerAsmsTrack>(
+          _hlsTracks,
+          preferredQuality: _preferredWatchQuality.value,
+          heightOf: (t) => t.height,
+          bandwidthOf: (t) => t.bitrate,
+        );
+        if (chosen != null) {
+          try {
+            bp.setTrack(chosen);
+            _currentHlsTrack = chosen;
+            _selectedResolution = PlaybackQualityHelper.normalizeQualityLabel(
+              null,
+              height: chosen.height,
+            );
+          } catch (_) {}
+        }
+      }
+    }
+    _safeNotify();
+  }
+
   void _updateTracksAndSubtitles() {
     if (_betterPlayerController == null) return;
+    _syncHlsTracksAndApplyDefault();
+
     final vController = _betterPlayerController!.videoPlayerController;
     final nativeAudio = vController?.value.audioTracks ?? [];
     final nativeText = vController?.value.textTracks ?? [];
@@ -1032,7 +1739,6 @@ class PlayerController extends ChangeNotifier {
     // 2. Subtitles
     _subtitleNativeIndices.clear();
     if (nativeText.isNotEmpty) {
-      // First pass: count languages
       final langCounts = <String, int>{};
       for (final t in nativeText) {
         final code = (t['language'] as String? ?? '').toLowerCase();
@@ -1063,11 +1769,13 @@ class PlayerController extends ChangeNotifier {
         final nativeIdx = t['index'] as int? ?? i;
         _subtitleNativeIndices[subName] = nativeIdx;
 
-        generatedSources.add(BetterPlayerSubtitlesSource(
-          type: BetterPlayerSubtitlesSourceType.network,
-          name: subName,
-          selectedByDefault: t['selected'] as bool? ?? false,
-        ));
+        generatedSources.add(
+          BetterPlayerSubtitlesSource(
+            type: BetterPlayerSubtitlesSourceType.network,
+            name: subName,
+            selectedByDefault: t['selected'] as bool? ?? false,
+          ),
+        );
       }
 
       _subtitleSources = [
@@ -1082,10 +1790,13 @@ class PlayerController extends ChangeNotifier {
         final selIdx = nativeText.indexWhere((t) => t['selected'] == true);
         if (selIdx >= 0 && selIdx < generatedSources.length) {
           _currentSubtitleSource = generatedSources[selIdx];
-          final nativeIdx = _subtitleNativeIndices[_currentSubtitleSource!.name!] ?? selIdx;
-          _betterPlayerController?.setTextTrack(_currentSubtitleSource!.name, nativeIdx);
+          final nativeIdx =
+              _subtitleNativeIndices[_currentSubtitleSource!.name!] ?? selIdx;
+          _betterPlayerController?.setTextTrack(
+            _currentSubtitleSource!.name,
+            nativeIdx,
+          );
         } else {
-          // Auto-select first English track that is NOT forced (or first valid track)
           final engTracks = generatedSources
               .where((s) => (s.name ?? '').toLowerCase().contains('english'))
               .toList();
@@ -1093,9 +1804,12 @@ class PlayerController extends ChangeNotifier {
             (s) => !(s.name ?? '').toLowerCase().contains('forced'),
             orElse: () => engTracks.isNotEmpty
                 ? engTracks.first
-                : (generatedSources.isNotEmpty ? generatedSources.first : _subtitleSources.first),
+                : (generatedSources.isNotEmpty
+                    ? generatedSources.first
+                    : _subtitleSources.first),
           );
-          if (pick.type != BetterPlayerSubtitlesSourceType.none && pick.name != 'Off') {
+          if (pick.type != BetterPlayerSubtitlesSourceType.none &&
+              pick.name != 'Off') {
             _currentSubtitleSource = pick;
             final nativeIdx = _subtitleNativeIndices[pick.name!] ?? 0;
             _betterPlayerController?.setTextTrack(pick.name, nativeIdx);
@@ -1109,7 +1823,24 @@ class PlayerController extends ChangeNotifier {
     } else {
       final subs = _betterPlayerController!.betterPlayerSubtitlesSourceList;
       if (subs.isNotEmpty) {
-        _subtitleSources = subs;
+        final hasNone =
+            subs.any((s) => s.type == BetterPlayerSubtitlesSourceType.none);
+        _subtitleSources = [
+          if (!hasNone)
+            BetterPlayerSubtitlesSource(
+              type: BetterPlayerSubtitlesSourceType.none,
+              name: 'Off',
+            ),
+          ...subs.map(
+            (s) => s.type == BetterPlayerSubtitlesSourceType.none &&
+                    (s.name == null || s.name!.isEmpty)
+                ? BetterPlayerSubtitlesSource(
+                    type: BetterPlayerSubtitlesSourceType.none,
+                    name: 'Off',
+                  )
+                : s,
+          ),
+        ];
         if (!_subtitlesExplicitlyDisabled) {
           _currentSubtitleSource =
               _betterPlayerController!.betterPlayerSubtitlesSource ??
@@ -1121,7 +1852,9 @@ class PlayerController extends ChangeNotifier {
                   );
         } else {
           _currentSubtitleSource = _subtitleSources.firstWhere(
-            (s) => s.type == BetterPlayerSubtitlesSourceType.none || s.name == 'Off',
+            (s) =>
+                s.type == BetterPlayerSubtitlesSourceType.none ||
+                s.name == 'Off',
             orElse: () => _subtitleSources.first,
           );
           _betterPlayerController?.setTextTrack(null, -1);
@@ -1278,17 +2011,19 @@ class PlayerController extends ChangeNotifier {
     final c = (code ?? '').toLowerCase().trim();
     String l = (label ?? '').trim();
 
-    // Remove common watermarks like 1VegaMovies.tw or Vegamovies or Hubcloud
-    l = l.replaceAll(RegExp(r'(?:1)?vegamovies(?:\.tw|\.com)?', caseSensitive: false), '')
-         .replaceAll(RegExp(r'hubcloud(?:\.ninja|\.club)?', caseSensitive: false), '')
-         .replaceAll(RegExp(r'https?://\S+', caseSensitive: false), '')
-         .replaceAll(RegExp(r'www\.\S+', caseSensitive: false), '')
-         .replaceAll(RegExp(r'[\-_\[\]\(\)]+'), ' ')
-         .trim();
+    l = l
+        .replaceAll(
+            RegExp(r'(?:1)?vegamovies(?:\.tw|\.com)?', caseSensitive: false),
+            '')
+        .replaceAll(
+            RegExp(r'hubcloud(?:\.ninja|\.club)?', caseSensitive: false), '')
+        .replaceAll(RegExp(r'https?://\S+', caseSensitive: false), '')
+        .replaceAll(RegExp(r'www\.\S+', caseSensitive: false), '')
+        .replaceAll(RegExp(r'[\-_\[\]\(\)]+'), ' ')
+        .trim();
 
     String langName = '';
 
-    // 1. Try code if valid (not 'und', 'unk', 'mis', 'mul')
     if (c.isNotEmpty && c != 'und' && c != 'unk' && c != 'mis' && c != 'mul') {
       langName = _mapCodeToLanguageName(c);
       if (langName.isEmpty && (c.length == 2 || c.length == 3)) {
@@ -1296,7 +2031,6 @@ class PlayerController extends ChangeNotifier {
       }
     }
 
-    // 2. Try label if code didn't resolve
     if (langName.isEmpty && l.isNotEmpty) {
       final langsInLabel = _extractLanguagesFromText(l);
       if (langsInLabel.isNotEmpty) {
@@ -1306,7 +2040,6 @@ class PlayerController extends ChangeNotifier {
       }
     }
 
-    // 3. Try VcloudExtractorService().lastLanguages
     if (langName.isEmpty) {
       final lastLangs = VcloudExtractorService().lastLanguages;
       if (lastLangs.isNotEmpty && trackIndex < lastLangs.length) {
@@ -1314,14 +2047,13 @@ class PlayerController extends ChangeNotifier {
       }
     }
 
-    // 4. Try title or source displayName
     if (langName.isEmpty) {
       final scanText = '$_title ${_currentSource?.displayName ?? ''}';
       final langsInTitle = _extractLanguagesFromText(scanText);
       if (langsInTitle.isNotEmpty && trackIndex < langsInTitle.length) {
         langName = langsInTitle[trackIndex];
-      } else if (scanText.toLowerCase().contains('dual audio') || scanText.toLowerCase().contains('dual')) {
-        // Dual audio convention: Track 0 is Hindi, Track 1 is English
+      } else if (scanText.toLowerCase().contains('dual audio') ||
+          scanText.toLowerCase().contains('dual')) {
         if (trackIndex == 0) {
           langName = 'Hindi';
         } else if (trackIndex == 1) {
@@ -1330,7 +2062,6 @@ class PlayerController extends ChangeNotifier {
       }
     }
 
-    // 5. Final fallback - NEVER return 'UND' or 'und'
     if (langName.isEmpty || langName.toLowerCase() == 'und') {
       if (totalTracks == 1) {
         if (_title.toLowerCase().contains('hindi')) {
@@ -1341,9 +2072,13 @@ class PlayerController extends ChangeNotifier {
           langName = 'Default Audio';
         }
       } else {
-        if (trackIndex == 0 && (_title.toLowerCase().contains('hindi') || _title.toLowerCase().contains('dual'))) {
+        if (trackIndex == 0 &&
+            (_title.toLowerCase().contains('hindi') ||
+                _title.toLowerCase().contains('dual'))) {
           langName = 'Hindi';
-        } else if (trackIndex == 1 && (_title.toLowerCase().contains('english') || _title.toLowerCase().contains('dual'))) {
+        } else if (trackIndex == 1 &&
+            (_title.toLowerCase().contains('english') ||
+                _title.toLowerCase().contains('dual'))) {
           langName = 'English';
         } else {
           langName = 'Audio Track ${trackIndex + 1}';
@@ -1351,7 +2086,6 @@ class PlayerController extends ChangeNotifier {
       }
     }
 
-    // 6. Channel info
     if (channels != null && channels > 0) {
       if (channels == 6 && !langName.contains('5.1')) {
         langName = '$langName (5.1)';
@@ -1393,7 +2127,6 @@ class PlayerController extends ChangeNotifier {
       baseName = 'Subtitle';
     }
 
-    // Check tags: SDH, Forced, Full
     final lowerLabel = l.toLowerCase();
     String tag = '';
     if (lowerLabel.contains('forced')) {
@@ -1464,7 +2197,7 @@ class PlayerController extends ChangeNotifier {
     });
   }
 
-  // ─── Controls ──────────────────────────────────────────────────────────
+  // ─── Controls & Ambient Pause ──────────────────────────────────────────
 
   void togglePlayPause() {
     if (_isPlaying) {
@@ -1477,7 +2210,10 @@ class PlayerController extends ChangeNotifier {
   void play() {
     _isPlaying = true;
     _state = PlaybackState.playing;
+    _isAmbientPauseVisible = false;
+    _ambientPauseTimer?.cancel();
     _syncWakelockAndPip();
+    _resetControlsTimer();
     _safeNotify();
     _betterPlayerController?.play();
   }
@@ -1486,13 +2222,81 @@ class PlayerController extends ChangeNotifier {
     _isPlaying = false;
     _state = PlaybackState.paused;
     _syncWakelockAndPip();
+    _controlsTimer?.cancel();
+    onPlayerPaused?.call();
+    _scheduleOrCancelAmbientPause();
     _safeNotify();
     _betterPlayerController?.pause();
+  }
+
+  /// Exits Ambient Pause Info View and immediately resumes playback.
+  void resumeFromAmbientPause() {
+    _isAmbientPauseVisible = false;
+    _ambientPauseTimer?.cancel();
+    _controlsVisible = false;
+    play();
+  }
+
+  /// Exits Ambient Pause Info View back to interactive player controls and resets inactivity timer.
+  void dismissAmbientPauseToControls() {
+    if (!_isAmbientPauseVisible) return;
+    _isAmbientPauseVisible = false;
+    _controlsVisible = true;
+    _safeNotify();
+    _scheduleOrCancelAmbientPause();
+  }
+
+  /// Called on any user touch/drag/button interaction to reset auto-hide and ambient pause timers.
+  void onUserInteraction() {
+    _lastControlInteractionTime = DateTime.now();
+    if (_isAmbientPauseVisible) {
+      _isAmbientPauseVisible = false;
+      _controlsVisible = true;
+      _safeNotify();
+    }
+    _resetControlsTimer();
+    _scheduleOrCancelAmbientPause();
+  }
+
+  void _scheduleOrCancelAmbientPause() {
+    _ambientPauseTimer?.cancel();
+    final canShowAmbient = _hasFirstFrameInitialized &&
+        !_isPlaying &&
+        _state == PlaybackState.paused &&
+        !_isScrubbing &&
+        !_isModalOpen &&
+        !_isInPip &&
+        !_isLocked;
+
+    if (!canShowAmbient) {
+      if (_isAmbientPauseVisible) {
+        _isAmbientPauseVisible = false;
+      }
+      return;
+    }
+
+    if (_isAmbientPauseVisible) return;
+
+    _ambientPauseTimer = Timer(ambientPauseInactivityDelay, () {
+      if (_isDisposed) return;
+      if (_hasFirstFrameInitialized &&
+          !_isPlaying &&
+          _state == PlaybackState.paused &&
+          !_isScrubbing &&
+          !_isModalOpen &&
+          !_isInPip &&
+          !_isLocked) {
+        _isAmbientPauseVisible = true;
+        _controlsVisible = false;
+        _safeNotify();
+      }
+    });
   }
 
   void seekTo(Duration position) {
     final vp = _betterPlayerController?.videoPlayerController;
     if (vp == null || !vp.value.initialized) return;
+    _hasUserManuallySeeked = true;
     final clamped = position < Duration.zero
         ? Duration.zero
         : (_duration > Duration.zero && position > _duration
@@ -1507,11 +2311,13 @@ class PlayerController extends ChangeNotifier {
     );
     _betterPlayerController?.seekTo(clamped);
     _syncActiveSubtitleNotifier();
+    _scheduleOrCancelAmbientPause();
   }
 
   void seekRelative(Duration offset) {
     final vp = _betterPlayerController?.videoPlayerController;
     if (vp == null || !vp.value.initialized) return;
+    _hasUserManuallySeeked = true;
 
     final now = DateTime.now();
     Duration basePosition;
@@ -1541,54 +2347,70 @@ class PlayerController extends ChangeNotifier {
     onProgressUpdate?.call(_position, _duration);
     _betterPlayerController?.seekTo(clamped);
     _syncActiveSubtitleNotifier();
+    _scheduleOrCancelAmbientPause();
   }
 
-  /// Skip forward 10 seconds (CloudStream-style)
   void skipForward() {
     seekRelative(const Duration(seconds: 10));
   }
 
-  /// Skip backward 10 seconds (CloudStream-style)
   void skipBackward() {
     seekRelative(const Duration(seconds: -10));
   }
 
-  /// Navigate to next episode
   void nextEpisode() {
     if (!hasNextEpisode || _season == null || _episode == null) return;
     onNextEpisode?.call(_season!, _episode! + 1);
   }
 
-  /// Navigate to previous episode
   void previousEpisode() {
     if (!hasPreviousEpisode || _season == null || _episode == null) return;
     onPreviousEpisode?.call(_season!, _episode! - 1);
   }
 
-  void setPlaybackSpeed(double speed) {
+  void setPlaybackSpeed(double speed, {bool showHudToast = false}) {
     final clamped = speed.clamp(0.25, 2.0);
     _playbackSpeed = clamped;
     _betterPlayerController?.setSpeed(clamped);
+    if (showHudToast) {
+      showToast(
+        clamped == 1.0 ? 'Speed • Normal (1.0×)' : 'Speed • $clamped×',
+        icon: Icons.speed_rounded,
+      );
+    }
     _safeNotify();
   }
 
-  void setResizeMode(VideoResizeMode mode) {
+  void setResizeMode(VideoResizeMode mode, {bool showHudToast = false}) {
     _resizeMode = mode;
     _betterPlayerController?.setOverriddenFit(_getBetterPlayerFit());
+    if (showHudToast) {
+      final desc = switch (mode) {
+        VideoResizeMode.fit => 'Fit to Screen (Original)',
+        VideoResizeMode.fill => 'Zoomed to Fill',
+        VideoResizeMode.zoom => 'Stretched to Screen',
+      };
+      showToast(
+        desc,
+        icon: mode == VideoResizeMode.fit
+            ? Icons.fit_screen_rounded
+            : Icons.fullscreen_rounded,
+      );
+    }
     _safeNotify();
   }
 
-  /// Cycle through resize modes: fit → fill → zoom → fit
   void cycleResizeMode() {
+    onUserInteraction();
     switch (_resizeMode) {
       case VideoResizeMode.fit:
-        setResizeMode(VideoResizeMode.fill);
+        setResizeMode(VideoResizeMode.fill, showHudToast: true);
         break;
       case VideoResizeMode.fill:
-        setResizeMode(VideoResizeMode.zoom);
+        setResizeMode(VideoResizeMode.zoom, showHudToast: true);
         break;
       case VideoResizeMode.zoom:
-        setResizeMode(VideoResizeMode.fit);
+        setResizeMode(VideoResizeMode.fit, showHudToast: true);
         break;
     }
   }
@@ -1617,8 +2439,8 @@ class PlayerController extends ChangeNotifier {
 
   // ─── Audio Track Switching ─────────────────────────────────────────────
 
-  /// Set audio track by index from the available audio tracks list.
   void setAudioTrack(BetterPlayerAsmsAudioTrack track) {
+    onUserInteraction();
     if (_betterPlayerController == null) return;
     _currentAudioTrack = track;
     try {
@@ -1629,7 +2451,10 @@ class PlayerController extends ChangeNotifier {
         url: track.url,
       );
       _betterPlayerController!.setAudioTrack(trackToSet);
-      debugPrint('[PlayerController] Switched audio to: ${track.label ?? track.language} (id: ${track.id})');
+      showToast(
+        'Audio • ${track.label ?? track.language ?? "Default"}',
+        icon: Icons.graphic_eq_rounded,
+      );
     } catch (e) {
       debugPrint('[PlayerController] Error switching audio: $e');
     }
@@ -1638,8 +2463,8 @@ class PlayerController extends ChangeNotifier {
 
   // ─── Subtitle Track Switching ──────────────────────────────────────────
 
-  /// Set subtitle source from the available subtitle sources list.
   void setSubtitleSource(BetterPlayerSubtitlesSource source) {
+    onUserInteraction();
     if (_betterPlayerController == null) return;
     if (source.type == BetterPlayerSubtitlesSourceType.none ||
         source.name == 'Off') {
@@ -1656,20 +2481,22 @@ class PlayerController extends ChangeNotifier {
     final idx = nonNone.indexOf(source);
     final nativeIdx = _subtitleNativeIndices[source.name] ?? idx;
 
-    // Call native text track selection on ExoPlayer
-    _betterPlayerController!.setTextTrack(source.name, nativeIdx >= 0 ? nativeIdx : 0);
+    _betterPlayerController!.setTextTrack(
+      source.name,
+      nativeIdx >= 0 ? nativeIdx : 0,
+    );
 
-    // Also pass to BetterPlayer in case it has external parsed subtitles
     if (source.urls != null && source.urls!.isNotEmpty) {
       _betterPlayerController!.setupSubtitleSource(source);
     }
-    debugPrint(
-        '[PlayerController] Switched subtitle to: ${source.name} (index: $idx)');
+    showToast(
+      'Subtitles • ${source.name ?? "Enabled"}',
+      icon: Icons.subtitles_rounded,
+    );
     _syncActiveSubtitleNotifier();
     _safeNotify();
   }
 
-  /// Current active subtitle texts from either ExoPlayer cues or parsed subtitle files.
   List<String> get activeSubtitleTexts {
     if (!isSubtitleActive) return const [];
     final validExoCues =
@@ -1704,34 +2531,32 @@ class PlayerController extends ChangeNotifier {
     return const [];
   }
 
-  /// Disable subtitles.
   void disableSubtitles() {
+    onUserInteraction();
     _subtitlesExplicitlyDisabled = true;
     if (_betterPlayerController == null) return;
-    // Tell native ExoPlayer to disable subtitles
     _betterPlayerController!.setTextTrack(null, -1);
 
     final noneSource = _subtitleSources.firstWhere(
       (s) => s.type == BetterPlayerSubtitlesSourceType.none,
       orElse: () => BetterPlayerSubtitlesSource(
-          type: BetterPlayerSubtitlesSourceType.none, name: 'Off'),
+        type: BetterPlayerSubtitlesSourceType.none,
+        name: 'Off',
+      ),
     );
     _betterPlayerController!.setupSubtitleSource(noneSource);
     _currentSubtitleSource = noneSource;
     _currentCues = [];
+    showToast('Subtitles • Off', icon: Icons.subtitles_off_rounded);
     _syncActiveSubtitleNotifier();
-    debugPrint('[PlayerController] Disabled subtitles');
     _safeNotify();
   }
 
-  /// Check if audio tracks are available.
   bool get hasAudioTracks => _audioTracks.length > 1;
 
-  /// Check if subtitle sources are available.
   bool get hasSubtitles =>
       _subtitleSources.any((s) => s.type != BetterPlayerSubtitlesSourceType.none);
 
-  /// Check if a subtitle track is currently active (not off/none)
   bool get isSubtitleActive =>
       !_subtitlesExplicitlyDisabled &&
       _currentSubtitleSource != null &&
@@ -1747,27 +2572,26 @@ class PlayerController extends ChangeNotifier {
     _isScrubbing = scrubbing;
     if (scrubbing) {
       _controlsTimer?.cancel();
+      _ambientPauseTimer?.cancel();
+      _isAmbientPauseVisible = false;
       _controlsVisible = true;
     } else {
       _resetControlsTimer();
+      _scheduleOrCancelAmbientPause();
     }
   }
 
   DateTime? _lastControlInteractionTime;
   DateTime? get lastControlInteractionTime => _lastControlInteractionTime;
 
-  /// Returns true if the user recently tapped a control button (within 1000ms).
-  /// Used by gesture recognizers to prevent accidental double-tap seeks while rapidly tapping buttons.
   bool get isActivelyTappingControls {
     if (_lastControlInteractionTime == null) return false;
     return DateTime.now().difference(_lastControlInteractionTime!) <
         const Duration(milliseconds: 1000);
   }
 
-  /// Mark that a control button (e.g. skip forward, skip backward, play/pause) was tapped.
   void markControlInteraction() {
-    _lastControlInteractionTime = DateTime.now();
-    _resetControlsTimer();
+    onUserInteraction();
   }
 
   void setPipMode(bool inPip) {
@@ -1775,7 +2599,11 @@ class PlayerController extends ChangeNotifier {
     if (inPip) {
       _isModalOpen = false;
       _controlsVisible = false;
+      _isAmbientPauseVisible = false;
       _controlsTimer?.cancel();
+      _ambientPauseTimer?.cancel();
+    } else {
+      _scheduleOrCancelAmbientPause();
     }
     _safeNotify();
   }
@@ -1785,18 +2613,23 @@ class PlayerController extends ChangeNotifier {
     _isModalOpen = open;
     if (open) {
       _controlsTimer?.cancel();
+      _ambientPauseTimer?.cancel();
+      _isAmbientPauseVisible = false;
       _controlsVisible = true;
     } else {
       _resetControlsTimer();
+      _scheduleOrCancelAmbientPause();
     }
     _safeNotify();
   }
 
   void showControls() {
     if (_isLocked || _isInPip) return;
+    _isAmbientPauseVisible = false;
     _controlsVisible = true;
     _safeNotify();
     _resetControlsTimer();
+    _scheduleOrCancelAmbientPause();
   }
 
   void hideControls({bool force = false}) {
@@ -1804,10 +2637,15 @@ class PlayerController extends ChangeNotifier {
     _controlsVisible = false;
     _controlsTimer?.cancel();
     _safeNotify();
+    _scheduleOrCancelAmbientPause();
   }
 
   void toggleControls() {
     if (_isInPip) return;
+    if (_isAmbientPauseVisible) {
+      dismissAmbientPauseToControls();
+      return;
+    }
     if (_controlsVisible) {
       hideControls();
     } else {
@@ -1818,7 +2656,7 @@ class PlayerController extends ChangeNotifier {
   void _resetControlsTimer() {
     _controlsTimer?.cancel();
     if (_isModalOpen || _isScrubbing || _isInPip) return;
-    _controlsTimer = Timer(const Duration(seconds: 3), () {
+    _controlsTimer = Timer(const Duration(milliseconds: 3200), () {
       if (_isPlaying &&
           _controlsVisible &&
           !_isModalOpen &&
@@ -1833,6 +2671,12 @@ class PlayerController extends ChangeNotifier {
     _isLocked = !_isLocked;
     if (_isLocked) {
       _controlsVisible = false;
+      _isAmbientPauseVisible = false;
+      _ambientPauseTimer?.cancel();
+    } else {
+      _controlsVisible = true;
+      _resetControlsTimer();
+      _scheduleOrCancelAmbientPause();
     }
     _safeNotify();
   }
@@ -1844,8 +2688,13 @@ class PlayerController extends ChangeNotifier {
     final resumeSec = _position > Duration.zero
         ? _position.inMilliseconds / 1000.0
         : null;
+    _failedCandidateUrls.clear();
+    _failedResolutionTiers.clear();
+    _hlsAutoFallbackTried = false;
+    _extractionCompleted = false;
     _state = PlaybackState.extracting;
     _errorMessage = null;
+    _statusDetailMessage = null;
     _sources.clear();
     _providerStatuses.clear();
     _safeNotify();
@@ -1858,7 +2707,11 @@ class PlayerController extends ChangeNotifier {
   void dispose() {
     _isDisposed = true;
     _controlsTimer?.cancel();
+    _ambientPauseTimer?.cancel();
     _positionTimer?.cancel();
+    _startupStallTimer?.cancel();
+    _hlsTrackSyncTimer?.cancel();
+    _toastTimer?.cancel();
     try {
       WakelockPlus.disable();
     } catch (_) {}
@@ -1872,6 +2725,7 @@ class PlayerController extends ChangeNotifier {
     timelineNotifier.dispose();
     subtitleCuesNotifier.dispose();
     volumeNotifier.dispose();
+    toastNotifier.dispose();
     super.dispose();
   }
 }

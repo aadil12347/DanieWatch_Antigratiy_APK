@@ -9,10 +9,14 @@ import 'package:cached_network_image/cached_network_image.dart';
 import 'package:better_player_plus/better_player_plus.dart';
 
 import 'package:daniewatch_app/core/theme/app_theme.dart';
+import '../../../domain/models/content_detail.dart';
 import '../../providers/watch_history_provider.dart';
 import '../../providers/detail_provider.dart';
+import '../../providers/playback_settings_provider.dart';
 import '../../../pip/pip_controller.dart';
 import '../../../services/peachify_extractor.dart';
+import 'ambient_pause_overlay.dart';
+import 'frame_capture_helper.dart';
 import 'player_controller.dart';
 import 'player_gestures.dart';
 import 'vidstack/vidstack_player_overlay.dart';
@@ -74,12 +78,27 @@ class VideoPlayerScreen extends ConsumerStatefulWidget {
 
 class _VideoPlayerScreenState extends ConsumerState<VideoPlayerScreen>
     with WidgetsBindingObserver {
+  /// Wraps ONLY the live `BetterPlayer` `Texture` surface (below all HUD overlays).
+  final GlobalKey _videoSurfaceBoundaryKey = GlobalKey();
+
   late final PlayerController _controller;
   String? _resolvedLogoUrl;
   Timer? _progressSaveTimer;
   Timer? _bgPauseTimer;
+  Timer? _initialFrameCaptureTimer;
+
   bool _hasStartedPlaying = false;
   bool _isInPipMode = false;
+  bool _isExiting = false;
+  bool _isCapturingFrame = false;
+
+  // 3-second rewind tracking (prevents repeated -3s creep if closed before reaching saved mark)
+  double? _initialSavedSeconds;
+  double? _rewoundStartSeconds;
+
+  // Latest captured frame path + timestamp for Continue Watching
+  String? _latestCapturedThumbnailPath;
+  int? _latestThumbnailUpdatedAt;
 
   static final TextStyle _subtitleTextStyle = GoogleFonts.inter(
     color: const Color(0xFFF8F8FA),
@@ -106,43 +125,52 @@ class _VideoPlayerScreenState extends ConsumerState<VideoPlayerScreen>
     WidgetsBinding.instance.addObserver(this);
     _resolvedLogoUrl = widget.logoUrl;
 
-    // Immediately force landscape and immersive sticky UI
     _lockLandscape();
-
-    // Resolve TMDB logo if not provided
     _resolveLogoIfNeeded();
 
-    // Setup native ExoPlayer PlayerController
     _controller = PlayerController();
     _controller.addListener(_onControllerUpdate);
+    _controller.onPlayerPaused = _onPlayerPausedCaptureFrame;
 
-    // Setup PiP listeners
     _setupPipListeners();
 
-    // Periodic watch progress save
     _progressSaveTimer = Timer.periodic(const Duration(seconds: 10), (_) {
       _saveWatchProgress();
     });
 
-    double? effectiveStartPosition = widget.startPosition;
-    if (effectiveStartPosition == null &&
-        widget.tmdbId > 0 &&
-        ref.read(continueWatchingSettingsProvider)) {
+    // Resolve saved position and apply 3-second reverse resume ONCE
+    double? rawResumeSeconds = widget.startPosition;
+    if (widget.tmdbId > 0 && ref.read(continueWatchingSettingsProvider)) {
       final history = ref.read(watchHistoryProvider);
       for (final h in history) {
         final sameMedia = h.tmdbId == widget.tmdbId &&
             (widget.season == null || h.season == widget.season) &&
             (widget.episode == null || h.episode == widget.episode);
         if (sameMedia) {
-          if (h.currentTime > 5 && (h.duration <= 0 || h.progress < 0.95)) {
-            effectiveStartPosition = h.currentTime;
+          _latestCapturedThumbnailPath = h.thumbnailPath;
+          _latestThumbnailUpdatedAt = h.thumbnailUpdatedAt;
+          if (rawResumeSeconds == null &&
+              h.currentTime > 2 &&
+              !h.isFinished) {
+            rawResumeSeconds = h.currentTime;
           }
           break;
         }
       }
     }
 
-    // Start playback flow with native ExoPlayer
+    double? effectiveStartPosition;
+    if (rawResumeSeconds != null && rawResumeSeconds > 0) {
+      _initialSavedSeconds = rawResumeSeconds;
+      effectiveStartPosition =
+          WatchHistoryItem.computeResumePosition(rawResumeSeconds);
+      _rewoundStartSeconds = effectiveStartPosition;
+    }
+
+    final settingsState = ref.read(playbackSettingsProvider);
+    final preferredQuality =
+        settingsState.isLoaded ? settingsState.watchQuality : null;
+
     _controller.initialize(
       title: widget.title,
       tmdbId: widget.tmdbId,
@@ -151,7 +179,8 @@ class _VideoPlayerScreenState extends ConsumerState<VideoPlayerScreen>
       imdbId: widget.imdbId,
       season: widget.season,
       episode: widget.episode,
-      directUrl: (widget.isDirectLink || widget.isOffline) && widget.url.isNotEmpty
+      directUrl: (widget.isDirectLink || widget.isOffline) &&
+              widget.url.isNotEmpty
           ? widget.url
           : null,
       startPosition: effectiveStartPosition,
@@ -159,6 +188,8 @@ class _VideoPlayerScreenState extends ConsumerState<VideoPlayerScreen>
       streamResolver: widget.streamResolver,
       initialResolutionMap: widget.initialResolutionMap,
       resolutionMapResolver: widget.resolutionMapResolver,
+      extractedStreams: widget.extractedStreams,
+      preferredWatchQuality: preferredQuality,
     );
   }
 
@@ -169,6 +200,58 @@ class _VideoPlayerScreenState extends ConsumerState<VideoPlayerScreen>
           _hasStartedPlaying = true;
         });
       }
+      // Capture an initial clean frame shortly after first playback begins
+      _initialFrameCaptureTimer?.cancel();
+      _initialFrameCaptureTimer =
+          Timer(const Duration(milliseconds: 1600), () {
+        if (mounted && _hasStartedPlaying && !_isExiting) {
+          unawaited(_captureCurrentVideoFrame());
+        }
+      });
+    }
+  }
+
+  void _onPlayerPausedCaptureFrame() {
+    if (!mounted || !_hasStartedPlaying || _isInPipMode) return;
+    // Capture the crisp paused frame immediately while texture is steady on screen
+    Future<void>.delayed(const Duration(milliseconds: 60), () {
+      if (!mounted || !_hasStartedPlaying) return;
+      unawaited(
+        _captureCurrentVideoFrame().then((res) {
+          if (res != null && mounted) {
+            _saveWatchProgress();
+          }
+        }),
+      );
+    });
+  }
+
+  Future<CapturedFrameResult?> _captureCurrentVideoFrame() async {
+    if (!_hasStartedPlaying || widget.tmdbId <= 0 || _isCapturingFrame) {
+      return null;
+    }
+    final bp = _controller.betterPlayerController;
+    if (bp == null || bp.videoPlayerController?.value.initialized != true) {
+      return null;
+    }
+
+    _isCapturingFrame = true;
+    try {
+      final captured = await VideoFrameCaptureHelper.captureFromBoundary(
+        boundaryKey: _videoSurfaceBoundaryKey,
+        tmdbId: widget.tmdbId,
+        season: widget.season,
+        episode: widget.episode,
+        hasExistingValidCapture: _latestCapturedThumbnailPath != null &&
+            _latestCapturedThumbnailPath!.isNotEmpty,
+      );
+      if (captured != null) {
+        _latestCapturedThumbnailPath = captured.filePath;
+        _latestThumbnailUpdatedAt = captured.updatedAt;
+      }
+      return captured;
+    } finally {
+      _isCapturingFrame = false;
     }
   }
 
@@ -192,9 +275,17 @@ class _VideoPlayerScreenState extends ConsumerState<VideoPlayerScreen>
 
   void _resolveLogoIfNeeded() {
     if (_resolvedLogoUrl == null || _resolvedLogoUrl!.isEmpty) {
-      ref.read(
-        tmdbLogoProvider(TmdbLogoParams(tmdbId: widget.tmdbId, mediaType: widget.mediaType)).future,
-      ).then((logo) {
+      final normType =
+          (widget.mediaType == 'tv' || widget.mediaType == 'series')
+              ? 'tv'
+              : 'movie';
+      ref
+          .read(
+            tmdbLogoProvider(
+              TmdbLogoParams(tmdbId: widget.tmdbId, mediaType: normType),
+            ).future,
+          )
+          .then((logo) {
         if (mounted && logo != null && logo.isNotEmpty) {
           setState(() {
             _resolvedLogoUrl = logo;
@@ -215,8 +306,6 @@ class _VideoPlayerScreenState extends ConsumerState<VideoPlayerScreen>
 
     PipController.instance.onUserLeaveHint = () {
       if (!mounted) return;
-      // Only enter native PiP when actively playing; never hide controls without
-      // actually entering Android PiP (which previously soft-locked the UI).
       if (_controller.isPlaying && !_controller.isLocked) {
         _handlePip();
       }
@@ -242,27 +331,47 @@ class _VideoPlayerScreenState extends ConsumerState<VideoPlayerScreen>
   }
 
   void _saveWatchProgress() {
-    if (widget.tmdbId <= 0) return;
-    if (_controller.position == Duration.zero || _controller.duration == Duration.zero) {
-      return;
-    }
+    if (!_hasStartedPlaying || widget.tmdbId <= 0 || !mounted) return;
+    if (_controller.position <= Duration.zero) return;
 
     try {
       if (!ref.read(continueWatchingSettingsProvider)) return;
-      ref.read(watchHistoryProvider.notifier).saveProgress(
-            WatchHistoryItem(
-              tmdbId: widget.tmdbId,
-              mediaType: widget.mediaType,
-              title: widget.title,
-              posterUrl: widget.posterUrl,
-              backdropUrl: widget.backdropUrl,
-              season: widget.season,
-              episode: widget.episode,
-              currentTime: _controller.position.inSeconds.toDouble(),
-              duration: _controller.duration.inSeconds.toDouble(),
-              timestamp: DateTime.now().millisecondsSinceEpoch,
+
+      double saveSeconds = _controller.position.inMilliseconds / 1000.0;
+      // Guard: if we resumed 3s behind `_initialSavedSeconds` and the user closed
+      // before advancing past `_initialSavedSeconds` (without manually seeking),
+      // preserve `_initialSavedSeconds` so repeated open/close never creeps backward!
+      if (_initialSavedSeconds != null &&
+          _rewoundStartSeconds != null &&
+          !_controller.hasUserManuallySeeked &&
+          saveSeconds >= _rewoundStartSeconds! - 0.5 &&
+          saveSeconds < _initialSavedSeconds!) {
+        saveSeconds = _initialSavedSeconds!;
+      }
+
+      final now = DateTime.now().millisecondsSinceEpoch;
+      unawaited(
+        ref.read(watchHistoryProvider.notifier).saveProgress(
+              WatchHistoryItem(
+                tmdbId: widget.tmdbId,
+                mediaType: widget.mediaType,
+                title: widget.title,
+                posterUrl: widget.posterUrl,
+                backdropUrl: widget.backdropUrl,
+                thumbnailPath: _latestCapturedThumbnailPath,
+                thumbnailUpdatedAt: _latestThumbnailUpdatedAt ??
+                    (_latestCapturedThumbnailPath != null ? now : null),
+                playUrl: widget.isOffline
+                    ? (widget.originalUrl ?? widget.url)
+                    : null,
+                season: widget.season,
+                episode: widget.episode,
+                currentTime: saveSeconds,
+                duration: _controller.duration.inMilliseconds / 1000.0,
+                timestamp: now,
+              ),
             ),
-          );
+      );
     } catch (e) {
       debugPrint('[VideoPlayer] Error saving watch progress: $e');
     }
@@ -270,9 +379,18 @@ class _VideoPlayerScreenState extends ConsumerState<VideoPlayerScreen>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.paused) {
+    if (state == AppLifecycleState.inactive) {
+      if (_hasStartedPlaying &&
+          !_isInPipMode &&
+          !PipController.instance.isInPipMode) {
+        unawaited(
+          _captureCurrentVideoFrame().then((_) {
+            if (mounted) _saveWatchProgress();
+          }),
+        );
+      }
+    } else if (state == AppLifecycleState.paused) {
       _saveWatchProgress();
-      // Give Android PiP transition 350ms to settle; if not in PiP, pause audio
       _bgPauseTimer?.cancel();
       _bgPauseTimer = Timer(const Duration(milliseconds: 350), () {
         if (!mounted) return;
@@ -289,17 +407,46 @@ class _VideoPlayerScreenState extends ConsumerState<VideoPlayerScreen>
 
   @override
   void dispose() {
-    _saveWatchProgress();
     _bgPauseTimer?.cancel();
     _progressSaveTimer?.cancel();
+    _initialFrameCaptureTimer?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     PipController.instance.onPipModeChanged = null;
     PipController.instance.onUserLeaveHint = null;
     PipController.instance.onPipAction = null;
+    _controller.onPlayerPaused = null;
     _controller.removeListener(_onControllerUpdate);
     _controller.dispose();
     _restoreOrientations();
     super.dispose();
+  }
+
+  String? _resolveEpisodeTitleFromDetail(ContentDetail? detail) {
+    if (detail == null || widget.episode == null) return null;
+    final sNum = widget.season ?? 1;
+    if (detail.tmdbSeasons != null) {
+      for (final ts in detail.tmdbSeasons!) {
+        if (ts.seasonNumber == sNum && ts.episodes != null) {
+          for (final ep in ts.episodes!) {
+            if (ep.episodeNumber == widget.episode &&
+                ep.name != null &&
+                ep.name!.trim().isNotEmpty) {
+              return ep.name!.trim();
+            }
+          }
+        }
+      }
+    }
+    if (detail.episodesData != null) {
+      for (final ep in detail.episodesData!) {
+        if (ep.episodeNumber == widget.episode &&
+            ep.title != null &&
+            ep.title!.trim().isNotEmpty) {
+          return ep.title!.trim();
+        }
+      }
+    }
+    return null;
   }
 
   @override
@@ -309,12 +456,39 @@ class _VideoPlayerScreenState extends ConsumerState<VideoPlayerScreen>
         ? screenSize.width / screenSize.height
         : 16.0 / 9.0;
 
+    ContentDetail? detail;
+    if (widget.tmdbId > 0 && !widget.isOffline) {
+      final normType =
+          (widget.mediaType == 'tv' || widget.mediaType == 'series')
+              ? 'tv'
+              : 'movie';
+      detail = ref
+          .watch(
+            detailProvider(
+              DetailParams(tmdbId: widget.tmdbId, mediaType: normType),
+            ),
+          )
+          .valueOrNull;
+    }
+
+    final effectiveLogo = _resolvedLogoUrl?.isNotEmpty == true
+        ? _resolvedLogoUrl
+        : detail?.displayLogoUrl;
+    final effectiveYear = widget.year ?? detail?.releaseYear;
+    final effectiveRating =
+        (detail != null && detail.voteAverage > 0) ? detail.voteAverage : null;
+    final effectiveGenres = detail?.genres ?? const <String>[];
+    final effectiveDescription =
+        (widget.description != null && widget.description!.trim().isNotEmpty)
+            ? widget.description
+            : (detail?.overview ?? detail?.description);
+    final effectiveEpisodeTitle = _resolveEpisodeTitleFromDetail(detail);
+
     return PopScope(
       canPop: false,
       onPopInvokedWithResult: (didPop, _) {
         if (didPop) return;
         if (_controller.isLocked) {
-          // Block accidental system back gesture while screen lock is active
           return;
         }
         if (_controller.isModalOpen) {
@@ -346,26 +520,31 @@ class _VideoPlayerScreenState extends ConsumerState<VideoPlayerScreen>
             return Stack(
               fit: StackFit.expand,
               children: [
-                // 1. Native ExoPlayer Video Layer
+                // 1. Native ExoPlayer Video Surface ONLY (RepaintBoundary for live frame capture)
                 if (bp != null)
                   Positioned.fill(
                     child: RepaintBoundary(
-                      child: Center(
-                        child: AnimatedScale(
-                          scale: _controller.resizeMode == VideoResizeMode.fill
-                              ? 1.02
-                              : 1.0,
-                          duration: const Duration(milliseconds: 220),
-                          curve: Curves.easeOutCubic,
-                          child: BetterPlayer(
-                            controller: bp,
+                      key: _videoSurfaceBoundaryKey,
+                      child: ColoredBox(
+                        color: Colors.black,
+                        child: Center(
+                          child: AnimatedScale(
+                            scale:
+                                _controller.resizeMode == VideoResizeMode.fill
+                                    ? 1.02
+                                    : 1.0,
+                            duration: const Duration(milliseconds: 220),
+                            curve: Curves.easeOutCubic,
+                            child: BetterPlayer(
+                              controller: bp,
+                            ),
                           ),
                         ),
                       ),
                     ),
                   ),
 
-                // 2. Gesture Controls + Vidstack Player Overlay
+                // 2. Gesture Controls + Pro Vidstack Player Overlay
                 if (isReady && !_isInPipMode)
                   Positioned.fill(
                     child: RepaintBoundary(
@@ -380,13 +559,36 @@ class _VideoPlayerScreenState extends ConsumerState<VideoPlayerScreen>
                     ),
                   ),
 
-                // 3. Subtitle Layer
+                // 3. Paused Inactivity Ambient Movie Info Overlay (~3.3s idle while paused)
                 if (isReady && !_isInPipMode)
+                  Positioned.fill(
+                    child: AmbientPauseOverlay(
+                      controller: _controller,
+                      visible: _controller.isAmbientPauseVisible,
+                      title: widget.title,
+                      logoUrl: effectiveLogo,
+                      episodeTitle: effectiveEpisodeTitle,
+                      year: effectiveYear,
+                      rating: effectiveRating,
+                      genres: effectiveGenres,
+                      description: effectiveDescription,
+                      onBack: _handleBack,
+                    ),
+                  ),
+
+                // 4. Subtitle Layer
+                if (isReady &&
+                    !_isInPipMode &&
+                    !_controller.isAmbientPauseVisible)
                   _buildSubtitleOverlay(context),
 
-                // 4. Cinematic Landscape Loading / Pre-play Error Screen
+                // 5. Cinematic Landscape Loading / Pre-play Error Screen
                 if (!isReady && !_isInPipMode)
-                  _buildCinematicLoadingScreen(),
+                  _buildCinematicLoadingScreen(
+                    logoUrl: effectiveLogo,
+                    year: effectiveYear,
+                    description: effectiveDescription,
+                  ),
               ],
             );
           },
@@ -397,9 +599,13 @@ class _VideoPlayerScreenState extends ConsumerState<VideoPlayerScreen>
 
   // ─── Cinematic Landscape Loading Screen ──────────────────────────────────
 
-  Widget _buildCinematicLoadingScreen() {
+  Widget _buildCinematicLoadingScreen({
+    String? logoUrl,
+    int? year,
+    String? description,
+  }) {
     final backdrop = widget.backdropUrl ?? widget.posterUrl;
-    final logo = _resolvedLogoUrl;
+    final statusDetail = _controller.statusDetailMessage;
 
     return Positioned.fill(
       child: Container(
@@ -414,6 +620,7 @@ class _VideoPlayerScreenState extends ConsumerState<VideoPlayerScreen>
                   opacity: 0.38,
                   child: CachedNetworkImage(
                     imageUrl: backdrop,
+                    memCacheWidth: 960,
                     fit: BoxFit.cover,
                     errorWidget: (_, __, ___) => const SizedBox.expand(),
                   ),
@@ -438,7 +645,7 @@ class _VideoPlayerScreenState extends ConsumerState<VideoPlayerScreen>
               ),
             ),
 
-            // 3. Back Button (Top Left — Cinema Obsidian Disc)
+            // 3. Back Button (Top Left)
             Positioned(
               top: 14,
               left: 18,
@@ -478,14 +685,15 @@ class _VideoPlayerScreenState extends ConsumerState<VideoPlayerScreen>
                   crossAxisAlignment: CrossAxisAlignment.start,
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    if (logo != null && logo.isNotEmpty)
+                    if (logoUrl != null && logoUrl.isNotEmpty)
                       ConstrainedBox(
                         constraints: const BoxConstraints(
                           maxHeight: 68,
                           maxWidth: 280,
                         ),
                         child: CachedNetworkImage(
-                          imageUrl: logo,
+                          imageUrl: logoUrl,
+                          memCacheWidth: 560,
                           fit: BoxFit.contain,
                           alignment: Alignment.centerLeft,
                           errorWidget: (_, __, ___) => _buildTitleFallback(),
@@ -495,8 +703,10 @@ class _VideoPlayerScreenState extends ConsumerState<VideoPlayerScreen>
                       _buildTitleFallback(),
 
                     // Metadata Pills Row (Episode / Year)
-                    if ((widget.mediaType == 'tv' && widget.episode != null) ||
-                        widget.year != null)
+                    if (((widget.mediaType == 'tv' ||
+                                widget.mediaType == 'series') &&
+                            widget.episode != null) ||
+                        year != null)
                       Padding(
                         padding: const EdgeInsets.only(top: 10),
                         child: Wrap(
@@ -504,7 +714,8 @@ class _VideoPlayerScreenState extends ConsumerState<VideoPlayerScreen>
                           runSpacing: 6,
                           crossAxisAlignment: WrapCrossAlignment.center,
                           children: [
-                            if (widget.mediaType == 'tv' &&
+                            if ((widget.mediaType == 'tv' ||
+                                    widget.mediaType == 'series') &&
                                 widget.episode != null)
                               Container(
                                 padding: const EdgeInsets.symmetric(
@@ -512,7 +723,8 @@ class _VideoPlayerScreenState extends ConsumerState<VideoPlayerScreen>
                                   vertical: 3.5,
                                 ),
                                 decoration: BoxDecoration(
-                                  color: AppColors.primary.withValues(alpha: 0.22),
+                                  color:
+                                      AppColors.primary.withValues(alpha: 0.22),
                                   borderRadius: BorderRadius.circular(999),
                                   border: Border.all(
                                     color: AppColors.primaryOnGlass
@@ -530,7 +742,7 @@ class _VideoPlayerScreenState extends ConsumerState<VideoPlayerScreen>
                                   ),
                                 ),
                               ),
-                            if (widget.year != null)
+                            if (year != null)
                               Container(
                                 padding: const EdgeInsets.symmetric(
                                   horizontal: 9,
@@ -544,7 +756,7 @@ class _VideoPlayerScreenState extends ConsumerState<VideoPlayerScreen>
                                   ),
                                 ),
                                 child: Text(
-                                  '${widget.year}',
+                                  '$year',
                                   style: GoogleFonts.inter(
                                     color: Colors.white.withValues(alpha: 0.85),
                                     fontSize: 11.5,
@@ -558,8 +770,7 @@ class _VideoPlayerScreenState extends ConsumerState<VideoPlayerScreen>
                       ),
 
                     // Description
-                    if (widget.description != null &&
-                        widget.description!.isNotEmpty)
+                    if (description != null && description.isNotEmpty)
                       Padding(
                         padding: const EdgeInsets.only(top: 10),
                         child: ConstrainedBox(
@@ -567,7 +778,7 @@ class _VideoPlayerScreenState extends ConsumerState<VideoPlayerScreen>
                             maxWidth: MediaQuery.sizeOf(context).width * 0.62,
                           ),
                           child: Text(
-                            widget.description!,
+                            description,
                             maxLines: 2,
                             overflow: TextOverflow.ellipsis,
                             style: GoogleFonts.inter(
@@ -592,7 +803,8 @@ class _VideoPlayerScreenState extends ConsumerState<VideoPlayerScreen>
                                 color: const Color(0xE616141C),
                                 borderRadius: BorderRadius.circular(14),
                                 border: Border.all(
-                                  color: AppColors.error.withValues(alpha: 0.35),
+                                  color:
+                                      AppColors.error.withValues(alpha: 0.35),
                                 ),
                               ),
                               child: Row(
@@ -634,7 +846,8 @@ class _VideoPlayerScreenState extends ConsumerState<VideoPlayerScreen>
                                         vertical: 8,
                                       ),
                                       shape: RoundedRectangleBorder(
-                                        borderRadius: BorderRadius.circular(999),
+                                        borderRadius:
+                                            BorderRadius.circular(999),
                                       ),
                                     ),
                                   ),
@@ -667,15 +880,22 @@ class _VideoPlayerScreenState extends ConsumerState<VideoPlayerScreen>
                                     ),
                                   ),
                                   const SizedBox(width: 10),
-                                  Text(
-                                    _controller.state == PlaybackState.extracting
-                                        ? 'Preparing cinema stream…'
-                                        : 'Connecting to video…',
-                                    style: GoogleFonts.inter(
-                                      color: Colors.white.withValues(alpha: 0.92),
-                                      fontSize: 12.5,
-                                      fontWeight: FontWeight.w600,
-                                      letterSpacing: -0.1,
+                                  Flexible(
+                                    child: Text(
+                                      statusDetail ??
+                                          (_controller.state ==
+                                                  PlaybackState.extracting
+                                              ? 'Preparing ${_controller.selectedResolution} stream…'
+                                              : 'Connecting to ${_controller.selectedResolution} video…'),
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: GoogleFonts.inter(
+                                        color: Colors.white
+                                            .withValues(alpha: 0.92),
+                                        fontSize: 12.5,
+                                        fontWeight: FontWeight.w600,
+                                        letterSpacing: -0.1,
+                                      ),
                                     ),
                                   ),
                                 ],
@@ -711,11 +931,27 @@ class _VideoPlayerScreenState extends ConsumerState<VideoPlayerScreen>
     );
   }
 
-  // ─── Actions & Modals ───────────────────────────────────────────────────
+  // ─── Actions ────────────────────────────────────────────────────────────
 
-  void _handleBack() {
-    _saveWatchProgress();
-    Navigator.of(context).pop();
+  Future<void> _handleBack() async {
+    if (_isExiting) return;
+    _isExiting = true;
+
+    if (_hasStartedPlaying) {
+      // Capture live video frame BEFORE pausing/disposing so Continue Watching
+      // always displays the exact live frame without stalling navigation (<160ms cap).
+      try {
+        await _captureCurrentVideoFrame().timeout(
+          const Duration(milliseconds: 160),
+          onTimeout: () => null,
+        );
+      } catch (_) {}
+      _saveWatchProgress();
+    }
+
+    if (mounted) {
+      Navigator.of(context).pop();
+    }
   }
 
   Future<void> _handlePip() async {
@@ -727,8 +963,6 @@ class _VideoPlayerScreenState extends ConsumerState<VideoPlayerScreen>
       debugPrint('[VideoPlayer] PiP error: $e');
     }
   }
-
-
 
   Widget _buildSubtitleOverlay(BuildContext context) {
     if (!_controller.isSubtitleActive) {
@@ -794,5 +1028,4 @@ class _VideoPlayerScreenState extends ConsumerState<VideoPlayerScreen>
       },
     );
   }
-
 }
