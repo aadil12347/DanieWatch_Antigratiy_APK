@@ -1149,6 +1149,88 @@ final tmdbLogoProvider = FutureProvider.family<String?, TmdbLogoParams>(
   },
 );
 
+/// Fetches and caches the TMDB logo for a carousel ManifestItem.
+/// Resolves via detail page -> IMDb code (tt...) -> TMDB ID -> TMDB logo.
+final heroItemLogoProvider = FutureProvider.family<String?, ManifestItem>(
+  (ref, item) async {
+    try {
+      // 1. If item already has a logoUrl, return it immediately
+      if (item.logoUrl != null && item.logoUrl!.isNotEmpty) {
+        return item.logoUrl;
+      }
+
+      // 2. Obtain postUrl (from item or from scraper service map)
+      String? postUrl = item.postUrl;
+      if (postUrl == null || postUrl.isEmpty) {
+        postUrl = MovieSiteScraperService.instance.getPostUrl(item.id);
+      }
+
+      String? imdbId = item.imdbId;
+
+      // 3. If no imdbId, fetch detail page from postUrl and extract IMDb code
+      if ((imdbId == null || imdbId.isEmpty) &&
+          postUrl != null &&
+          postUrl.isNotEmpty) {
+        imdbId = await MovieSiteScraperService.instance
+            .fetchImdbIdFromPostUrl(postUrl);
+      }
+
+      int? tmdbId;
+      String mediaType = item.mediaType;
+
+      // 4. If we have an IMDb code (e.g. tt5675620), find TMDB details
+      if (imdbId != null && imdbId.isNotEmpty) {
+        final findData = await TmdbClient.instance.findByImdbId(imdbId);
+        if (findData != null) {
+          tmdbId = findData['id'] as int?;
+          final type = findData['media_type']?.toString();
+          if (type == 'tv' || type == 'movie') {
+            mediaType = type!;
+          }
+        }
+      }
+
+      // 5. If still no tmdbId, check if item.id is already a real TMDB ID
+      final isLegacyScrapedHash = item.postUrl != null &&
+          item.postUrl!.isNotEmpty &&
+          item.id >= 1000000 &&
+          (item.imdbId == null || item.imdbId!.isEmpty);
+      if (tmdbId == null &&
+          ManifestItem.isRealTmdbId(item.id) &&
+          !isLegacyScrapedHash) {
+        tmdbId = item.id;
+      }
+
+      // 6. Fallback: Search TMDB by clean title
+      if (tmdbId == null) {
+        final pureTitle = MovieSiteScraperService.extractPureTitle(item.title);
+        final searchResults = await TmdbClient.instance.searchMulti(
+          pureTitle.isNotEmpty ? pureTitle : item.cleanTitle,
+        );
+        if (searchResults.isNotEmpty) {
+          final firstMatch = searchResults.first;
+          tmdbId = firstMatch['id'] as int?;
+          final type = firstMatch['media_type']?.toString();
+          if (type == 'tv' || type == 'movie') {
+            mediaType = type!;
+          }
+        }
+      }
+
+      if (tmdbId == null) return null;
+
+      // Register the resolved real tmdbId & mediaType so taps open real detail screen
+      MovieSiteScraperService.instance
+          .registerResolvedTmdb(item.id, tmdbId, mediaType);
+
+      // 7. Fetch the logo
+      return await TmdbClient.instance.fetchTmdbLogo(tmdbId, mediaType);
+    } catch (_) {
+      return null;
+    }
+  },
+);
+
 // ─── Dynamic Trailer Provider (for Detail Screen) ────────────────────────────
 
 class TrailerParams {
