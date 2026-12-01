@@ -1,7 +1,8 @@
 // lib/presentation/widgets/quality_selector_sheet.dart
 // ─────────────────────────────────────────────────────────
 // Bottom sheet that shows all available qualities,
-// audio tracks, and subtitles.
+// audio tracks, and subtitles, with DefaultDownloadQuality
+// auto-selection and cascading resolution fallback.
 // ─────────────────────────────────────────────────────────
 
 import 'dart:async';
@@ -18,8 +19,8 @@ import '../../services/peachify_extractor.dart';
 import '../../core/utils/error_sanitizer.dart';
 import '../../core/utils/toast_utils.dart';
 import '../providers/download_modal_provider.dart';
+import '../providers/playback_settings_provider.dart';
 
-// ── What the user selected ────────────────────────────────
 // ── What the user selected ────────────────────────────────
 class DownloadSelection {
   final StreamVariant quality;
@@ -71,10 +72,13 @@ Future<DownloadSelection?> showQualitySelectorSheet({
   }
 
   final completer = Completer<DownloadSelection?>();
+  final sessionId = DownloadModalState.nextSessionId();
 
   ref.read(downloadModalProvider.notifier).state = DownloadModalState(
+    sessionId: sessionId,
     isOpen: true,
     isLoading: isLoading,
+    bypassAutoSelect: false,
     m3u8Url: m3u8Url,
     title: title,
     season: season,
@@ -136,7 +140,19 @@ class _QualitySelectorContentState
   int? _fileSizeBytes;
   String? _resolvedExtension;
 
-  Future<void> _fetchActualFileSize(String url, {Map<String, String>? headers}) async {
+  // ── Auto-selection session guards ───────────────────────
+  bool _isDisposed = false;
+  int _lastObservedSessionId = -1;
+  int _handledAutoSessionId = -1;
+  int _cancelledSessionId = -1;
+  int _graceExpiredForSession = -1;
+  int _autoLoadedStreamForSession = -1;
+  Timer? _autoFallbackGraceTimer;
+
+  Future<void> _fetchActualFileSize(
+    String url, {
+    Map<String, String>? headers,
+  }) async {
     if (url.isEmpty) return;
     if (url.startsWith('mock_vcloud://')) return;
 
@@ -160,13 +176,18 @@ class _QualitySelectorContentState
         if (headers != null) {
           headers.forEach((k, v) => request.headers.set(k, v));
         } else {
-          request.headers.set('User-Agent', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36');
+          request.headers.set(
+            'User-Agent',
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+          );
         }
         request.followRedirects = false;
         response = await request.close();
 
         final location = response.headers.value('location');
-        if (response.statusCode >= 300 && response.statusCode < 400 && location != null) {
+        if (response.statusCode >= 300 &&
+            response.statusCode < 400 &&
+            location != null) {
           if (location.startsWith('http')) {
             currentUrl = location;
           } else {
@@ -179,7 +200,8 @@ class _QualitySelectorContentState
       }
 
       // If HEAD fails or returns non-200/non-206, try GET with Range bytes=0-0
-      if (response == null || (response.statusCode != 200 && response.statusCode != 206)) {
+      if (response == null ||
+          (response.statusCode != 200 && response.statusCode != 206)) {
         redirectCount = 0;
         currentUrl = url;
         while (redirectCount < 5) {
@@ -188,13 +210,18 @@ class _QualitySelectorContentState
           if (headers != null) {
             headers.forEach((k, v) => request.headers.set(k, v));
           } else {
-            request.headers.set('User-Agent', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36');
+            request.headers.set(
+              'User-Agent',
+              'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+            );
           }
           request.followRedirects = false;
           response = await request.close();
 
           final location = response.headers.value('location');
-          if (response.statusCode >= 300 && response.statusCode < 400 && location != null) {
+          if (response.statusCode >= 300 &&
+              response.statusCode < 400 &&
+              location != null) {
             if (location.startsWith('http')) {
               currentUrl = location;
             } else {
@@ -207,9 +234,10 @@ class _QualitySelectorContentState
         }
       }
 
-      if (response != null && (response.statusCode == 200 || response.statusCode == 206)) {
+      if (response != null &&
+          (response.statusCode == 200 || response.statusCode == 206)) {
         int contentLength = response.headers.contentLength;
-        
+
         if (response.statusCode == 206) {
           final contentRange = response.headers.value('content-range');
           if (contentRange != null) {
@@ -225,8 +253,9 @@ class _QualitySelectorContentState
         }
 
         final contentType = response.headers.value('content-type');
-        final contentDisposition = response.headers.value('content-disposition');
-        
+        final contentDisposition =
+            response.headers.value('content-disposition');
+
         String? ext;
         if (contentDisposition != null) {
           final regExp = RegExp(r'filename="?([^"\s]+)"?');
@@ -239,7 +268,7 @@ class _QualitySelectorContentState
             }
           }
         }
-        
+
         if (ext == null && contentType != null) {
           if (contentType.contains('matroska') || contentType.contains('mkv')) {
             ext = '.mkv';
@@ -274,27 +303,273 @@ class _QualitySelectorContentState
   @override
   void initState() {
     super.initState();
+    _lastObservedSessionId = ref.read(downloadModalProvider).sessionId;
     if (widget.m3u8Url.isNotEmpty) {
       _internalLoading = true;
       _loadPlaylistFromUrl(widget.m3u8Url);
     } else {
       _internalLoading = false;
     }
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _evaluateAutoDownload();
+    });
   }
 
   @override
   void didUpdateWidget(QualitySelectorContent oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (widget.m3u8Url != oldWidget.m3u8Url && widget.m3u8Url.isNotEmpty) {
-      if (mounted) {
+    if (widget.m3u8Url != oldWidget.m3u8Url) {
+      if (widget.m3u8Url.isNotEmpty) {
+        if (mounted) {
+          setState(() {
+            _internalLoading = true;
+            _selectedStream = null;
+            _playlist = null;
+            _error = null;
+          });
+        }
+        _loadPlaylistFromUrl(widget.m3u8Url);
+      } else {
+        if (mounted) {
+          setState(() {
+            _internalLoading = false;
+            _selectedStream = null;
+            _playlist = null;
+            _error = null;
+          });
+        }
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          _evaluateAutoDownload();
+        });
+      }
+    }
+  }
+
+  @override
+  void dispose() {
+    _isDisposed = true;
+    _autoFallbackGraceTimer?.cancel();
+    super.dispose();
+  }
+
+  void _handleCancel() {
+    final activeSessionId = ref.read(downloadModalProvider).sessionId;
+    _cancelledSessionId = activeSessionId;
+    _autoFallbackGraceTimer?.cancel();
+    widget.onCancel();
+  }
+
+  String _preferredHighlightQualityValue(PlaybackSettingsState settings) {
+    if (!settings.downloadQuality.isAlwaysAsk) {
+      return settings.downloadQuality.value;
+    }
+    if (!settings.watchQuality.isAuto) {
+      return settings.watchQuality.value;
+    }
+    return '720p';
+  }
+
+  bool _matchesTargetTier(String? rawLabelOrRes, int? targetHeight) {
+    if (targetHeight == null) return false;
+    final h = PlaybackQualityHelper.parseHeight(rawLabelOrRes);
+    if (h == null) return false;
+    if (targetHeight >= 1000) return h >= 900 && h <= 1199;
+    if (targetHeight >= 680) return h >= 680 && h <= 899;
+    if (targetHeight >= 440) return h >= 440 && h <= 599;
+    return h >= 280 && h <= 439;
+  }
+
+  String _cleanResolutionLabel(String res) {
+    final rLower = res.toLowerCase();
+    if (rLower.contains('2160') || rLower.contains('4k')) return '4K';
+    if (rLower.contains('1080')) return '1080p';
+    if (rLower.contains('720')) return '720p';
+    if (rLower.contains('480')) return '480p';
+    if (rLower.contains('360')) return '360p';
+    return res;
+  }
+
+  void _evaluateAutoDownload() {
+    if (!mounted || _isDisposed) return;
+
+    final modalState = ref.read(downloadModalProvider);
+    if (!modalState.isOpen || modalState.sessionId <= 0) {
+      _autoFallbackGraceTimer?.cancel();
+      return;
+    }
+
+    if (modalState.sessionId != _lastObservedSessionId) {
+      _lastObservedSessionId = modalState.sessionId;
+      _autoFallbackGraceTimer?.cancel();
+    }
+
+    if (_cancelledSessionId == modalState.sessionId ||
+        _handledAutoSessionId == modalState.sessionId ||
+        modalState.bypassAutoSelect) {
+      return;
+    }
+
+    final settings = ref.read(playbackSettingsProvider);
+    if (!settings.isLoaded || settings.downloadQuality.isAlwaysAsk) {
+      return;
+    }
+
+    if (modalState.isLoading ||
+        _internalLoading ||
+        modalState.extractingResolution != null ||
+        _error != null) {
+      return;
+    }
+
+    final pref = settings.downloadQuality;
+    final capturedSessionId = modalState.sessionId;
+
+    // ── Path A: Direct availableResolutions map (VCloud / SitePost) ──
+    final resolutions = modalState.availableResolutions;
+    if (resolutions != null && resolutions.isNotEmpty) {
+      final hasExactTier =
+          resolutions.any((r) => _matchesTargetTier(r, pref.targetHeight));
+      final canResolveImmediately = hasExactTier ||
+          modalState.isMovie ||
+          resolutions.length > 1 ||
+          _graceExpiredForSession == capturedSessionId;
+
+      if (!canResolveImmediately) {
+        // TV episode seeded with a single resolution while background resolutions load:
+        // wait briefly so a 1080p/480p preference can match if available.
+        if (_autoFallbackGraceTimer == null ||
+            !_autoFallbackGraceTimer!.isActive) {
+          _autoFallbackGraceTimer = Timer(
+            const Duration(milliseconds: 800),
+            () {
+              if (!mounted || _isDisposed) return;
+              _graceExpiredForSession = capturedSessionId;
+              _evaluateAutoDownload();
+            },
+          );
+        }
+        return;
+      }
+
+      _autoFallbackGraceTimer?.cancel();
+      final bestRes = PlaybackQualityHelper.pickBestCandidate<String>(
+        resolutions,
+        preferredQuality: pref.value,
+        labelOf: (r) => r,
+      );
+      if (bestRes == null) return;
+
+      _handledAutoSessionId = capturedSessionId;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted || _isDisposed) return;
+        final latest = ref.read(downloadModalProvider);
+        if (!latest.isOpen ||
+            latest.sessionId != capturedSessionId ||
+            _cancelledSessionId == capturedSessionId ||
+            latest.bypassAutoSelect ||
+            latest.extractingResolution != null) {
+          return;
+        }
+        final cleanLabel = _cleanResolutionLabel(bestRes);
+        final isExact = _matchesTargetTier(bestRes, pref.targetHeight);
+        CustomToast.show(
+          context,
+          isExact
+              ? 'Downloading in $cleanLabel (Default)'
+              : '${pref.shortLabel} unavailable · Downloading in $cleanLabel',
+          type: ToastType.info,
+          icon: Icons.download_for_offline_rounded,
+        );
+        latest.onSelectResolution?.call(bestRes);
+      });
+      return;
+    }
+
+    // ── Path B1: Parsed M3U8 Playlist variants ───────────────────────
+    final playlist = _playlist;
+    if (playlist != null) {
+      _autoFallbackGraceTimer?.cancel();
+      final groupVariants = _getFilteredVariants(playlist, _selectedAudio);
+      final bestVariant = _pickBestVariantInGroup(
+            groupVariants,
+            preferredQuality: pref.value,
+            playlist: playlist,
+          ) ??
+          playlist.defaultVariant;
+      if (bestVariant == null) return;
+
+      _handledAutoSessionId = capturedSessionId;
+      if (_selectedVariant != bestVariant) {
         setState(() {
+          _selectedVariant = bestVariant;
+        });
+      }
+
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted || _isDisposed) return;
+        final latest = ref.read(downloadModalProvider);
+        if (!latest.isOpen ||
+            latest.sessionId != capturedSessionId ||
+            _cancelledSessionId == capturedSessionId ||
+            latest.bypassAutoSelect) {
+          return;
+        }
+        final displayLabel = _getVariantDisplayLabel(bestVariant);
+        final isExact = _matchesTargetTier(
+          bestVariant.resolution ?? displayLabel,
+          pref.targetHeight,
+        );
+        CustomToast.show(
+          context,
+          isExact
+              ? 'Downloading in $displayLabel (Default)'
+              : '${pref.shortLabel} unavailable · Downloading in $displayLabel',
+          type: ToastType.info,
+          icon: Icons.download_for_offline_rounded,
+        );
+        widget.onSelected(
+          DownloadSelection(
+            quality: bestVariant,
+            audioTrack: _selectedAudio,
+            subtitleTrack: _selectedSubtitle,
+            title: widget.title,
+            masterUrl: _selectedStream?.url ?? widget.m3u8Url,
+            headers: _selectedStream?.headers,
+            providerName: _selectedStream?.providerName,
+            fileExtension: _resolvedExtension,
+            fileSizeBytes: _fileSizeBytes,
+          ),
+        );
+      });
+      return;
+    }
+
+    // ── Path B2: Single stream server -> auto-load its M3U8 playlist ─
+    final streams = modalState.streams ?? const [];
+    if (widget.m3u8Url.isEmpty &&
+        _selectedStream == null &&
+        streams.length == 1 &&
+        _autoLoadedStreamForSession != capturedSessionId) {
+      _autoLoadedStreamForSession = capturedSessionId;
+      final singleStream = streams.first;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted || _isDisposed) return;
+        final latest = ref.read(downloadModalProvider);
+        if (!latest.isOpen ||
+            latest.sessionId != capturedSessionId ||
+            _cancelledSessionId == capturedSessionId ||
+            latest.bypassAutoSelect ||
+            _selectedStream != null) {
+          return;
+        }
+        setState(() {
+          _selectedStream = singleStream;
           _internalLoading = true;
-          _selectedStream = null;
           _playlist = null;
           _error = null;
         });
-      }
-      _loadPlaylistFromUrl(widget.m3u8Url);
+        _loadPlaylist(singleStream);
+      });
     }
   }
 
@@ -304,7 +579,7 @@ class _QualitySelectorContentState
       final payload = url.substring('mock_vcloud://'.length);
       final decodedJson = utf8.decode(base64Decode(payload));
       final Map<String, dynamic> resMap = jsonDecode(decodedJson);
-      
+
       final List<StreamVariant> variants = [];
       resMap.forEach((res, streamUrl) {
         int bandwidth = 1500000; // default 720p
@@ -328,10 +603,10 @@ class _QualitySelectorContentState
           resolution: resSize,
         ));
       });
-      
-      // Sort variants best to worst
+
+      // Sort variants worst to best (consistent with M3u8Parser)
       variants.sort((a, b) => a.bandwidth.compareTo(b.bandwidth));
-      
+
       return PlaylistInfo(
         variants: variants,
         audioTracks: [],
@@ -345,13 +620,20 @@ class _QualitySelectorContentState
   }
 
   void _onPlaylistLoaded(PlaylistInfo info) {
-    if (!mounted) return;
+    if (!mounted || _isDisposed) return;
+    final settings = ref.read(playbackSettingsProvider);
+    final preferredQuality = _preferredHighlightQualityValue(settings);
+
     setState(() {
       _playlist = info;
       _selectedAudio = info.defaultAudio;
       final groupVariants = _getFilteredVariants(info, _selectedAudio);
       if (groupVariants.isNotEmpty) {
-        _selectedVariant = _getDefaultVariantInGroup(groupVariants);
+        _selectedVariant = _pickBestVariantInGroup(
+          groupVariants,
+          preferredQuality: preferredQuality,
+          playlist: info,
+        );
       } else {
         _selectedVariant = info.defaultVariant;
       }
@@ -362,8 +644,13 @@ class _QualitySelectorContentState
     });
 
     if (_selectedVariant != null && !_selectedVariant!.url.contains('.m3u8')) {
-      _fetchActualFileSize(_selectedVariant!.url, headers: _selectedStream?.headers);
+      _fetchActualFileSize(
+        _selectedVariant!.url,
+        headers: _selectedStream?.headers,
+      );
     }
+
+    _evaluateAutoDownload();
   }
 
   Future<void> _loadPlaylistFromUrl(String url) async {
@@ -378,7 +665,7 @@ class _QualitySelectorContentState
       final info = await parser.parse(url);
       _onPlaylistLoaded(info);
     } catch (e) {
-      if (mounted) {
+      if (mounted && !_isDisposed) {
         setState(() {
           _error = ErrorSanitizer.sanitize(e);
           _internalLoading = false;
@@ -399,7 +686,7 @@ class _QualitySelectorContentState
       final info = await parser.parse(stream.url, headers: stream.headers);
       _onPlaylistLoaded(info);
     } catch (e) {
-      if (mounted) {
+      if (mounted && !_isDisposed) {
         CustomToast.show(
           context,
           'Link expired or access denied: ${stream.providerName}',
@@ -409,7 +696,8 @@ class _QualitySelectorContentState
 
         ref.read(downloadModalProvider.notifier).update((state) {
           final currentStreams = state.streams ?? [];
-          final filtered = currentStreams.where((s) => s.url != stream.url).toList();
+          final filtered =
+              currentStreams.where((s) => s.url != stream.url).toList();
           return state.copyWith(streams: filtered);
         });
 
@@ -426,26 +714,45 @@ class _QualitySelectorContentState
     }
   }
 
-  List<StreamVariant> _getFilteredVariants(PlaylistInfo playlist, AudioTrack? audio) {
+  List<StreamVariant> _getFilteredVariants(
+    PlaylistInfo playlist,
+    AudioTrack? audio,
+  ) {
     if (audio == null) return playlist.variants;
-    final filtered = playlist.variants.where((v) => v.audioGroupId == audio.groupId).toList();
+    final filtered =
+        playlist.variants.where((v) => v.audioGroupId == audio.groupId).toList();
     if (filtered.isEmpty) {
       return playlist.variants;
     }
     return filtered;
   }
 
-  StreamVariant? _getDefaultVariantInGroup(List<StreamVariant> groupVariants) {
+  StreamVariant? _pickBestVariantInGroup(
+    List<StreamVariant> groupVariants, {
+    required String preferredQuality,
+    PlaylistInfo? playlist,
+  }) {
     if (groupVariants.isEmpty) return null;
     if (groupVariants.length == 1) return groupVariants.first;
-    try {
-      return groupVariants.firstWhere((v) {
-        final res = v.resolution ?? '';
-        return res.contains('720') || res.contains('1280');
-      });
-    } catch (_) {
-      return groupVariants.last;
-    }
+    return PlaybackQualityHelper.pickBestCandidate<StreamVariant>(
+      groupVariants,
+      preferredQuality: preferredQuality,
+      heightOf: (v) => PlaybackQualityHelper.parseHeight(v.resolution),
+      labelOf: (v) =>
+          v.resolution ??
+          (playlist != null ? _getVariantDisplayLabelForPlaylist(playlist, v) : v.qualityLabel),
+      bandwidthOf: (v) => v.bandwidth,
+    );
+  }
+
+  StreamVariant? _getDefaultVariantInGroup(List<StreamVariant> groupVariants) {
+    final settings = ref.read(playbackSettingsProvider);
+    final preferredQuality = _preferredHighlightQualityValue(settings);
+    return _pickBestVariantInGroup(
+      groupVariants,
+      preferredQuality: preferredQuality,
+      playlist: _playlist,
+    );
   }
 
   void _onAudioTrackSelected(AudioTrack track) {
@@ -510,22 +817,22 @@ class _QualitySelectorContentState
 
     final trimmed = input.trim();
     if (mapping.containsKey(trimmed)) return mapping[trimmed]!;
-    
+
     final lower = trimmed.toLowerCase();
     if (mapping.containsKey(lower)) return mapping[lower]!;
-    
+
     return trimmed;
   }
 
   String _getAudioDisplayName(AudioTrack track) {
     String englishName = _mapNativeToEnglish(track.language);
     if (englishName == track.language || englishName == 'English') {
-       final nameMapped = _mapNativeToEnglish(track.name);
-       if (nameMapped != track.name) {
-         englishName = nameMapped;
-       } else {
-         englishName = track.name;
-       }
+      final nameMapped = _mapNativeToEnglish(track.name);
+      if (nameMapped != track.name) {
+        englishName = nameMapped;
+      } else {
+        englishName = track.name;
+      }
     }
     final flag = track.displayName.split(' ').first;
     return '$flag $englishName';
@@ -533,10 +840,22 @@ class _QualitySelectorContentState
 
   @override
   Widget build(BuildContext context) {
+    ref.listen<DownloadModalState>(downloadModalProvider, (_, __) {
+      _evaluateAutoDownload();
+    });
+    ref.listen<PlaybackSettingsState>(playbackSettingsProvider, (_, __) {
+      _evaluateAutoDownload();
+    });
+
     final modalState = ref.watch(downloadModalProvider);
+    final playbackSettings = ref.watch(playbackSettingsProvider);
     final isLoading = modalState.isLoading || _internalLoading;
     final streams = modalState.streams ?? [];
     final screenHeight = MediaQuery.of(context).size.height;
+
+    final hasAutoDefault =
+        !playbackSettings.downloadQuality.isAlwaysAsk &&
+        !modalState.bypassAutoSelect;
 
     return Container(
       padding: const EdgeInsets.only(bottom: 20),
@@ -556,9 +875,16 @@ class _QualitySelectorContentState
                   children: [
                     if (_selectedStream != null) ...[
                       IconButton(
-                        icon: const Icon(Icons.arrow_back_ios_new_rounded, color: Colors.white70, size: 18),
+                        icon: const Icon(
+                          Icons.arrow_back_ios_new_rounded,
+                          color: Colors.white70,
+                          size: 18,
+                        ),
                         onPressed: () {
                           HapticFeedback.lightImpact();
+                          ref
+                              .read(downloadModalProvider.notifier)
+                              .update((s) => s.copyWith(bypassAutoSelect: true));
                           setState(() {
                             _selectedStream = null;
                             _playlist = null;
@@ -576,8 +902,11 @@ class _QualitySelectorContentState
                         color: Colors.white.withValues(alpha: 0.12),
                         shape: BoxShape.circle,
                       ),
-                      child: const Icon(Icons.download_rounded,
-                          color: Colors.white, size: 22),
+                      child: const Icon(
+                        Icons.download_rounded,
+                        color: Colors.white,
+                        size: 22,
+                      ),
                     ),
                     const SizedBox(width: 12),
                     Expanded(
@@ -595,17 +924,22 @@ class _QualitySelectorContentState
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                           ),
-                          // Season/Episode label below the title
-                          if (!modalState.isMovie && 
-                              modalState.season != null && 
-                              modalState.episode != null &&
-                              modalState.season! > 0)
-                            Padding(
-                              padding: const EdgeInsets.only(top: 4),
-                              child: Row(
-                                children: [
+                          Padding(
+                            padding: const EdgeInsets.only(top: 4),
+                            child: Wrap(
+                              spacing: 6,
+                              runSpacing: 4,
+                              crossAxisAlignment: WrapCrossAlignment.center,
+                              children: [
+                                if (!modalState.isMovie &&
+                                    modalState.season != null &&
+                                    modalState.episode != null &&
+                                    modalState.season! > 0)
                                   Container(
-                                    padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 7,
+                                      vertical: 2,
+                                    ),
                                     decoration: BoxDecoration(
                                       color: Colors.white.withValues(alpha: 0.1),
                                       borderRadius: BorderRadius.circular(6),
@@ -619,13 +953,50 @@ class _QualitySelectorContentState
                                       ),
                                     ),
                                   ),
-                                ],
-                              ),
+                                if (hasAutoDefault)
+                                  GestureDetector(
+                                    onTap: () {
+                                      HapticFeedback.selectionClick();
+                                      _autoFallbackGraceTimer?.cancel();
+                                      ref
+                                          .read(downloadModalProvider.notifier)
+                                          .update(
+                                            (s) => s.copyWith(
+                                              bypassAutoSelect: true,
+                                            ),
+                                          );
+                                    },
+                                    child: Container(
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 7,
+                                        vertical: 2,
+                                      ),
+                                      decoration: BoxDecoration(
+                                        color: AppColors.primary
+                                            .withValues(alpha: 0.16),
+                                        borderRadius: BorderRadius.circular(6),
+                                        border: Border.all(
+                                          color: AppColors.primary
+                                              .withValues(alpha: 0.35),
+                                        ),
+                                      ),
+                                      child: Text(
+                                        'Default: ${playbackSettings.downloadQuality.shortLabel} · Change',
+                                        style: GoogleFonts.inter(
+                                          color: AppColors.primaryOnGlass,
+                                          fontSize: 10.5,
+                                          fontWeight: FontWeight.w700,
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                              ],
                             ),
+                          ),
                         ],
                       ),
                     ),
-                    _TactileCloseButton(onTap: widget.onCancel),
+                    _TactileCloseButton(onTap: _handleCancel),
                   ],
                 ),
               ),
@@ -636,11 +1007,12 @@ class _QualitySelectorContentState
                 _buildSkeleton()
               else if (_error != null)
                 _buildError()
-              else if (modalState.availableResolutions != null && modalState.availableResolutions!.isNotEmpty)
-                _buildResolutionList(modalState)
-              else if (_selectedStream == null)
+              else if (modalState.availableResolutions != null &&
+                  modalState.availableResolutions!.isNotEmpty)
+                _buildResolutionList(modalState, playbackSettings)
+              else if (_selectedStream == null && _playlist == null)
                 _buildStreamsList(streams)
-              else ...[
+              else if (_playlist != null) ...[
                 _buildSelectors(),
                 const SizedBox(height: 16),
                 _buildDownloadButton(),
@@ -683,29 +1055,35 @@ class _QualitySelectorContentState
         children: [
           const Icon(Icons.error_outline_rounded, color: Colors.red, size: 48),
           const SizedBox(height: 16),
-          const Text('Extraction failed',
-              style:
-                  TextStyle(color: Colors.white, fontWeight: FontWeight.bold)),
+          const Text(
+            'Extraction failed',
+            style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold),
+          ),
           const SizedBox(height: 8),
-          Text(_error ?? 'Unknown error',
-              textAlign: TextAlign.center,
-              style: const TextStyle(color: Colors.white38, fontSize: 12)),
+          Text(
+            _error ?? 'Unknown error',
+            textAlign: TextAlign.center,
+            style: const TextStyle(color: Colors.white38, fontSize: 12),
+          ),
           const SizedBox(height: 24),
           SizedBox(
             width: double.infinity,
             child: ElevatedButton(
-              onPressed: () => widget.onSelected(DownloadSelection(
-                quality: StreamVariant(url: widget.m3u8Url, bandwidth: 0),
-                audioTrack: null,
-                title: widget.title,
-                subtitleTrack: null,
-                masterUrl: widget.m3u8Url,
-              )),
+              onPressed: () => widget.onSelected(
+                DownloadSelection(
+                  quality: StreamVariant(url: widget.m3u8Url, bandwidth: 0),
+                  audioTrack: null,
+                  title: widget.title,
+                  subtitleTrack: null,
+                  masterUrl: widget.m3u8Url,
+                ),
+              ),
               style: ElevatedButton.styleFrom(
                 backgroundColor: Colors.white10,
                 foregroundColor: Colors.white,
                 shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(12)),
+                  borderRadius: BorderRadius.circular(12),
+                ),
               ),
               child: const Text('Download Original'),
             ),
@@ -715,15 +1093,16 @@ class _QualitySelectorContentState
     );
   }
 
-  String _getVariantDisplayLabel(StreamVariant v) {
-    final playlist = _playlist;
-    if (playlist == null) return v.badgeLabel;
-
+  String _getVariantDisplayLabelForPlaylist(
+    PlaylistInfo playlist,
+    StreamVariant v,
+  ) {
     final filtered = _getFilteredVariants(playlist, _selectedAudio);
     final sortedVariants = List<StreamVariant>.from(filtered)
       ..sort((a, b) => a.bandwidth.compareTo(b.bandwidth));
 
-    final uniqueResolutions = sortedVariants.map((sv) => sv.qualityLabel).toSet();
+    final uniqueResolutions =
+        sortedVariants.map((sv) => sv.qualityLabel).toSet();
     final isSingleResolution = uniqueResolutions.length <= 1;
     final index = sortedVariants.indexWhere((sv) => sv.url == v.url);
     final fbq = ref.read(downloadModalProvider).fallbackQuality;
@@ -754,8 +1133,15 @@ class _QualitySelectorContentState
     }
   }
 
+  String _getVariantDisplayLabel(StreamVariant v) {
+    final playlist = _playlist;
+    if (playlist == null) return v.badgeLabel;
+    return _getVariantDisplayLabelForPlaylist(playlist, v);
+  }
+
   String _estimateSizeForResolution(String res, int? runtimeMinutes) {
-    final mins = (runtimeMinutes != null && runtimeMinutes > 0) ? runtimeMinutes : 45;
+    final mins =
+        (runtimeMinutes != null && runtimeMinutes > 0) ? runtimeMinutes : 45;
     final rLower = res.toLowerCase();
     double mb;
     if (rLower.contains('2160') || rLower.contains('4k')) {
@@ -766,6 +1152,8 @@ class _QualitySelectorContentState
       mb = (mins * 60 * 2000000) / (8 * 1024 * 1024);
     } else if (rLower.contains('480')) {
       mb = (mins * 60 * 900000) / (8 * 1024 * 1024);
+    } else if (rLower.contains('360')) {
+      mb = (mins * 60 * 480000) / (8 * 1024 * 1024);
     } else {
       mb = (mins * 60 * 1500000) / (8 * 1024 * 1024);
     }
@@ -775,7 +1163,10 @@ class _QualitySelectorContentState
     return '~${mb.round()} MB';
   }
 
-  Widget _buildResolutionList(DownloadModalState modalState) {
+  Widget _buildResolutionList(
+    DownloadModalState modalState,
+    PlaybackSettingsState playbackSettings,
+  ) {
     final resolutions = modalState.availableResolutions ?? [];
     if (resolutions.isEmpty) {
       return const Padding(
@@ -786,7 +1177,11 @@ class _QualitySelectorContentState
             SizedBox(height: 16),
             Text(
               'No download resolutions available',
-              style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 16),
+              style: TextStyle(
+                color: Colors.white,
+                fontWeight: FontWeight.bold,
+                fontSize: 16,
+              ),
             ),
             SizedBox(height: 8),
             Text(
@@ -799,43 +1194,50 @@ class _QualitySelectorContentState
       );
     }
 
+    final preferredTier = _preferredHighlightQualityValue(playbackSettings);
+    final preferredRes = PlaybackQualityHelper.pickBestCandidate<String>(
+      resolutions,
+      preferredQuality: preferredTier,
+      labelOf: (r) => r,
+    );
+
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         const SizedBox(height: 6),
-        ...resolutions.map((res) => _buildResolutionCard(res, modalState)),
+        ...resolutions.map(
+          (res) => _buildResolutionCard(
+            res,
+            modalState,
+            isPreferred: res == preferredRes,
+            isFixedDefault: !playbackSettings.downloadQuality.isAlwaysAsk,
+          ),
+        ),
         const SizedBox(height: 12),
       ],
     );
   }
 
-  Widget _buildResolutionCard(String res, DownloadModalState modalState) {
+  Widget _buildResolutionCard(
+    String res,
+    DownloadModalState modalState, {
+    required bool isPreferred,
+    required bool isFixedDefault,
+  }) {
     final isExtracting = modalState.extractingResolution == res;
     final exactSize = modalState.resolutionSizes?[res];
     final isExact = exactSize != null && exactSize.isNotEmpty;
     final sizeEstimate = _estimateSizeForResolution(res, modalState.runtime);
     final displaySize = isExact ? exactSize : sizeEstimate;
-
-    // Clean label: e.g. "1080p", "720p", "480p", "4K"
-    final rLower = res.toLowerCase();
-    String qualityLabel;
-    if (rLower.contains('2160') || rLower.contains('4k')) {
-      qualityLabel = '4K';
-    } else if (rLower.contains('1080')) {
-      qualityLabel = '1080p';
-    } else if (rLower.contains('720')) {
-      qualityLabel = '720p';
-    } else if (rLower.contains('480')) {
-      qualityLabel = '480p';
-    } else {
-      qualityLabel = res;
-    }
+    final qualityLabel = _cleanResolutionLabel(res);
 
     return GestureDetector(
       onTap: isExtracting
           ? null
           : () {
               HapticFeedback.mediumImpact();
+              _handledAutoSessionId = modalState.sessionId;
+              _autoFallbackGraceTimer?.cancel();
               modalState.onSelectResolution?.call(res);
             },
       child: AnimatedContainer(
@@ -846,11 +1248,17 @@ class _QualitySelectorContentState
         decoration: BoxDecoration(
           color: isExtracting
               ? AppColors.primary.withValues(alpha: 0.14)
-              : AppColors.surfaceElevated,
+              : isPreferred
+                  ? AppColors.primary.withValues(alpha: 0.06)
+                  : AppColors.surfaceElevated,
           borderRadius: BorderRadius.circular(16),
           border: Border.all(
-            color: isExtracting ? AppColors.primary : AppColors.rimSubtle,
-            width: isExtracting ? 1.4 : 1.0,
+            color: isExtracting
+                ? AppColors.primary
+                : isPreferred
+                    ? AppColors.primary.withValues(alpha: 0.45)
+                    : AppColors.rimSubtle,
+            width: (isExtracting || isPreferred) ? 1.35 : 1.0,
           ),
         ),
         child: Row(
@@ -868,6 +1276,28 @@ class _QualitySelectorContentState
                 fontFeatures: AppTheme.tabularNums,
               ),
             ),
+            if (isPreferred) ...[
+              const SizedBox(width: 8),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                decoration: BoxDecoration(
+                  color: AppColors.primary.withValues(alpha: 0.16),
+                  borderRadius: BorderRadius.circular(6),
+                  border: Border.all(
+                    color: AppColors.primary.withValues(alpha: 0.35),
+                  ),
+                ),
+                child: Text(
+                  isFixedDefault ? 'DEFAULT' : 'PREFERRED',
+                  style: GoogleFonts.inter(
+                    color: AppColors.primaryOnGlass,
+                    fontSize: 9.5,
+                    fontWeight: FontWeight.w800,
+                    letterSpacing: 0.4,
+                  ),
+                ),
+              ),
+            ],
             const Spacer(),
             // Exact Size Pill
             Container(
@@ -920,11 +1350,15 @@ class _QualitySelectorContentState
                 shape: BoxShape.circle,
                 color: isExtracting
                     ? AppColors.primary.withValues(alpha: 0.15)
-                    : Colors.white.withValues(alpha: 0.06),
+                    : isPreferred
+                        ? AppColors.primary.withValues(alpha: 0.16)
+                        : Colors.white.withValues(alpha: 0.06),
                 border: Border.all(
                   color: isExtracting
                       ? AppColors.primary.withValues(alpha: 0.4)
-                      : Colors.white.withValues(alpha: 0.1),
+                      : isPreferred
+                          ? AppColors.primary.withValues(alpha: 0.35)
+                          : Colors.white.withValues(alpha: 0.1),
                   width: 1,
                 ),
               ),
@@ -961,7 +1395,11 @@ class _QualitySelectorContentState
             SizedBox(height: 16),
             Text(
               'No active servers available',
-              style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 16),
+              style: TextStyle(
+                color: Colors.white,
+                fontWeight: FontWeight.bold,
+                fontSize: 16,
+              ),
             ),
             SizedBox(height: 8),
             Text(
@@ -978,16 +1416,19 @@ class _QualitySelectorContentState
       children: [
         const Padding(
           padding: EdgeInsets.symmetric(horizontal: 20, vertical: 8),
-          child: Text('SELECT LANGUAGE / SERVER',
-              style: TextStyle(
-                  color: Colors.white38,
-                  fontSize: 11,
-                  fontWeight: FontWeight.w800,
-                  letterSpacing: 1)),
+          child: Text(
+            'SELECT LANGUAGE / SERVER',
+            style: TextStyle(
+              color: Colors.white38,
+              fontSize: 11,
+              fontWeight: FontWeight.w800,
+              letterSpacing: 1,
+            ),
+          ),
         ),
         ...streams.map((stream) {
           final displayName = stream.providerName;
-          
+
           return GestureDetector(
             onTap: () {
               HapticFeedback.lightImpact();
@@ -1009,7 +1450,11 @@ class _QualitySelectorContentState
               ),
               child: Row(
                 children: [
-                  const Icon(Icons.language_rounded, color: AppColors.primary, size: 20),
+                  const Icon(
+                    Icons.language_rounded,
+                    color: AppColors.primary,
+                    size: 20,
+                  ),
                   const SizedBox(width: 12),
                   Expanded(
                     child: Text(
@@ -1024,7 +1469,11 @@ class _QualitySelectorContentState
                     ),
                   ),
                   const SizedBox(width: 8),
-                  const Icon(Icons.chevron_right_rounded, color: Colors.white30, size: 20),
+                  const Icon(
+                    Icons.chevron_right_rounded,
+                    color: Colors.white30,
+                    size: 20,
+                  ),
                 ],
               ),
             ),
@@ -1047,22 +1496,30 @@ class _QualitySelectorContentState
         if (playlist.audioTracks.isNotEmpty) ...[
           const Padding(
             padding: EdgeInsets.symmetric(horizontal: 20, vertical: 8),
-            child: Text('AUDIO TRACK',
-                style: TextStyle(
-                    color: Colors.white38,
-                    fontSize: 11,
-                    fontWeight: FontWeight.w800,
-                    letterSpacing: 1)),
+            child: Text(
+              'AUDIO TRACK',
+              style: TextStyle(
+                color: Colors.white38,
+                fontSize: 11,
+                fontWeight: FontWeight.w800,
+                letterSpacing: 1,
+              ),
+            ),
           ),
           ...playlist.audioTracks.map((track) {
             final isSelected = _selectedAudio == track;
-            
+
             String displayLabel = _getAudioDisplayName(track);
-            if (playlist.audioTracks.length == 1 && ref.read(downloadModalProvider).fallbackLanguage != null) {
-              displayLabel = _mapNativeToEnglish(ref.read(downloadModalProvider).fallbackLanguage!);
+            if (playlist.audioTracks.length == 1 &&
+                ref.read(downloadModalProvider).fallbackLanguage != null) {
+              displayLabel = _mapNativeToEnglish(
+                ref.read(downloadModalProvider).fallbackLanguage!,
+              );
             }
 
-            final resCount = playlist.variants.where((v) => v.audioGroupId == track.groupId).length;
+            final resCount = playlist.variants
+                .where((v) => v.audioGroupId == track.groupId)
+                .length;
             final resText = resCount > 0 ? ' ($resCount Resolutions)' : '';
             final fullLabel = '$displayLabel$resText';
 
@@ -1078,7 +1535,10 @@ class _QualitySelectorContentState
                       : AppColors.surfaceElevated,
                   borderRadius: BorderRadius.circular(12),
                   border: Border.all(
-                      color: isSelected ? Colors.white.withValues(alpha: 0.8) : AppColors.border),
+                    color: isSelected
+                        ? Colors.white.withValues(alpha: 0.8)
+                        : AppColors.border,
+                  ),
                 ),
                 child: Row(
                   children: [
@@ -1086,15 +1546,20 @@ class _QualitySelectorContentState
                       child: Text(
                         fullLabel,
                         style: const TextStyle(
-                            color: Colors.white, fontWeight: FontWeight.w600),
+                          color: Colors.white,
+                          fontWeight: FontWeight.w600,
+                        ),
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                       ),
                     ),
                     const SizedBox(width: 8),
                     if (isSelected)
-                      const Icon(Icons.check_circle,
-                          color: Colors.white, size: 20),
+                      const Icon(
+                        Icons.check_circle,
+                        color: Colors.white,
+                        size: 20,
+                      ),
                   ],
                 ),
               ),
@@ -1123,7 +1588,10 @@ class _QualitySelectorContentState
                       _fileSizeBytes = null;
                     });
                     if (!v.url.contains('.m3u8')) {
-                      _fetchActualFileSize(v.url, headers: _selectedStream?.headers);
+                      _fetchActualFileSize(
+                        v.url,
+                        headers: _selectedStream?.headers,
+                      );
                     }
                   }
                 },
@@ -1136,7 +1604,10 @@ class _QualitySelectorContentState
                         : AppColors.surfaceElevated,
                     borderRadius: BorderRadius.circular(12),
                     border: Border.all(
-                        color: isSelected ? Colors.white.withValues(alpha: 0.8) : AppColors.border),
+                      color: isSelected
+                          ? Colors.white.withValues(alpha: 0.8)
+                          : AppColors.border,
+                    ),
                   ),
                   alignment: Alignment.center,
                   child: Text(
@@ -1167,15 +1638,20 @@ class _QualitySelectorContentState
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Text('SUBTITLES',
-                          style: TextStyle(
-                              color: Colors.white38,
-                              fontSize: 11,
-                              fontWeight: FontWeight.w800,
-                              letterSpacing: 1)),
+                      Text(
+                        'SUBTITLES',
+                        style: TextStyle(
+                          color: Colors.white38,
+                          fontSize: 11,
+                          fontWeight: FontWeight.w800,
+                          letterSpacing: 1,
+                        ),
+                      ),
                       SizedBox(height: 4),
-                      Text('Include subtitles in download',
-                          style: TextStyle(color: Colors.white54, fontSize: 13)),
+                      Text(
+                        'Include subtitles in download',
+                        style: TextStyle(color: Colors.white54, fontSize: 13),
+                      ),
                     ],
                   ),
                 ),
@@ -1208,11 +1684,11 @@ class _QualitySelectorContentState
       }
       final quality = _getVariantDisplayLabel(_selectedVariant!);
       parts.add(quality);
-      
+
       if (_selectedSubtitle != null) {
         parts.add('+ Sub');
       }
-      
+
       buttonLabel = 'Download · ${parts.join(" ")}';
     }
 
@@ -1224,30 +1700,37 @@ class _QualitySelectorContentState
         child: ElevatedButton(
           onPressed: _selectedVariant != null
               ? () {
-                  widget.onSelected(DownloadSelection(
-                    quality: _selectedVariant!,
-                    audioTrack: _selectedAudio,
-                    subtitleTrack: _selectedSubtitle,
-                    title: widget.title,
-                    masterUrl: _selectedStream?.url ?? widget.m3u8Url,
-                    headers: _selectedStream?.headers,
-                    providerName: _selectedStream?.providerName,
-                    fileExtension: _resolvedExtension,
-                    fileSizeBytes: _fileSizeBytes,
-                  ));
+                  _handledAutoSessionId =
+                      ref.read(downloadModalProvider).sessionId;
+                  _autoFallbackGraceTimer?.cancel();
+                  widget.onSelected(
+                    DownloadSelection(
+                      quality: _selectedVariant!,
+                      audioTrack: _selectedAudio,
+                      subtitleTrack: _selectedSubtitle,
+                      title: widget.title,
+                      masterUrl: _selectedStream?.url ?? widget.m3u8Url,
+                      headers: _selectedStream?.headers,
+                      providerName: _selectedStream?.providerName,
+                      fileExtension: _resolvedExtension,
+                      fileSizeBytes: _fileSizeBytes,
+                    ),
+                  );
                 }
               : null,
           style: ElevatedButton.styleFrom(
             backgroundColor: AppColors.primary,
             foregroundColor: Colors.white,
             disabledBackgroundColor: AppColors.border.withValues(alpha: 0.3),
-            shape:
-                RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(16),
+            ),
             elevation: 0,
           ),
-          child: Text(buttonLabel,
-              style:
-                  const TextStyle(fontSize: 16, fontWeight: FontWeight.w800)),
+          child: Text(
+            buttonLabel,
+            style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w800),
+          ),
         ),
       ),
     );

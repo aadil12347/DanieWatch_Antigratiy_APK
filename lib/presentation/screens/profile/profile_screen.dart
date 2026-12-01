@@ -1,10 +1,12 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:go_router/go_router.dart';
 import '../../providers/auth_provider.dart';
 import '../../providers/admin_provider.dart';
+import '../../providers/playback_settings_provider.dart';
 import '../../providers/support_provider.dart';
 import '../../widgets/user_avatar.dart';
 import '../../widgets/settings_tile.dart';
@@ -306,6 +308,7 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
     final isAdminAsync = ref.watch(isAdminProvider);
     final isAdmin = isAdminAsync.valueOrNull ?? false;
     final historyEnabled = ref.watch(continueWatchingSettingsProvider);
+    final playbackSettings = ref.watch(playbackSettingsProvider);
 
     return Padding(
       padding: EdgeInsets.symmetric(horizontal: Responsive(context).w(20)),
@@ -348,6 +351,37 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
             infoText: 'TikTok Gaming Incentive Program Guide',
             accentColor: const Color(0xFF10B981),
             onTap: () => context.push('/earn-money'),
+          ),
+
+          const SizedBox(height: 20),
+
+          // Playback & Downloads section
+          _buildSectionHeader('PLAYBACK & DOWNLOADS', AppColors.textMuted),
+          const SizedBox(height: 8),
+          SettingsTile(
+            icon: Icons.hd_rounded,
+            title: 'Default Watch Quality',
+            subtitle:
+                '${playbackSettings.watchQuality.label} · Auto-fallback if unavailable',
+            accentColor: AppColors.primary,
+            trailing: _buildQualityValueBadge(
+              playbackSettings.watchQuality.shortLabel,
+              AppColors.primary,
+            ),
+            onTap: () => showWatchQualityPickerSheet(context, ref),
+          ),
+          SettingsTile(
+            icon: Icons.download_for_offline_rounded,
+            title: 'Default Download Quality',
+            subtitle: playbackSettings.downloadQuality.isAlwaysAsk
+                ? 'Always Ask · Choose quality before downloading'
+                : '${playbackSettings.downloadQuality.label} · Auto-selects on download',
+            accentColor: const Color(0xFF0EA5E9),
+            trailing: _buildQualityValueBadge(
+              playbackSettings.downloadQuality.shortLabel,
+              const Color(0xFF0EA5E9),
+            ),
+            onTap: () => showDownloadQualityPickerSheet(context, ref),
           ),
 
           const SizedBox(height: 20),
@@ -551,7 +585,7 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
     );
 
     if (confirm == true) {
-      if (!mounted) return;
+      if (!context.mounted) return;
 
       // Show lightweight sign-out overlay while session cleanup completes
       showGeneralDialog(
@@ -600,5 +634,412 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
         RestartWidget.restartApp(context);
       }
     }
+  }
+
+  Widget _buildQualityValueBadge(String label, Color accent) {
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Container(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+          decoration: BoxDecoration(
+            color: accent.withValues(alpha: 0.14),
+            borderRadius: BorderRadius.circular(999),
+            border: Border.all(color: accent.withValues(alpha: 0.30)),
+          ),
+          child: Text(
+            label,
+            style: GoogleFonts.inter(
+              fontSize: 11.5,
+              fontWeight: FontWeight.w700,
+              color: Colors.white,
+              fontFeatures: AppTheme.tabularNums,
+            ),
+          ),
+        ),
+        const SizedBox(width: 4),
+        Icon(
+          Icons.chevron_right_rounded,
+          color: AppColors.textMuted.withValues(alpha: 0.5),
+          size: 20,
+        ),
+      ],
+    );
+  }
+}
+
+/// Opens the dark-themed bottom sheet picker for [DefaultWatchQuality].
+Future<void> showWatchQualityPickerSheet(
+  BuildContext context,
+  WidgetRef ref,
+) async {
+  HapticFeedback.lightImpact();
+  final current = ref.read(playbackSettingsProvider).watchQuality;
+
+  final chosen = await showModalBottomSheet<DefaultWatchQuality>(
+    context: context,
+    useRootNavigator: true,
+    isScrollControlled: true,
+    backgroundColor: Colors.transparent,
+    builder: (sheetContext) {
+      return _QualityPickerBottomSheet<DefaultWatchQuality>(
+        title: 'Default Watch Quality',
+        subtitle:
+            'Preferred starting resolution for movies & episodes. Automatically falls back if a stream tier is unavailable.',
+        headerIcon: Icons.hd_rounded,
+        accentColor: AppColors.primary,
+        options: DefaultWatchQuality.values,
+        selected: current,
+        labelOf: (o) => o.label,
+        descriptionOf: (o) => o.description,
+        badgeOf: (o) {
+          switch (o) {
+            case DefaultWatchQuality.auto:
+              return 'AUTO';
+            case DefaultWatchQuality.p1080:
+              return 'FHD';
+            case DefaultWatchQuality.p720:
+              return 'HD';
+            case DefaultWatchQuality.p480:
+              return 'SD';
+            case DefaultWatchQuality.p360:
+              return 'SAVER';
+          }
+        },
+        isRecommended: (o) => o == DefaultWatchQuality.p720,
+      );
+    },
+  );
+
+  if (chosen != null && chosen != current) {
+    await ref.read(playbackSettingsProvider.notifier).setWatchQuality(chosen);
+    if (context.mounted) {
+      CustomToast.show(
+        context,
+        'Default watch quality: ${chosen.label}',
+        type: ToastType.success,
+        icon: Icons.hd_rounded,
+      );
+    }
+  }
+}
+
+/// Opens the dark-themed bottom sheet picker for [DefaultDownloadQuality].
+Future<void> showDownloadQualityPickerSheet(
+  BuildContext context,
+  WidgetRef ref,
+) async {
+  HapticFeedback.lightImpact();
+  final current = ref.read(playbackSettingsProvider).downloadQuality;
+
+  final chosen = await showModalBottomSheet<DefaultDownloadQuality>(
+    context: context,
+    useRootNavigator: true,
+    isScrollControlled: true,
+    backgroundColor: Colors.transparent,
+    builder: (sheetContext) {
+      return _QualityPickerBottomSheet<DefaultDownloadQuality>(
+        title: 'Default Download Quality',
+        subtitle:
+            'Pick "Always Ask" to choose each time, or select a fixed resolution to start downloads automatically.',
+        headerIcon: Icons.download_for_offline_rounded,
+        accentColor: const Color(0xFF0EA5E9),
+        options: DefaultDownloadQuality.values,
+        selected: current,
+        labelOf: (o) => o.label,
+        descriptionOf: (o) => o.description,
+        badgeOf: (o) {
+          switch (o) {
+            case DefaultDownloadQuality.ask:
+              return 'ASK';
+            case DefaultDownloadQuality.p1080:
+              return 'FHD';
+            case DefaultDownloadQuality.p720:
+              return 'HD';
+            case DefaultDownloadQuality.p480:
+              return 'SD';
+            case DefaultDownloadQuality.p360:
+              return 'SAVER';
+          }
+        },
+        isRecommended: (o) => o == DefaultDownloadQuality.p720,
+      );
+    },
+  );
+
+  if (chosen != null && chosen != current) {
+    await ref
+        .read(playbackSettingsProvider.notifier)
+        .setDownloadQuality(chosen);
+    if (context.mounted) {
+      CustomToast.show(
+        context,
+        chosen.isAlwaysAsk
+            ? 'Download quality set to Always Ask'
+            : 'Default download quality: ${chosen.label}',
+        type: ToastType.success,
+        icon: Icons.download_done_rounded,
+      );
+    }
+  }
+}
+
+class _QualityPickerBottomSheet<T> extends StatelessWidget {
+  final String title;
+  final String subtitle;
+  final IconData headerIcon;
+  final Color accentColor;
+  final List<T> options;
+  final T selected;
+  final String Function(T option) labelOf;
+  final String Function(T option) descriptionOf;
+  final String Function(T option) badgeOf;
+  final bool Function(T option)? isRecommended;
+
+  const _QualityPickerBottomSheet({
+    required this.title,
+    required this.subtitle,
+    required this.headerIcon,
+    required this.accentColor,
+    required this.options,
+    required this.selected,
+    required this.labelOf,
+    required this.descriptionOf,
+    required this.badgeOf,
+    this.isRecommended,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final maxSheetHeight = MediaQuery.sizeOf(context).height * 0.85;
+
+    return Container(
+      constraints: BoxConstraints(maxHeight: maxSheetHeight),
+      decoration: const BoxDecoration(
+        color: AppColors.surface,
+        borderRadius: BorderRadius.vertical(top: Radius.circular(26)),
+        border: Border(
+          top: BorderSide(color: AppColors.rimMedium, width: 1),
+        ),
+      ),
+      child: SafeArea(
+        top: false,
+        child: SingleChildScrollView(
+          physics: const BouncingScrollPhysics(),
+          padding: const EdgeInsets.fromLTRB(20, 12, 20, 24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              // Drag handle
+              Center(
+                child: Container(
+                  width: 38,
+                  height: 4,
+                  decoration: BoxDecoration(
+                    color: Colors.white.withValues(alpha: 0.18),
+                    borderRadius: BorderRadius.circular(999),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 18),
+              // Header
+              Row(
+                children: [
+                  Container(
+                    padding: const EdgeInsets.all(10),
+                    decoration: BoxDecoration(
+                      color: accentColor.withValues(alpha: 0.15),
+                      borderRadius: BorderRadius.circular(13),
+                      border: Border.all(
+                        color: accentColor.withValues(alpha: 0.30),
+                      ),
+                    ),
+                    child: Icon(headerIcon, color: accentColor, size: 21),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Text(
+                      title,
+                      style: GoogleFonts.plusJakartaSans(
+                        color: AppColors.textPrimary,
+                        fontSize: 18.5,
+                        fontWeight: FontWeight.w800,
+                        letterSpacing: -0.4,
+                      ),
+                    ),
+                  ),
+                  IconButton(
+                    visualDensity: VisualDensity.compact,
+                    onPressed: () => Navigator.of(context).pop(),
+                    icon: const Icon(
+                      Icons.close_rounded,
+                      color: AppColors.textMuted,
+                      size: 20,
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 8),
+              Text(
+                subtitle,
+                style: GoogleFonts.inter(
+                  color: AppColors.textSecondary,
+                  fontSize: 12.5,
+                  height: 1.45,
+                ),
+              ),
+              const SizedBox(height: 18),
+              // Option tiles
+              ...options.map((option) {
+                final isSelected = option == selected;
+                final recommended = isRecommended?.call(option) ?? false;
+
+                return Padding(
+                  padding: const EdgeInsets.only(bottom: 9),
+                  child: Material(
+                    color: Colors.transparent,
+                    child: InkWell(
+                      borderRadius: BorderRadius.circular(16),
+                      onTap: () {
+                        HapticFeedback.selectionClick();
+                        Navigator.of(context).pop(option);
+                      },
+                      child: AnimatedContainer(
+                        duration: AppMotion.fast,
+                        curve: AppMotion.easeOut,
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 14,
+                          vertical: 13,
+                        ),
+                        decoration: BoxDecoration(
+                          color: isSelected
+                              ? accentColor.withValues(alpha: 0.13)
+                              : AppColors.surfaceElevated,
+                          borderRadius: BorderRadius.circular(16),
+                          border: Border.all(
+                            color: isSelected
+                                ? accentColor.withValues(alpha: 0.85)
+                                : AppColors.rimSubtle,
+                            width: isSelected ? 1.4 : 1.0,
+                          ),
+                        ),
+                        child: Row(
+                          children: [
+                            // Tier badge pill
+                            Container(
+                              width: 54,
+                              padding: const EdgeInsets.symmetric(vertical: 7),
+                              alignment: Alignment.center,
+                              decoration: BoxDecoration(
+                                color: isSelected
+                                    ? accentColor.withValues(alpha: 0.22)
+                                    : Colors.white.withValues(alpha: 0.05),
+                                borderRadius: BorderRadius.circular(10),
+                                border: Border.all(
+                                  color: isSelected
+                                      ? accentColor.withValues(alpha: 0.45)
+                                      : Colors.white.withValues(alpha: 0.08),
+                                ),
+                              ),
+                              child: Text(
+                                badgeOf(option),
+                                style: GoogleFonts.inter(
+                                  fontSize: 10.5,
+                                  fontWeight: FontWeight.w800,
+                                  letterSpacing: 0.6,
+                                  color: isSelected
+                                      ? Colors.white
+                                      : AppColors.textSecondary,
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 13),
+                            // Label + description
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Row(
+                                    children: [
+                                      Flexible(
+                                        child: Text(
+                                          labelOf(option),
+                                          style: GoogleFonts.plusJakartaSans(
+                                            color: AppColors.textPrimary,
+                                            fontSize: 15,
+                                            fontWeight: FontWeight.w700,
+                                            letterSpacing: -0.2,
+                                          ),
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                        ),
+                                      ),
+                                      if (recommended) ...[
+                                        const SizedBox(width: 7),
+                                        Container(
+                                          padding: const EdgeInsets.symmetric(
+                                            horizontal: 6.5,
+                                            vertical: 2,
+                                          ),
+                                          decoration: BoxDecoration(
+                                            color: AppColors.success
+                                                .withValues(alpha: 0.14),
+                                            borderRadius:
+                                                BorderRadius.circular(6),
+                                            border: Border.all(
+                                              color: AppColors.success
+                                                  .withValues(alpha: 0.35),
+                                            ),
+                                          ),
+                                          child: Text(
+                                            'BEST',
+                                            style: GoogleFonts.inter(
+                                              fontSize: 9.5,
+                                              fontWeight: FontWeight.w800,
+                                              letterSpacing: 0.4,
+                                              color: AppColors.success,
+                                            ),
+                                          ),
+                                        ),
+                                      ],
+                                    ],
+                                  ),
+                                  const SizedBox(height: 3),
+                                  Text(
+                                    descriptionOf(option),
+                                    style: GoogleFonts.inter(
+                                      color: AppColors.textMuted,
+                                      fontSize: 12,
+                                      height: 1.3,
+                                    ),
+                                    maxLines: 2,
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
+                                ],
+                              ),
+                            ),
+                            const SizedBox(width: 10),
+                            Icon(
+                              isSelected
+                                  ? Icons.check_circle_rounded
+                                  : Icons.radio_button_unchecked_rounded,
+                              color: isSelected
+                                  ? accentColor
+                                  : Colors.white.withValues(alpha: 0.22),
+                              size: 22,
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                );
+              }),
+            ],
+          ),
+        ),
+      ),
+    );
   }
 }
