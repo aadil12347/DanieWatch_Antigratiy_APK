@@ -47,6 +47,9 @@ class _DownloadsScreenState extends ConsumerState<DownloadsScreen> {
     _searchFocus.addListener(_onFocusChange);
     _scrollController.addListener(_onScroll);
 
+    // Enforce strict 1-hour direct link TTL on open
+    unawaited(DownloadManager.instance.purgeExpiredDirectLinks());
+
     // Register the controller for Downloads tab (index 3)
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) {
@@ -468,7 +471,9 @@ class _DownloadsScreenState extends ConsumerState<DownloadsScreen> {
               Column(
                 mainAxisAlignment: MainAxisAlignment.center,
                 children: [
-                  if (!item.is10Gbps &&
+                  if ((!item.is10Gbps ||
+                          (item.vcloudUrl != null &&
+                              item.vcloudUrl!.isNotEmpty)) &&
                       item.status != DownloadStatus.converting) ...[
                     LiquidTapEffect(
                       onTap: () {
@@ -552,6 +557,9 @@ class _DownloadsScreenState extends ConsumerState<DownloadsScreen> {
     }
     if (item.status == DownloadStatus.converting) {
       return item.statusLabel;
+    }
+    if (item.status == DownloadStatus.downloading && !item.hasDirectUrl) {
+      return 'Refreshing link · $pctText% · $mb';
     }
     final speedStr = item.formattedSpeed;
     if (speedStr.isNotEmpty) {

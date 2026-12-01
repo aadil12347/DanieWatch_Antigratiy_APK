@@ -20,6 +20,8 @@ import '../../core/utils/toast_utils.dart';
 import '../../services/background_download_service.dart';
 import '../../services/video_extractor_service.dart';
 import '../../services/vcloud_extractor.dart';
+import '../../services/extraction/movie_site_scraper_service.dart';
+import '../../services/extraction/series_vcloud_repository.dart';
 import '../../services/extraction/site_post_extractor.dart';
 
 @pragma('vm:entry-point')
@@ -94,14 +96,17 @@ class DownloadItem {
   int muxElapsedMs; // elapsed time in ms
   int _lastShownRemainingSec = 999999; // smoothed ETA (only decreases)
 
-  // ── Resilient resume: original embed URL for re-extraction ──
+  // ── Resilient resume: permanent raw VCloud URL & original embed URL ──
+  String? vcloudUrl;
   String? originalEmbedUrl;
 
-  // ── URL freshness tracking: when CDN URLs were obtained ──
+  // ── URL freshness tracking: strict 1-hour direct link TTL (3,600,000 ms) ──
+  static const int directLinkTtlMs = 3600000;
+  int? directUrlSavedAt;
   DateTime? urlObtainedAt;
 
   final int? runtime;
-  final bool is10Gbps;
+  bool is10Gbps;
 
   DownloadItem({
     required this.id,
@@ -134,7 +139,9 @@ class DownloadItem {
     this.completedSegments = 0,
     this.segmentDirectory,
     this.downloadSpeed = 0,
+    this.vcloudUrl,
     this.originalEmbedUrl,
+    this.directUrlSavedAt,
     this.urlObtainedAt,
     this.muxPhase = '',
     this.muxProgress = 0.0,
@@ -171,7 +178,83 @@ class DownloadItem {
     return '$title$ext';
   }
 
-  bool get isHls => (videoStreamUrl?.contains('.m3u8') ?? false) || url.contains('.m3u8');
+  bool get isHls =>
+      (videoStreamUrl?.contains('.m3u8') ?? false) ||
+      url.contains('.m3u8') ||
+      (segmentDirectory != null &&
+          p.basename(segmentDirectory!).startsWith('.segments_'));
+
+  /// Returns true if [candidate] is a raw VCloud/HubCloud/NexDrive landing page
+  /// rather than an extracted direct download URL.
+  static bool isLandingOrRawVcloudUrl(String? candidate) {
+    if (candidate == null || candidate.trim().isEmpty) return false;
+    final lower = candidate.trim().toLowerCase();
+    if (SeriesVcloudRepository.isVcloudLink(lower) &&
+        !lower.contains('r2.dev') &&
+        !lower.contains('r2.cloudflarestorage.com') &&
+        !lower.contains('fsl') &&
+        !lower.contains('gpdl') &&
+        !(lower.contains('download.php') && lower.contains('token='))) {
+      return true;
+    }
+    return lower.contains('nexdrive') ||
+        lower.contains('nextdrive') ||
+        lower.contains('vgmlink') ||
+        lower.contains('gdflix') ||
+        lower.contains('gdlink') ||
+        lower.contains('vegadrive') ||
+        lower.contains('fastdl.zip') ||
+        lower.contains('filebee') ||
+        (lower.contains('download.php') && !lower.contains('token=')) ||
+        (lower.contains('hubcloud') && lower.contains('/drive/'));
+  }
+
+  /// True for any incomplete download (`queued`/`pending`, `downloading`, `paused`, `failed`).
+  bool get isIncomplete =>
+      status == DownloadStatus.pending ||
+      status == DownloadStatus.downloading ||
+      status == DownloadStatus.paused ||
+      status == DownloadStatus.failed;
+
+  /// True when a non-empty extracted direct download URL is currently present.
+  bool get hasDirectUrl =>
+      url.trim().isNotEmpty && !isLandingOrRawVcloudUrl(url);
+
+  /// True when this incomplete item holds a direct URL whose age is `>= 1 hour`
+  /// (`3,600,000 ms`) and should be actively cleared.
+  bool shouldPurgeDirectLink({int? nowMs}) {
+    if (!isIncomplete) return false;
+    if (url.isEmpty && videoStreamUrl == null && directUrlSavedAt == null) {
+      return false;
+    }
+    final savedAt =
+        directUrlSavedAt ?? urlObtainedAt?.millisecondsSinceEpoch ?? 0;
+    final now = nowMs ?? DateTime.now().millisecondsSinceEpoch;
+    return (now - savedAt) >= directLinkTtlMs;
+  }
+
+  /// True when this incomplete item's direct link was cleared or is `>= 1 hour` old.
+  bool isDirectLinkExpired({int? nowMs}) {
+    if (!isIncomplete) return false;
+    if (!hasDirectUrl) return true;
+    final savedAt =
+        directUrlSavedAt ?? urlObtainedAt?.millisecondsSinceEpoch ?? 0;
+    final now = nowMs ?? DateTime.now().millisecondsSinceEpoch;
+    return (now - savedAt) >= directLinkTtlMs;
+  }
+
+  /// Actively clears the expired direct download link while keeping permanent
+  /// `vcloudUrl`, `downloadedBytes`, and partial `.part` progress intact.
+  bool purgeExpiredDirectLink({int? nowMs}) {
+    if (!shouldPurgeDirectLink(nowMs: nowMs)) return false;
+    url = '';
+    videoStreamUrl = null;
+    audioStreamUrl = null;
+    subtitleStreamUrl = null;
+    directUrlSavedAt = null;
+    urlObtainedAt = null;
+    return true;
+  }
 
   /// Display tag for the download card (e.g. "720p · Hindi")
   String get qualityTag {
@@ -216,9 +299,13 @@ class DownloadItem {
       int? bandwidth; // bits per second
       if (q.contains('1080')) {
         bandwidth = 5000000;
-      } else if (q.contains('720')) bandwidth = 2500000;
-      else if (q.contains('480')) bandwidth = 1500000;
-      else if (q.contains('360')) bandwidth = 800000;
+      } else if (q.contains('720')) {
+        bandwidth = 2500000;
+      } else if (q.contains('480')) {
+        bandwidth = 1500000;
+      } else if (q.contains('360')) {
+        bandwidth = 800000;
+      }
       
       if (bandwidth != null) {
         return (bandwidth / 8 * (runtime ?? 45) * 60).toInt();
@@ -323,7 +410,9 @@ class DownloadItem {
         'completedSegments': completedSegments,
         'segmentDirectory': segmentDirectory,
         'downloadSpeed': downloadSpeed,
+        'vcloudUrl': vcloudUrl,
         'originalEmbedUrl': originalEmbedUrl,
+        'directUrlSavedAt': directUrlSavedAt,
         'urlObtainedAt': urlObtainedAt?.toIso8601String(),
         'tmdbId': tmdbId,
         'mediaType': mediaType,
@@ -333,47 +422,65 @@ class DownloadItem {
         'is10Gbps': is10Gbps,
       };
 
-  factory DownloadItem.fromJson(Map<String, dynamic> json) => DownloadItem(
-        id: json['id'],
-        url: json['url'],
-        title: json['title'],
-        season: json['season'],
-        episode: json['episode'],
-        posterUrl: json['posterUrl'],
-        fileExtension: json['fileExtension'] ?? '.mp4',
-        status: DownloadStatus
-            .values[json['status'].clamp(0, DownloadStatus.values.length - 1)],
-        progress: (json['progress'] as num).toDouble(),
-        totalBytes: json['totalBytes'],
-        downloadedBytes: json['downloadedBytes'],
-        localPath: json['localPath'],
-        taskId: json['taskId'],
-        createdAt: DateTime.parse(json['createdAt']),
-        completedAt: json['completedAt'] != null
-            ? DateTime.parse(json['completedAt'])
-            : null,
-        error: json['error'],
-        videoStreamUrl: json['videoStreamUrl'],
-        audioStreamUrl: json['audioStreamUrl'],
-        subtitleStreamUrl: json['subtitleStreamUrl'],
-        qualityLabel: json['qualityLabel'],
-        audioLabel: json['audioLabel'],
-        subtitleLabel: json['subtitleLabel'],
-        totalSegments: json['totalSegments'] ?? 0,
-        completedSegments: json['completedSegments'] ?? 0,
-        segmentDirectory: json['segmentDirectory'],
-        downloadSpeed: json['downloadSpeed'] ?? 0,
-        originalEmbedUrl: json['originalEmbedUrl'],
-        urlObtainedAt: json['urlObtainedAt'] != null
-            ? DateTime.tryParse(json['urlObtainedAt'])
-            : null,
-        tmdbId: json['tmdbId'],
-        mediaType: json['mediaType'],
-        providerName: json['providerName'],
-        headers: json['headers'] != null ? Map<String, String>.from(json['headers']) : null,
-        runtime: json['runtime'] as int?,
-        is10Gbps: json['is10Gbps'] as bool? ?? false,
-      );
+  factory DownloadItem.fromJson(Map<String, dynamic> json) {
+    final parsedOrig = json['originalEmbedUrl'] as String?;
+    final parsedObtained = json['urlObtainedAt'] != null
+        ? DateTime.tryParse(json['urlObtainedAt'])
+        : null;
+    final rawVcloud = json['vcloudUrl'] as String?;
+    final effectiveVcloud = (rawVcloud != null && rawVcloud.trim().isNotEmpty)
+        ? rawVcloud.trim()
+        : ((parsedOrig != null &&
+                SeriesVcloudRepository.isVcloudLink(parsedOrig))
+            ? parsedOrig.trim()
+            : null);
+    final parsedSavedAt = (json['directUrlSavedAt'] as num?)?.toInt() ??
+        parsedObtained?.millisecondsSinceEpoch;
+
+    return DownloadItem(
+      id: json['id'],
+      url: json['url'] ?? '',
+      title: json['title'],
+      season: json['season'],
+      episode: json['episode'],
+      posterUrl: json['posterUrl'],
+      fileExtension: json['fileExtension'] ?? '.mp4',
+      status: DownloadStatus
+          .values[json['status'].clamp(0, DownloadStatus.values.length - 1)],
+      progress: (json['progress'] as num).toDouble(),
+      totalBytes: json['totalBytes'],
+      downloadedBytes: json['downloadedBytes'],
+      localPath: json['localPath'],
+      taskId: json['taskId'],
+      createdAt: DateTime.parse(json['createdAt']),
+      completedAt: json['completedAt'] != null
+          ? DateTime.parse(json['completedAt'])
+          : null,
+      error: json['error'],
+      videoStreamUrl: json['videoStreamUrl'],
+      audioStreamUrl: json['audioStreamUrl'],
+      subtitleStreamUrl: json['subtitleStreamUrl'],
+      qualityLabel: json['qualityLabel'],
+      audioLabel: json['audioLabel'],
+      subtitleLabel: json['subtitleLabel'],
+      totalSegments: json['totalSegments'] ?? 0,
+      completedSegments: json['completedSegments'] ?? 0,
+      segmentDirectory: json['segmentDirectory'],
+      downloadSpeed: json['downloadSpeed'] ?? 0,
+      vcloudUrl: effectiveVcloud,
+      originalEmbedUrl: parsedOrig,
+      directUrlSavedAt: parsedSavedAt,
+      urlObtainedAt: parsedObtained,
+      tmdbId: json['tmdbId'],
+      mediaType: json['mediaType'],
+      providerName: json['providerName'],
+      headers: json['headers'] != null
+          ? Map<String, String>.from(json['headers'])
+          : null,
+      runtime: json['runtime'] as int?,
+      is10Gbps: json['is10Gbps'] as bool? ?? false,
+    );
+  }
 }
 
 class DownloadManager {
@@ -413,13 +520,52 @@ class DownloadManager {
   Stream<DownloadItem> get updateStream => _updateController.stream;
 
   Timer? _saveDebounce;
+  Timer? _expiryCheckTimer;
+
+  /// Injectable clock & extractor hooks (production defaults; overridden in unit tests).
+  int Function() clock = () => DateTime.now().millisecondsSinceEpoch;
+  Future<Map<String, String>> Function(String vcloudUrl)?
+      vcloudExtractorOverride;
+  Future<void> Function(DownloadItem item, {bool replaceExisting})?
+      launchItemOverride;
+
+  @visibleForTesting
+  Future<void> seedForTesting(
+    List<DownloadItem> items, {
+    int Function()? testClock,
+    Future<Map<String, String>> Function(String vcloudUrl)? testVcloudExtractor,
+    Future<void> Function(DownloadItem item, {bool replaceExisting})?
+        testLauncher,
+  }) async {
+    _expiryCheckTimer?.cancel();
+    _saveDebounce?.cancel();
+    if (testClock != null) clock = testClock;
+    vcloudExtractorOverride = testVcloudExtractor;
+    launchItemOverride = testLauncher;
+    _isInitialized = true;
+    _initFuture = Future.value();
+    _downloads
+      ..clear()
+      ..addAll(items);
+    await _saveDownloads();
+  }
+
+  @visibleForTesting
+  void resetTestingOverrides() {
+    _expiryCheckTimer?.cancel();
+    _saveDebounce?.cancel();
+    clock = () => DateTime.now().millisecondsSinceEpoch;
+    vcloudExtractorOverride = null;
+    launchItemOverride = null;
+    _downloads.clear();
+  }
 
   final _completeController = StreamController<DownloadItem>.broadcast();
   Stream<DownloadItem> get completeStream => _completeController.stream;
 
-  @deprecated
+  @Deprecated('Use updateStream instead')
   Function(DownloadItem)? onDownloadUpdate;
-  @deprecated
+  @Deprecated('Use completeStream instead')
   Function(DownloadItem)? onDownloadComplete;
 
   bool _isInitialized = false;
@@ -491,12 +637,19 @@ class DownloadManager {
       if (changed) {
         await _saveDownloads();
       }
+      await purgeExpiredDirectLinks();
       for (final d in _downloads) {
         _updateController.add(d);
       }
     } catch (e) {
       debugPrint('⚠️ _loadDownloads error: $e');
     }
+
+    _expiryCheckTimer?.cancel();
+    _expiryCheckTimer = Timer.periodic(
+      const Duration(seconds: 60),
+      (_) => unawaited(purgeExpiredDirectLinks()),
+    );
 
     // Wire notification action buttons (Pause/Resume/Cancel from notification bar)
     _notifService.onNotificationAction = (actionId, notifId, payload) {
@@ -641,7 +794,7 @@ class DownloadManager {
       _stopBackgroundServiceIfIdle();
     });
 
-    // ── Link Expired: CDN token expired, trigger re-extraction ──
+    // ── Link Expired: CDN token expired (401/403/404/410), trigger re-extraction ──
     service.on('linkExpired').listen((data) {
       if (data == null) return;
       final id = data['id'] as String?;
@@ -650,13 +803,17 @@ class DownloadManager {
       if (item == null) return;
 
       debugPrint('🔗 Link expired for ${item.title} — attempting re-extraction');
+      item.url = '';
+      item.videoStreamUrl = null;
+      item.directUrlSavedAt = null;
+      item.urlObtainedAt = null;
       item.status = DownloadStatus.downloading;
       item.error = null;
       _updateController.add(item);
       onDownloadUpdate?.call(item);
       _saveDownloads();
 
-      // Trigger async re-extraction
+      // Trigger async re-extraction from saved permanent vcloudUrl
       _reExtractAndResume(item);
     });
 
@@ -679,6 +836,11 @@ class DownloadManager {
       if (data == null) return;
       final item = _findById(data['id']);
       if (item == null) return;
+
+      if (!item.hasDirectUrl || item.isDirectLinkExpired(nowMs: clock())) {
+        unawaited(resumeDownload(item.id));
+        return;
+      }
 
       item.status = DownloadStatus.downloading;
       item.error = null;
@@ -783,7 +945,11 @@ class DownloadManager {
           final status = await Permission.storage.request();
           if (!status.isGranted) {
             if (status.isPermanentlyDenied) {
-              _showPermissionSettingsDialog(context);
+              if (context != null && context.mounted) {
+                _showPermissionSettingsDialog(context);
+              } else {
+                _showPermissionSettingsDialog(null);
+              }
             }
             return false;
           }
@@ -937,7 +1103,136 @@ class DownloadManager {
     } catch (_) {}
   }
 
-  Future<void> _launchItem(DownloadItem item) async {
+  /// Purges expired direct download links (`>= 1 hour` / `3,600,000 ms`) across
+  /// all incomplete downloads (`pending`/`queued`, `downloading`, `paused`, `failed`)
+  /// while preserving permanent `vcloudUrl`, `downloadedBytes`, and `.part` progress.
+  Future<int> purgeExpiredDirectLinks({int? nowMs}) async {
+    final now = nowMs ?? clock();
+    int purged = 0;
+    final changedItems = <DownloadItem>[];
+    for (final d in _downloads) {
+      if (d.purgeExpiredDirectLink(nowMs: now)) {
+        purged++;
+        changedItems.add(d);
+      }
+    }
+    if (purged > 0) {
+      await _saveDownloads();
+      for (final d in changedItems) {
+        _updateController.add(d);
+        onDownloadUpdate?.call(d);
+      }
+    }
+    return purged;
+  }
+
+  /// Auto-resolves a permanent raw VCloud URL for [tmdbId] from `SeriesVcloudRepository`,
+  /// `VcloudExtractorService`, or `SitePostExtractor` when omitted by callers.
+  Future<String?> _autoResolveVcloudUrl({
+    required int? tmdbId,
+    String? mediaType,
+    required String title,
+    int season = 0,
+    int episode = 0,
+    String? qualityLabel,
+  }) async {
+    if (tmdbId == null || tmdbId <= 0) return null;
+    final isTv = (mediaType == 'tv' || mediaType == 'series') || season > 0;
+    final sNum = season > 0 ? season : 1;
+    final eNum = episode > 0 ? episode : 1;
+    final targetQ = (qualityLabel ?? '720p').toLowerCase().trim();
+
+    // 1. Instant 0ms check in SeriesVcloudRepository
+    final postUrl = MovieSiteScraperService.instance.getPostUrl(tmdbId);
+    if (isTv && postUrl != null && postUrl.isNotEmpty) {
+      final vEp =
+          SeriesVcloudRepository.instance.getEpisode(postUrl, sNum, eNum);
+      if (vEp != null && vEp.vcloudUrls.isNotEmpty) {
+        final exact = vEp.getVcloudUrl(targetQ);
+        if (exact != null && exact.isNotEmpty) return exact;
+        final bestQ = vEp.bestQuality;
+        if (bestQ != null && vEp.vcloudUrls[bestQ]?.isNotEmpty == true) {
+          return vEp.vcloudUrls[bestQ];
+        }
+        return vEp.vcloudUrls.values.first;
+      }
+    }
+
+    if (launchItemOverride != null) {
+      // Avoid external HTTP requests when running isolated unit tests
+      return null;
+    }
+
+    final cleanTitle = title
+        .replaceAll(
+            RegExp(r'\s+(?:480p|720p|1080p|2160p|4K).*$', caseSensitive: false),
+            '')
+        .replaceAll(RegExp(r'\s+DanieWatch$', caseSensitive: false), '')
+        .trim();
+
+    // 2. VCloud DB resolution map (same source as ProviderRegistry's VCloudDBProvider)
+    try {
+      final dbMap = await VcloudExtractorService()
+          .fetchResolutionLinksMap(
+            tmdbId: tmdbId,
+            mediaType: isTv ? 'tv' : 'movie',
+            title: cleanTitle.isNotEmpty ? cleanTitle : title,
+            season: isTv ? sNum : null,
+            episode: isTv ? eNum : null,
+          )
+          .timeout(const Duration(seconds: 4), onTimeout: () => const {});
+      if (dbMap.isNotEmpty) {
+        for (final entry in dbMap.entries) {
+          if (entry.key.toLowerCase().contains(targetQ) &&
+              SeriesVcloudRepository.isVcloudLink(entry.value)) {
+            return entry.value.trim();
+          }
+        }
+        for (final entry in dbMap.entries) {
+          if (SeriesVcloudRepository.isVcloudLink(entry.value)) {
+            return entry.value.trim();
+          }
+        }
+      }
+    } catch (_) {}
+
+    // 3. SitePostExtractor fallback if postUrl is known
+    if (postUrl != null && postUrl.isNotEmpty) {
+      try {
+        final siteMap = await SitePostExtractor.instance
+            .getAvailableResolutionsForContent(
+              postUrl: postUrl,
+              isMovie: !isTv,
+              seasonNumber: isTv ? sNum : null,
+              episodeNumber: isTv ? eNum : null,
+            )
+            .timeout(const Duration(seconds: 4), onTimeout: () => const {});
+        for (final entry in siteMap.entries) {
+          if (entry.key.toLowerCase().contains(targetQ) &&
+              SeriesVcloudRepository.isVcloudLink(entry.value)) {
+            return entry.value.trim();
+          }
+        }
+        for (final entry in siteMap.entries) {
+          if (SeriesVcloudRepository.isVcloudLink(entry.value)) {
+            return entry.value.trim();
+          }
+        }
+      } catch (_) {}
+    }
+
+    return null;
+  }
+
+  Future<void> _launchItem(
+    DownloadItem item, {
+    bool replaceExisting = false,
+  }) async {
+    if (launchItemOverride != null) {
+      await launchItemOverride!(item, replaceExisting: replaceExisting);
+      return;
+    }
+
     final supportDir = await getApplicationSupportDirectory();
     final safeTitle =
         _buildSafeTitle(item.title, item.season, item.episode, item.qualityLabel);
@@ -961,6 +1256,7 @@ class DownloadManager {
       outputMp4Path: tempOut,
       fileName: item.fileName,
       headers: item.headers,
+      replaceExisting: replaceExisting,
     );
   }
 
@@ -972,6 +1268,8 @@ class DownloadManager {
       if (idx == -1) break;
 
       final next = _downloads[idx];
+      final nowMs = clock();
+      next.purgeExpiredDirectLink(nowMs: nowMs);
       next.status = DownloadStatus.downloading;
       next.error = null;
       _updateController.add(next);
@@ -979,7 +1277,11 @@ class DownloadManager {
       await _saveDownloads();
 
       try {
-        await _launchItem(next);
+        if (!next.hasDirectUrl || next.isDirectLinkExpired(nowMs: nowMs)) {
+          await _reExtractAndResume(next);
+        } else {
+          await _launchItem(next);
+        }
       } catch (e) {
         debugPrint('⚠️ Error launching queued download ${next.id}: $e');
         next.status = DownloadStatus.failed;
@@ -1007,6 +1309,7 @@ class DownloadManager {
     AudioTrack? audioTrack,
     SubtitleTrack? subtitleTrack,
     BuildContext? context,
+    String? vcloudUrl,
     String? originalEmbedUrl,
     int? fileSizeBytes,
     int? tmdbId,
@@ -1016,7 +1319,10 @@ class DownloadManager {
     int? runtime,
   }) async {
     await initialize();
-    final hasPermission = await requestPermissions(context);
+    // ignore: use_build_context_synchronously
+    final hasPermission = await requestPermissions(
+      (context != null && context.mounted) ? context : null,
+    );
     if (!hasPermission) return null;
 
     final qualityLbl = variant?.badgeLabel;
@@ -1038,19 +1344,36 @@ class DownloadManager {
       supportDir.path,
       estimatedBytes: estimatedBytes,
       isHls: true,
-      context: context,
+      // ignore: use_build_context_synchronously
+      context: (context != null && context.mounted) ? context : null,
     );
     if (!hasSpace) return null;
 
     final safeTitle = _buildSafeTitle(title, season, episode, qualityLbl);
-    final ts = DateTime.now().millisecondsSinceEpoch;
+    final nowMs = clock();
 
-    final segmentDir = p.join(supportDir.path, '.segments_${safeTitle}_$ts');
+    final segmentDir = p.join(supportDir.path, '.segments_${safeTitle}_$nowMs');
     final publicMp4Path = p.join(publicDir.path, '$safeTitle.mp4');
     final shouldQueue = _activeRunningCount >= _maxConcurrentDownloads;
 
+    String? resolvedVcloudUrl =
+        (vcloudUrl != null && vcloudUrl.trim().isNotEmpty)
+            ? vcloudUrl.trim()
+            : ((originalEmbedUrl != null &&
+                    SeriesVcloudRepository.isVcloudLink(originalEmbedUrl))
+                ? originalEmbedUrl.trim()
+                : null);
+    resolvedVcloudUrl ??= await _autoResolveVcloudUrl(
+      tmdbId: tmdbId,
+      mediaType: mediaType,
+      title: title,
+      season: season,
+      episode: episode,
+      qualityLabel: qualityLbl,
+    );
+
     final item = DownloadItem(
-      id: ts.toString(),
+      id: nowMs.toString(),
       url: m3u8Url,
       title: title,
       season: season,
@@ -1067,8 +1390,10 @@ class DownloadManager {
       localPath: publicMp4Path,
       segmentDirectory: segmentDir,
       totalBytes: estimatedBytes,
-      originalEmbedUrl: originalEmbedUrl,
-      urlObtainedAt: DateTime.now(),
+      vcloudUrl: resolvedVcloudUrl,
+      originalEmbedUrl: originalEmbedUrl ?? resolvedVcloudUrl,
+      directUrlSavedAt: nowMs,
+      urlObtainedAt: DateTime.fromMillisecondsSinceEpoch(nowMs),
       tmdbId: tmdbId,
       mediaType: mediaType,
       providerName: providerName,
@@ -1153,12 +1478,22 @@ class DownloadManager {
     final item = _findById(id);
     if (item == null) return;
 
-    if (item.is10Gbps) {
+    final hasStoredVcloud =
+        item.vcloudUrl != null && item.vcloudUrl!.trim().isNotEmpty;
+    if (item.is10Gbps && !hasStoredVcloud) {
       debugPrint('[DownloadManager] Resume not supported for 10Gbps download $id');
       return;
     }
 
-    if (_activeRunningCount >= _maxConcurrentDownloads) {
+    final runningOthers = _downloads
+        .where(
+          (d) =>
+              d.id != id &&
+              (d.status == DownloadStatus.downloading ||
+                  d.status == DownloadStatus.converting),
+        )
+        .length;
+    if (runningOthers >= _maxConcurrentDownloads) {
       item.status = DownloadStatus.pending;
       item.error = null;
       _updateController.add(item);
@@ -1167,21 +1502,28 @@ class DownloadManager {
       return;
     }
 
+    final nowMs = clock();
+    // Enforce strict 1-hour (3,600,000 ms) direct link TTL before resuming!
+    item.purgeExpiredDirectLink(nowMs: nowMs);
+
     item.status = DownloadStatus.downloading;
     item.error = null;
     _updateController.add(item);
     await _saveDownloads();
 
-    final urlAge = item.urlObtainedAt != null
-        ? DateTime.now().difference(item.urlObtainedAt!)
-        : const Duration(hours: 99);
-
-    if (urlAge.inMinutes > 90 &&
-        item.originalEmbedUrl != null &&
-        item.originalEmbedUrl!.isNotEmpty) {
+    if (!item.hasDirectUrl || item.isDirectLinkExpired(nowMs: nowMs)) {
       debugPrint(
-          '🔗 URLs are ${urlAge.inMinutes}min old (>90min) — triggering re-extraction for ${item.title}');
+        '🔗 Direct download link expired (>=1h or cleared) — re-extracting via VCloud for ${item.title}',
+      );
       await _reExtractAndResume(item);
+      return;
+    }
+
+    if (launchItemOverride != null) {
+      await launchItemOverride!(item, replaceExisting: false);
+      await _saveDownloads();
+      _updateController.add(item);
+      onDownloadUpdate?.call(item);
       return;
     }
 
@@ -1321,18 +1663,31 @@ class DownloadManager {
     String? providerName,
     int? fileSizeBytes,
     Map<String, String>? headers,
+    String? vcloudUrl,
     String? originalEmbedUrl,
     bool is10Gbps = false,
   }) async {
     if (kIsWeb) throw UnsupportedError('Downloads are not supported on web.');
     await initialize();
-    final hasPermission = await requestPermissions(context);
+    // ignore: use_build_context_synchronously
+    final hasPermission = await requestPermissions(
+      (context != null && context.mounted) ? context : null,
+    );
     if (!hasPermission) {
       throw Exception('Storage permission denied');
     }
 
     var downloadUrl = url;
     Map<String, String>? finalHeaders = headers;
+    String? resolvedVcloudUrl =
+        (vcloudUrl != null && vcloudUrl.trim().isNotEmpty)
+            ? vcloudUrl.trim()
+            : (SeriesVcloudRepository.isVcloudLink(url)
+                ? url.trim()
+                : ((originalEmbedUrl != null &&
+                        SeriesVcloudRepository.isVcloudLink(originalEmbedUrl))
+                    ? originalEmbedUrl.trim()
+                    : null));
 
     // Check if the URL is a landing page or V-Cloud page that needs direct link extraction
     final lowerUrl = downloadUrl.toLowerCase();
@@ -1350,59 +1705,108 @@ class DownloadManager {
 
     if (isLandingOrVcloud) {
       debugPrint('[DownloadManager] URL requires direct link extraction: $downloadUrl');
-      // 1. Try SitePostExtractor
-      try {
-        final streamRes = await SitePostExtractor.instance.resolveVcloudStream(downloadUrl);
-        final extracted = streamRes.bestDownloadUrl;
-        if (extracted != null &&
-            extracted.isNotEmpty &&
-            !extracted.toLowerCase().contains('vcloud') &&
-            !(extracted.toLowerCase().contains('download.php') && !extracted.toLowerCase().contains('token='))) {
-          downloadUrl = extracted;
-          debugPrint('[DownloadManager] SitePostExtractor resolved direct download URL: $downloadUrl');
-        }
-      } catch (e) {
-        debugPrint('[DownloadManager] SitePostExtractor error: $e');
+
+      // Capture underlying permanent VCloud URL if `url` is an intermediate landing page
+      if (resolvedVcloudUrl == null &&
+          (lowerUrl.contains('nexdrive') ||
+              lowerUrl.contains('vgmlink') ||
+              lowerUrl.contains('fastdl') ||
+              lowerUrl.contains('gdflix') ||
+              lowerUrl.contains('filebee'))) {
+        try {
+          final landingVcloud = await SitePostExtractor.instance
+              .extractVcloudFromLandingPublic(downloadUrl);
+          if (landingVcloud != null &&
+              SeriesVcloudRepository.isVcloudLink(landingVcloud)) {
+            resolvedVcloudUrl = landingVcloud.trim();
+          }
+        } catch (_) {}
       }
 
-      // 2. Try VcloudExtractorService fallback if still a landing page
-      final currentLower = downloadUrl.toLowerCase();
-      if (currentLower.contains('vcloud') ||
-          currentLower.contains('hubcloud') ||
-          (currentLower.contains('download.php') && !currentLower.contains('token=')) ||
-          currentLower.contains('/drive/')) {
+      // 1. Try VcloudExtractorService first when override is provided, else SitePostExtractor + VcloudExtractorService
+      if (vcloudExtractorOverride != null && resolvedVcloudUrl != null) {
+        final servers = await vcloudExtractorOverride!(resolvedVcloudUrl);
+        downloadUrl = servers['Server 2'] ??
+            servers['Server 1'] ??
+            servers['PixelServer'] ??
+            servers['Server 3'] ??
+            downloadUrl;
+      } else {
         try {
-          final servers = await VcloudExtractorService().extractVcloud(downloadUrl);
-          if (servers.containsKey('Server 2') && servers['Server 2']!.isNotEmpty) {
-            downloadUrl = servers['Server 2']!;
-          } else if (servers.containsKey('Server 1') &&
-              servers['Server 1']!.isNotEmpty &&
-              !(servers['Server 1']!.contains('download.php') && !servers['Server 1']!.contains('token='))) {
-            downloadUrl = servers['Server 1']!;
-          } else if (servers.containsKey('PixelServer') && servers['PixelServer']!.isNotEmpty) {
-            downloadUrl = servers['PixelServer']!;
-          } else if (servers.containsKey('Server 3') && servers['Server 3']!.isNotEmpty) {
-            downloadUrl = servers['Server 3']!;
+          final streamRes =
+              await SitePostExtractor.instance.resolveVcloudStream(downloadUrl);
+          final extracted = streamRes.bestDownloadUrl;
+          if (extracted != null &&
+              extracted.isNotEmpty &&
+              !extracted.toLowerCase().contains('vcloud') &&
+              !(extracted.toLowerCase().contains('download.php') &&
+                  !extracted.toLowerCase().contains('token='))) {
+            downloadUrl = extracted;
+            debugPrint(
+                '[DownloadManager] SitePostExtractor resolved direct download URL: $downloadUrl');
           }
-          debugPrint('[DownloadManager] VcloudExtractorService resolved direct download URL: $downloadUrl');
         } catch (e) {
-          debugPrint('[DownloadManager] VcloudExtractorService error: $e');
+          debugPrint('[DownloadManager] SitePostExtractor error: $e');
         }
-      }
 
-      // 3. If Hubcloud redirect
-      if (downloadUrl.contains('hubcloud') || downloadUrl.contains('gpdl')) {
-        try {
-          final resolvedUrl = await VcloudExtractorService().resolveHubCloudRedirect(downloadUrl);
-          if (resolvedUrl != null && resolvedUrl.isNotEmpty) {
-            downloadUrl = resolvedUrl;
-            debugPrint('[DownloadManager] Resolved HubCloud redirect to: $downloadUrl');
+        // 2. Try VcloudExtractorService fallback if still a landing page
+        final currentLower = downloadUrl.toLowerCase();
+        if (currentLower.contains('vcloud') ||
+            currentLower.contains('hubcloud') ||
+            (currentLower.contains('download.php') &&
+                !currentLower.contains('token=')) ||
+            currentLower.contains('/drive/')) {
+          try {
+            final servers =
+                await VcloudExtractorService().extractVcloud(downloadUrl);
+            if (servers.containsKey('Server 2') &&
+                servers['Server 2']!.isNotEmpty) {
+              downloadUrl = servers['Server 2']!;
+            } else if (servers.containsKey('Server 1') &&
+                servers['Server 1']!.isNotEmpty &&
+                !(servers['Server 1']!.contains('download.php') &&
+                    !servers['Server 1']!.contains('token='))) {
+              downloadUrl = servers['Server 1']!;
+            } else if (servers.containsKey('PixelServer') &&
+                servers['PixelServer']!.isNotEmpty) {
+              downloadUrl = servers['PixelServer']!;
+            } else if (servers.containsKey('Server 3') &&
+                servers['Server 3']!.isNotEmpty) {
+              downloadUrl = servers['Server 3']!;
+            }
+            debugPrint(
+                '[DownloadManager] VcloudExtractorService resolved direct download URL: $downloadUrl');
+          } catch (e) {
+            debugPrint('[DownloadManager] VcloudExtractorService error: $e');
           }
-        } catch (e) {
-          debugPrint('[DownloadManager] resolveHubCloudRedirect error: $e');
+        }
+
+        // 3. If Hubcloud redirect
+        if (downloadUrl.contains('hubcloud') || downloadUrl.contains('gpdl')) {
+          try {
+            final resolvedUrl = await VcloudExtractorService()
+                .resolveHubCloudRedirect(downloadUrl);
+            if (resolvedUrl != null && resolvedUrl.isNotEmpty) {
+              downloadUrl = resolvedUrl;
+              debugPrint(
+                  '[DownloadManager] Resolved HubCloud redirect to: $downloadUrl');
+            }
+          } catch (e) {
+            debugPrint('[DownloadManager] resolveHubCloudRedirect error: $e');
+          }
         }
       }
     }
+
+    // Auto-resolve permanent raw VCloud URL if omitted by caller
+    resolvedVcloudUrl ??= await _autoResolveVcloudUrl(
+      tmdbId: tmdbId,
+      mediaType: mediaType,
+      title: title,
+      season: season,
+      episode: episode,
+      qualityLabel: qualityLabel,
+    );
 
     // STRICT GUARDRAIL: Never pass a raw HTML webpage to the background downloader!
     final checkLower = downloadUrl.toLowerCase();
@@ -1415,13 +1819,12 @@ class DownloadManager {
       throw Exception('Could not extract direct media download link from $url');
     }
 
-    final bool isHubCloud = downloadUrl.contains('hubcloud') ||
-        downloadUrl.contains('gpdl') ||
-        url.contains('hubcloud') ||
-        url.contains('gpdl');
+    // Only treat as non-resumable 10Gbps when the EXTRACTED direct URL itself is a 10Gbps/HubCloud redirect
+    final bool isExtractedHubCloud =
+        downloadUrl.contains('hubcloud') || downloadUrl.contains('gpdl');
 
     final bool finalIs10Gbps = is10Gbps ||
-        isHubCloud ||
+        isExtractedHubCloud ||
         (providerName?.toLowerCase().contains('10gbps') ?? false);
 
     final isStorageOrGoogle = downloadUrl.contains('googleusercontent.com') ||
@@ -1441,7 +1844,7 @@ class DownloadManager {
         ? '.mp4'
         : (rawExt.startsWith('.') ? rawExt : '.$rawExt');
     final safeTitle = _buildSafeTitle(title, season, episode, qualityLabel);
-    final ts = DateTime.now().millisecondsSinceEpoch;
+    final nowMs = clock();
 
     final supportDir = await getApplicationSupportDirectory();
     final publicDir = await getDownloadDirectory();
@@ -1450,18 +1853,19 @@ class DownloadManager {
       supportDir.path,
       estimatedBytes: fileSizeBytes ?? 0,
       isHls: downloadUrl.toLowerCase().contains('.m3u8'),
-      context: context,
+      // ignore: use_build_context_synchronously
+      context: (context != null && context.mounted) ? context : null,
     );
     if (!hasSpace) {
       throw Exception('Insufficient storage space');
     }
 
     final publicFilePath = p.join(publicDir.path, '$safeTitle$ext');
-    final segmentDir = p.join(supportDir.path, '.direct_${safeTitle}_$ts');
+    final segmentDir = p.join(supportDir.path, '.direct_${safeTitle}_$nowMs');
     final shouldQueue = _activeRunningCount >= _maxConcurrentDownloads;
 
     final item = DownloadItem(
-      id: ts.toString(),
+      id: nowMs.toString(),
       url: downloadUrl,
       title: title,
       season: season,
@@ -1478,9 +1882,11 @@ class DownloadManager {
       totalBytes: fileSizeBytes ?? 0,
       localPath: publicFilePath,
       segmentDirectory: segmentDir,
-      urlObtainedAt: DateTime.now(),
+      vcloudUrl: resolvedVcloudUrl,
+      directUrlSavedAt: nowMs,
+      urlObtainedAt: DateTime.fromMillisecondsSinceEpoch(nowMs),
       headers: finalHeaders,
-      originalEmbedUrl: originalEmbedUrl,
+      originalEmbedUrl: originalEmbedUrl ?? resolvedVcloudUrl,
       is10Gbps: finalIs10Gbps,
     );
 
@@ -1634,8 +2040,10 @@ class DownloadManager {
   }
 
   DownloadItem? getDownloadByUrl(String url) {
+    final trimmed = url.trim();
+    if (trimmed.isEmpty) return null;
     for (final d in _downloads) {
-      if (d.url == url) return d;
+      if (d.url == trimmed || d.vcloudUrl == trimmed) return d;
     }
     return null;
   }
@@ -1644,9 +2052,90 @@ class DownloadManager {
   //  RE-EXTRACTION & RESILIENT RESUME
   // ═══════════════════════════════════════════════════════════
 
-  /// Triggered when CDN links expire during download.
-  /// Re-extracts a fresh stream URL from the saved embed URL,
-  /// cleans corrupted partial segments, and restarts the download.
+  /// Extracts a fresh direct download link from [rawVcloudUrl] using
+  /// `VcloudExtractorService` (and `SitePostExtractor` fallback), strictly
+  /// preferring `FSLv2` (`Server 2`) > `FSL` (`Server 1`) > `PixelServer` / `FastDL`.
+  Future<String?> _extractFreshDirectUrlFromVcloud(String rawVcloudUrl) async {
+    try {
+      final extractor = vcloudExtractorOverride ??
+          (String url) => VcloudExtractorService()
+              .extractVcloud(url)
+              .timeout(const Duration(seconds: 20));
+      final servers = await extractor(rawVcloudUrl);
+
+      final s2 = servers['Server 2']?.trim();
+      if (s2 != null &&
+          s2.isNotEmpty &&
+          !DownloadItem.isLandingOrRawVcloudUrl(s2)) {
+        return s2;
+      }
+
+      final s1 = servers['Server 1']?.trim();
+      if (s1 != null &&
+          s1.isNotEmpty &&
+          !DownloadItem.isLandingOrRawVcloudUrl(s1)) {
+        return s1;
+      }
+
+      final px = servers['PixelServer']?.trim();
+      if (px != null &&
+          px.isNotEmpty &&
+          !DownloadItem.isLandingOrRawVcloudUrl(px)) {
+        return px;
+      }
+
+      if (vcloudExtractorOverride != null) {
+        final s3 = servers['Server 3']?.trim();
+        if (s3 != null &&
+            s3.isNotEmpty &&
+            !DownloadItem.isLandingOrRawVcloudUrl(s3)) {
+          return s3;
+        }
+        return null;
+      }
+
+      // Production fallback: SitePostExtractor.resolveVcloudStream (prefers fslv2Url > fslUrl)
+      try {
+        final streamRes = await SitePostExtractor.instance
+            .resolveVcloudStream(rawVcloudUrl)
+            .timeout(const Duration(seconds: 20));
+        final candidate = streamRes.fslv2Url ??
+            streamRes.fslUrl ??
+            streamRes.fastDlUrl ??
+            streamRes.pixeldrainUrl ??
+            streamRes.tenGbpsUrl;
+        if (candidate != null &&
+            candidate.trim().isNotEmpty &&
+            !DownloadItem.isLandingOrRawVcloudUrl(candidate)) {
+          return candidate.trim();
+        }
+      } catch (e) {
+        debugPrint('[DownloadManager] SitePostExtractor re-extract error: $e');
+      }
+
+      // Final fallback: HubCloud 10Gbps redirect if Server 3 was returned
+      final s3 = servers['Server 3']?.trim();
+      if (s3 != null && s3.isNotEmpty) {
+        final resolved10g = await VcloudExtractorService()
+            .resolveHubCloudRedirect(s3)
+            .timeout(const Duration(seconds: 20), onTimeout: () => null);
+        if (resolved10g != null &&
+            resolved10g.isNotEmpty &&
+            !DownloadItem.isLandingOrRawVcloudUrl(resolved10g)) {
+          return resolved10g;
+        }
+      }
+    } catch (e) {
+      debugPrint('⚠️ VCloud direct link re-extraction error: $e');
+    }
+    return null;
+  }
+
+  /// Triggered when a direct link was cleared after 1 hour (`>= 3,600,000 ms`)
+  /// or when an HTTP/HLS download receives `401`/`403`/`404`/`410`.
+  /// Uses `VcloudExtractorService` on `item.vcloudUrl` (preferring FSLv2 > FSL),
+  /// updates `item.url` + fresh `item.directUrlSavedAt` timestamp (valid for
+  /// another 1 hour), and resumes from the existing `.part` byte offset!
   Future<void> _reExtractAndResume(DownloadItem item) async {
     debugPrint('🔄 Re-extracting for: ${item.title}');
 
@@ -1655,282 +2144,233 @@ class DownloadManager {
       if (item.originalEmbedUrl != null && item.originalEmbedUrl!.isNotEmpty) {
         final prefs = await SharedPreferences.getInstance();
         await prefs.remove('extract_${item.originalEmbedUrl}');
-        debugPrint('🧹 Cleared extraction cache for: ${item.originalEmbedUrl}');
       }
 
-      String? freshM3u8;
+      String? freshDirectOrM3u8;
       Map<String, String>? freshHeaders;
 
-      final embedLower = (item.originalEmbedUrl ?? '').toLowerCase();
-      final bool isDirectVcloudPage = embedLower.contains('vcloud') ||
-          embedLower.contains('v-cloud') ||
-          embedLower.contains('hubcloud') ||
-          embedLower.contains('nexdrive') ||
-          embedLower.contains('vgmlink');
-      final bool isVcloud = item.originalEmbedUrl?.startsWith('mock_vcloud://') == true;
+      // Resolve permanent raw VCloud URL (stored -> originalEmbedUrl -> auto-resolve)
+      String? rawVcloud =
+          (item.vcloudUrl != null && item.vcloudUrl!.trim().isNotEmpty)
+              ? item.vcloudUrl!.trim()
+              : null;
 
-      if (isDirectVcloudPage && item.originalEmbedUrl != null) {
-        debugPrint('🔄 Re-extracting VCloud page link: ${item.originalEmbedUrl}');
-        try {
-          final streamRes = await SitePostExtractor.instance
-              .resolveVcloudStream(item.originalEmbedUrl!)
-              .timeout(const Duration(seconds: 20));
-          final candidate = streamRes.fslv2Url ??
-              streamRes.fslUrl ??
-              streamRes.fastDlUrl ??
-              streamRes.pixeldrainUrl ??
-              streamRes.tenGbpsUrl;
-          if (candidate != null && candidate.isNotEmpty) {
-            freshM3u8 = candidate;
-            item.url = candidate;
-          } else {
-            final servers = await VcloudExtractorService()
-                .extractVcloud(item.originalEmbedUrl!)
-                .timeout(const Duration(seconds: 20));
-            final srv = servers['Server 2'] ??
-                servers['Server 1'] ??
-                servers['PixelServer'];
-            if (srv != null && srv.isNotEmpty) {
-              freshM3u8 = srv;
-              item.url = srv;
+      if (rawVcloud == null && item.originalEmbedUrl != null) {
+        final orig = item.originalEmbedUrl!.trim();
+        if (SeriesVcloudRepository.isVcloudLink(orig)) {
+          rawVcloud = orig;
+        } else if (DownloadItem.isLandingOrRawVcloudUrl(orig) &&
+            vcloudExtractorOverride == null) {
+          try {
+            final landingVcloud = await SitePostExtractor.instance
+                .extractVcloudFromLandingPublic(orig);
+            if (landingVcloud != null &&
+                SeriesVcloudRepository.isVcloudLink(landingVcloud)) {
+              rawVcloud = landingVcloud.trim();
             }
-          }
-        } catch (e) {
-          debugPrint('⚠️ Direct VCloud page re-extraction failed: $e');
+          } catch (_) {}
         }
       }
 
-      if ((freshM3u8 == null || freshM3u8.isEmpty) && isVcloud && item.tmdbId != null && item.mediaType != null) {
-        debugPrint('🔄 Re-extracting Vcloud stream for TMDB ID: ${item.tmdbId}');
-        try {
-          final resolvedResMap = await VcloudExtractorService().fetchStreamLinks(
-            tmdbId: item.tmdbId!,
-            mediaType: item.mediaType!,
-            title: item.title,
-            season: item.season > 0 ? item.season : null,
-            episode: item.episode > 0 ? item.episode : null,
-          ).timeout(
-            const Duration(seconds: 20),
-            onTimeout: () => <String, Map<String, String>>{},
-          );
+      if (rawVcloud == null && item.tmdbId != null && item.tmdbId! > 0) {
+        rawVcloud = await _autoResolveVcloudUrl(
+          tmdbId: item.tmdbId,
+          mediaType: item.mediaType,
+          title: item.title,
+          season: item.season,
+          episode: item.episode,
+          qualityLabel: item.qualityLabel,
+        );
+      }
 
-          String serverKey = 'Server 1';
-          if (item.providerName != null) {
-            final prov = item.providerName!.toLowerCase();
-            if (prov.contains(' 2') || prov.contains('server 2')) {
-              serverKey = 'Server 2';
-            } else if (prov.contains(' 3') || prov.contains('server 3')) {
-              serverKey = 'Server 3';
-            }
-          }
+      if (rawVcloud != null && rawVcloud.isNotEmpty) {
+        item.vcloudUrl = rawVcloud;
+        debugPrint('🔄 Re-extracting from stored VCloud URL: $rawVcloud');
+        freshDirectOrM3u8 = await _extractFreshDirectUrlFromVcloud(rawVcloud);
+      }
+
+      final bool isMockVcloud =
+          item.originalEmbedUrl?.startsWith('mock_vcloud://') == true;
+      if ((freshDirectOrM3u8 == null || freshDirectOrM3u8.isEmpty) &&
+          isMockVcloud &&
+          item.tmdbId != null &&
+          item.mediaType != null &&
+          vcloudExtractorOverride == null) {
+        debugPrint(
+            '🔄 Re-extracting Vcloud stream for TMDB ID: ${item.tmdbId}');
+        try {
+          final resolvedResMap = await VcloudExtractorService()
+              .fetchStreamLinks(
+                tmdbId: item.tmdbId!,
+                mediaType: item.mediaType!,
+                title: item.title,
+                season: item.season > 0 ? item.season : null,
+                episode: item.episode > 0 ? item.episode : null,
+              )
+              .timeout(
+                const Duration(seconds: 20),
+                onTimeout: () => <String, Map<String, String>>{},
+              );
 
           String? freshDirectUrl;
-          if (item.qualityLabel != null) {
-            final resKey = item.qualityLabel!.toLowerCase().trim();
-            final matchedResKey = resolvedResMap.keys.cast<String?>().firstWhere(
-              (k) => k!.toLowerCase().trim() == resKey,
-              orElse: () => null,
-            );
-            if (matchedResKey != null) {
-              freshDirectUrl = resolvedResMap[matchedResKey]?[serverKey];
-            }
-          }
-
-          if (freshDirectUrl == null || freshDirectUrl.isEmpty) {
-            for (final res in resolvedResMap.keys) {
-              final url = resolvedResMap[res]?[serverKey];
-              if (url != null && url.isNotEmpty) {
-                freshDirectUrl = url;
-                break;
+          // Prefer Server 2 (FSLv2) > Server 1 (FSL)
+          for (final srvKey in const ['Server 2', 'Server 1', 'PixelServer']) {
+            if (item.qualityLabel != null) {
+              final resKey = item.qualityLabel!.toLowerCase().trim();
+              final matchedResKey =
+                  resolvedResMap.keys.cast<String?>().firstWhere(
+                        (k) => k!.toLowerCase().trim() == resKey,
+                        orElse: () => null,
+                      );
+              if (matchedResKey != null) {
+                freshDirectUrl = resolvedResMap[matchedResKey]?[srvKey];
               }
             }
+            if (freshDirectUrl == null || freshDirectUrl.isEmpty) {
+              for (final res in resolvedResMap.keys) {
+                final u = resolvedResMap[res]?[srvKey];
+                if (u != null && u.isNotEmpty) {
+                  freshDirectUrl = u;
+                  break;
+                }
+              }
+            }
+            if (freshDirectUrl != null && freshDirectUrl.isNotEmpty) break;
           }
 
           if (freshDirectUrl != null && freshDirectUrl.isNotEmpty) {
-            if (freshDirectUrl.contains('hubcloud') || freshDirectUrl.contains('gpdl')) {
-              debugPrint('[DownloadManager] Resolving HubCloud redirect during resume: $freshDirectUrl');
-              final resolvedUrl = await VcloudExtractorService().resolveHubCloudRedirect(freshDirectUrl);
-              if (resolvedUrl != null && resolvedUrl.isNotEmpty) {
-                freshDirectUrl = resolvedUrl;
-              }
-            }
-
-            final Map<String, String> payloadMap = {};
-            resolvedResMap.forEach((res, serversMap) {
-              final url = serversMap[serverKey];
-              if (url != null && url.isNotEmpty) {
-                payloadMap[res] = url;
-              }
-            });
-            if (payloadMap.isNotEmpty) {
-              final base64Payload = base64Encode(utf8.encode(jsonEncode(payloadMap)));
-              item.originalEmbedUrl = 'mock_vcloud://$base64Payload';
-            }
-            item.url = freshDirectUrl;
-            freshM3u8 = freshDirectUrl;
-            final isStorageOrGoogle = freshDirectUrl.contains('googleusercontent.com') ||
-                freshDirectUrl.contains('google.com') ||
-                freshDirectUrl.contains('r2.dev') ||
-                freshDirectUrl.contains('r2.cloudflarestorage.com') ||
-                freshDirectUrl.contains('cloudflarestorage') ||
-                freshDirectUrl.contains('gdrive') ||
-                freshDirectUrl.contains('fsl') ||
-                freshDirectUrl.contains('fslv2');
-            if (isStorageOrGoogle) {
-              freshHeaders = null;
-            } else {
-              freshHeaders = const {
-                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-              };
-            }
-            item.headers = freshHeaders;
-            debugPrint('✅ Resolved fresh Vcloud URL: $freshDirectUrl');
+            freshDirectOrM3u8 = freshDirectUrl;
           }
         } catch (e) {
-          debugPrint('⚠️ Vcloud re-extraction failed: $e');
+          debugPrint('⚠️ Vcloud DB re-extraction failed: $e');
         }
       }
 
-      // VidNest/Peachify re-extraction REMOVED for downloads
-      // Skipping directly to webview fallback if Vcloud failed
-
-      // Fallback: Webview extraction if tmdbId/mediaType not present or failed to resolve
-      if (freshM3u8 == null || freshM3u8.isEmpty) {
-        if (item.originalEmbedUrl == null || item.originalEmbedUrl!.isEmpty) {
-          debugPrint('⚠ No originalEmbedUrl saved — cannot fallback for ${item.title}');
-          item.status = DownloadStatus.failed;
-          item.error = 'Link expired. No embed URL saved for recovery.';
-          _updateController.add(item);
-          onDownloadUpdate?.call(item);
-          _saveDownloads();
-          return;
-        }
-
-        debugPrint('🔄 Falling back to webview re-extraction from: ${item.originalEmbedUrl}');
-        final extractor = VideoExtractorService();
-        freshM3u8 = await extractor.extractVideoUrl(
-          item.originalEmbedUrl!,
-          bypassCache: true,
-        ).timeout(
-          const Duration(seconds: 20),
-          onTimeout: () => null,
-        );
-
-        // Retry once if first attempt fails
-        if (freshM3u8 == null || freshM3u8.isEmpty) {
-          debugPrint('🔄 First fallback re-extraction failed, retrying...');
-          await Future.delayed(const Duration(seconds: 2));
-          freshM3u8 = await extractor.extractVideoUrl(
-            item.originalEmbedUrl!,
-            bypassCache: true,
-          ).timeout(
-            const Duration(seconds: 20),
-            onTimeout: () => null,
-          );
+      // Fallback: Webview extraction ONLY if non-VCloud embed URL is present
+      if ((freshDirectOrM3u8 == null || freshDirectOrM3u8.isEmpty) &&
+          vcloudExtractorOverride == null) {
+        final fallbackEmbed = item.originalEmbedUrl;
+        if (fallbackEmbed != null &&
+            fallbackEmbed.isNotEmpty &&
+            !SeriesVcloudRepository.isVcloudLink(fallbackEmbed)) {
+          debugPrint(
+              '🔄 Falling back to webview re-extraction from: $fallbackEmbed');
+          final extractor = VideoExtractorService();
+          freshDirectOrM3u8 = await extractor
+              .extractVideoUrl(
+                fallbackEmbed,
+                bypassCache: true,
+              )
+              .timeout(
+                const Duration(seconds: 20),
+                onTimeout: () => null,
+              );
         }
       }
 
-      if (freshM3u8 == null || freshM3u8.isEmpty) {
+      if (freshDirectOrM3u8 == null || freshDirectOrM3u8.isEmpty) {
         debugPrint('❌ Re-extraction failed for ${item.title}');
         item.status = DownloadStatus.failed;
-        item.error = 'Re-extraction failed. Try again later.';
+        item.error = 'Download link expired. Tap \u25b6 to retry.';
         _updateController.add(item);
         onDownloadUpdate?.call(item);
-        _saveDownloads();
+        await _saveDownloads();
+        await _processQueue();
+        _stopBackgroundServiceIfIdle();
         return;
       }
 
-      debugPrint('✅ Got fresh M3U8: $freshM3u8');
+      debugPrint('✅ Fresh download URL resolved: $freshDirectOrM3u8');
 
-      // Phase 2: Parse fresh master playlist to find matching quality
-      String? freshVideoUrl;
+      // Phase 2: ONLY parse as HLS master playlist when URL is actually `.m3u8`!
+      String freshVideoUrl = freshDirectOrM3u8;
       String? freshAudioUrl;
       String? freshSubtitleUrl;
 
-      try {
-        final parser = M3u8Parser();
-        final masterData = await parser.parse(freshM3u8, headers: freshHeaders);
+      final bool isFreshHls = freshDirectOrM3u8.toLowerCase().contains('.m3u8');
+      if (isFreshHls && vcloudExtractorOverride == null) {
+        try {
+          final parser = M3u8Parser();
+          final masterData =
+              await parser.parse(freshDirectOrM3u8, headers: freshHeaders);
 
-        // Match by qualityLabel
-        if (item.qualityLabel != null && masterData.variants.isNotEmpty) {
-          final match = masterData.variants.cast<StreamVariant?>().firstWhere(
-            (v) => v!.qualityLabel == item.qualityLabel,
-            orElse: () => null,
-          );
-          if (match != null) {
-            freshVideoUrl = match.url;
-            debugPrint('✅ Matched quality: ${item.qualityLabel} → ${match.url}');
-          } else {
-            // Fallback: use first variant
+          if (item.qualityLabel != null && masterData.variants.isNotEmpty) {
+            final match =
+                masterData.variants.cast<StreamVariant?>().firstWhere(
+                      (v) => v!.qualityLabel == item.qualityLabel,
+                      orElse: () => null,
+                    );
+            freshVideoUrl = match?.url ?? masterData.variants.first.url;
+          } else if (masterData.variants.isNotEmpty) {
             freshVideoUrl = masterData.variants.first.url;
-            debugPrint('⚠ Quality label not found, using first: ${masterData.variants.first.qualityLabel}');
           }
-        } else if (masterData.variants.isNotEmpty) {
-          freshVideoUrl = masterData.variants.first.url;
-        }
 
-        // Match audio track by name
-        if (item.audioLabel != null && masterData.audioTracks.isNotEmpty) {
-          final audioMatch = masterData.audioTracks.cast<AudioTrack?>().firstWhere(
-            (a) => a!.name == item.audioLabel || a.displayName == item.audioLabel,
-            orElse: () => null,
-          );
-          if (audioMatch != null) {
-            freshAudioUrl = audioMatch.url;
-            debugPrint('✅ Matched audio: ${item.audioLabel}');
-          } else if (masterData.audioTracks.isNotEmpty) {
-            freshAudioUrl = masterData.audioTracks.first.url;
+          if (item.audioLabel != null && masterData.audioTracks.isNotEmpty) {
+            final audioMatch =
+                masterData.audioTracks.cast<AudioTrack?>().firstWhere(
+                      (a) =>
+                          a!.name == item.audioLabel ||
+                          a.displayName == item.audioLabel,
+                      orElse: () => null,
+                    );
+            freshAudioUrl =
+                audioMatch?.url ?? masterData.audioTracks.first.url;
           }
-        }
 
-        // Match subtitle track by name
-        if (item.subtitleLabel != null && masterData.subtitles.isNotEmpty) {
-          final subMatch = masterData.subtitles.cast<SubtitleTrack?>().firstWhere(
-            (s) => s!.name == item.subtitleLabel,
-            orElse: () => null,
-          );
-          if (subMatch != null) {
-            freshSubtitleUrl = subMatch.url;
+          if (item.subtitleLabel != null && masterData.subtitles.isNotEmpty) {
+            final subMatch =
+                masterData.subtitles.cast<SubtitleTrack?>().firstWhere(
+                      (s) => s!.name == item.subtitleLabel,
+                      orElse: () => null,
+                    );
+            freshSubtitleUrl = subMatch?.url;
           }
+        } catch (e) {
+          debugPrint(
+              '⚠ Master playlist parsing failed, using raw M3U8 as video URL: $e');
+          freshVideoUrl = freshDirectOrM3u8;
         }
-      } catch (e) {
-        debugPrint('⚠ Master playlist parsing failed, using raw M3U8 as video URL: $e');
-        freshVideoUrl = freshM3u8;
       }
 
-      freshVideoUrl ??= freshM3u8;
-
-      final isStorageOrGoogle = freshVideoUrl.contains('googleusercontent.com') ||
-          freshVideoUrl.contains('google.com') ||
-          freshVideoUrl.contains('r2.dev') ||
-          freshVideoUrl.contains('r2.cloudflarestorage.com') ||
-          freshVideoUrl.contains('cloudflarestorage') ||
-          freshVideoUrl.contains('gdrive') ||
-          freshVideoUrl.contains('fsl') ||
-          freshVideoUrl.contains('fslv2');
+      final isStorageOrGoogle =
+          freshVideoUrl.contains('googleusercontent.com') ||
+              freshVideoUrl.contains('google.com') ||
+              freshVideoUrl.contains('r2.dev') ||
+              freshVideoUrl.contains('r2.cloudflarestorage.com') ||
+              freshVideoUrl.contains('cloudflarestorage') ||
+              freshVideoUrl.contains('gdrive') ||
+              freshVideoUrl.contains('fsl') ||
+              freshVideoUrl.contains('fslv2');
       if (isStorageOrGoogle) {
         freshHeaders = null;
         item.headers = null;
       }
 
-      // Phase 3: Clean corrupted partial segments
-      if (item.segmentDirectory != null) {
+      // Phase 3: Clean corrupted partial HLS `.ts` segments ONLY for HLS downloads.
+      // Direct downloads preserve `$outputMp4Path.part` so HTTP `Range: bytes=<downloadedBytes>-` resumes cleanly!
+      if (item.isHls && item.segmentDirectory != null) {
         await _cleanCorruptedSegments(item.segmentDirectory!);
       }
 
-      // Phase 4: Restart download with fresh URLs
-      debugPrint('🚀 Restarting download with fresh URLs for ${item.title}');
+      // Phase 4: Update DownloadItem direct URL + fresh 1-hour timestamp & resume!
+      final nowMs = clock();
       item.url = freshVideoUrl;
-      if (item.isHls) {
+      if (item.isHls || isFreshHls) {
         item.videoStreamUrl = freshVideoUrl;
         if (freshAudioUrl != null) item.audioStreamUrl = freshAudioUrl;
         if (freshSubtitleUrl != null) item.subtitleStreamUrl = freshSubtitleUrl;
       }
+      if (!freshVideoUrl.contains('hubcloud') &&
+          !freshVideoUrl.contains('gpdl')) {
+        item.is10Gbps = false;
+      }
       item.status = DownloadStatus.downloading;
       item.error = null;
-      item.urlObtainedAt = DateTime.now();
+      item.directUrlSavedAt = nowMs;
+      item.urlObtainedAt = DateTime.fromMillisecondsSinceEpoch(nowMs);
 
-      await _launchItem(item);
+      await _saveDownloads();
+      await _launchItem(item, replaceExisting: true);
 
       _updateController.add(item);
       onDownloadUpdate?.call(item);

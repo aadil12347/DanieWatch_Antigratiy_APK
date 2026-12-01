@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'package:flutter/foundation.dart';
 import 'package:path/path.dart';
 import 'package:sqflite/sqflite.dart';
 
@@ -8,7 +9,8 @@ class AppDatabase {
   static final AppDatabase instance = AppDatabase._();
 
   static const _dbName = 'daniewatch.db';
-  static const _schemaVersion = 5;
+  static const _schemaVersion = 6;
+  static const int directLinkTtlMs = 3600000; // Strict 1-hour direct link TTL
 
   Database? _db;
   Completer<void>? _initCompleter;
@@ -21,6 +23,16 @@ class AppDatabase {
   }
 
   bool get isInitialized => _db != null && _db!.isOpen;
+
+  @visibleForTesting
+  void setDatabaseForTesting(Database? testDb) {
+    _db = testDb;
+    _initCompleter = testDb != null ? (Completer<void>()..complete()) : null;
+  }
+
+  @visibleForTesting
+  Future<void> ensureSchemaForTesting(Database targetDb) =>
+      _ensureContinueWatchingSchema(targetDb);
 
   Future<Database> ensureInitialized() async {
     if (_db != null && _db!.isOpen) return _db!;
@@ -96,7 +108,7 @@ class AppDatabase {
       )
     ''');
 
-    // Continue watching (local guest storage + captured frame thumbnail paths)
+    // Continue watching (local guest storage + captured frame thumbnail paths + VCloud/direct TTL)
     await db.execute('''
       CREATE TABLE continue_watching (
         tmdb_id INTEGER NOT NULL,
@@ -108,7 +120,10 @@ class AppDatabase {
         season INTEGER,
         episode INTEGER,
         episode_title TEXT,
+        vcloud_url TEXT,
         play_url TEXT,
+        play_url_saved_at INTEGER,
+        preferred_quality TEXT,
         progress_seconds INTEGER DEFAULT 0,
         total_seconds INTEGER DEFAULT 0,
         updated_at INTEGER NOT NULL,
@@ -141,14 +156,15 @@ class AppDatabase {
         await db.execute('ALTER TABLE watchlist ADD COLUMN release_date TEXT');
       } catch (_) {}
     }
-    if (oldVersion < 5) {
+    if (oldVersion < 6) {
       await _ensureContinueWatchingSchema(db);
     }
   }
 
   /// Safely inspects `PRAGMA table_info(continue_watching)` and adds missing
-  /// columns (`thumbnail_path`, `backdrop_path`, `episode_title`, `play_url`)
-  /// so existing installations never crash on upgrade or hot-restart.
+  /// columns (`thumbnail_path`, `backdrop_path`, `episode_title`, `vcloud_url`,
+  /// `play_url`, `play_url_saved_at`, `preferred_quality`) so existing
+  /// installations never crash on upgrade or hot-restart.
   Future<void> _ensureContinueWatchingSchema(Database db) async {
     try {
       final info = await db.rawQuery('PRAGMA table_info(continue_watching)');
@@ -164,7 +180,10 @@ class AppDatabase {
             season INTEGER,
             episode INTEGER,
             episode_title TEXT,
+            vcloud_url TEXT,
             play_url TEXT,
+            play_url_saved_at INTEGER,
+            preferred_quality TEXT,
             progress_seconds INTEGER DEFAULT 0,
             total_seconds INTEGER DEFAULT 0,
             updated_at INTEGER NOT NULL,
@@ -183,7 +202,10 @@ class AppDatabase {
         'thumbnail_path': 'TEXT',
         'backdrop_path': 'TEXT',
         'episode_title': 'TEXT',
+        'vcloud_url': 'TEXT',
         'play_url': 'TEXT',
+        'play_url_saved_at': 'INTEGER',
+        'preferred_quality': 'TEXT',
       };
 
       for (final entry in requiredColumns.entries) {
@@ -221,7 +243,10 @@ class AppDatabase {
     int? season,
     int? episode,
     String? episodeTitle,
+    String? vcloudUrl,
     String? playUrl,
+    int? playUrlSavedAt,
+    String? preferredQuality,
     required int progressSeconds,
     required int totalSeconds,
     required int updatedAt,
@@ -233,6 +258,28 @@ class AppDatabase {
         season: season,
         episode: episode,
       );
+
+      // Preserve existing permanent vcloud_url if caller did not supply one
+      String? effectiveVcloudUrl =
+          (vcloudUrl != null && vcloudUrl.trim().isNotEmpty) ? vcloudUrl : null;
+      if (effectiveVcloudUrl == null) {
+        try {
+          final existing = await d.query(
+            'continue_watching',
+            columns: ['vcloud_url'],
+            where: 'tmdb_id = ? AND media_type = ?',
+            whereArgs: [tmdbId, typeKey],
+            limit: 1,
+          );
+          if (existing.isNotEmpty) {
+            final prevVcloud = existing.first['vcloud_url'] as String?;
+            if (prevVcloud != null && prevVcloud.trim().isNotEmpty) {
+              effectiveVcloudUrl = prevVcloud;
+            }
+          }
+        } catch (_) {}
+      }
+
       await d.insert(
         'continue_watching',
         {
@@ -245,7 +292,10 @@ class AppDatabase {
           'season': season,
           'episode': episode,
           'episode_title': episodeTitle,
+          'vcloud_url': effectiveVcloudUrl,
           'play_url': playUrl,
+          'play_url_saved_at': playUrl != null ? playUrlSavedAt : null,
+          'preferred_quality': preferredQuality,
           'progress_seconds': progressSeconds,
           'total_seconds': totalSeconds,
           'updated_at': updatedAt,
@@ -253,6 +303,95 @@ class AppDatabase {
         conflictAlgorithm: ConflictAlgorithm.replace,
       );
     } catch (_) {}
+  }
+
+  /// Actively clears expired direct `play_url` (and `play_url_saved_at`) for a
+  /// specific Continue Watching row while keeping `vcloud_url` intact.
+  Future<void> clearContinueWatchingPlayUrl(
+    int tmdbId, {
+    required String mediaType,
+    int? season,
+    int? episode,
+  }) async {
+    try {
+      final d = await ensureInitialized();
+      final typeKey = _continueWatchingTypeKey(
+        mediaType,
+        season: season,
+        episode: episode,
+      );
+      await d.update(
+        'continue_watching',
+        {
+          'play_url': null,
+          'play_url_saved_at': null,
+        },
+        where: 'tmdb_id = ? AND (media_type = ? OR media_type = ?)',
+        whereArgs: [tmdbId, typeKey, mediaType],
+      );
+    } catch (_) {}
+  }
+
+  /// Updates the freshly re-extracted direct `play_url` + `play_url_saved_at`
+  /// (and optional `vcloud_url` / `preferred_quality`) for an existing entry.
+  Future<void> updateContinueWatchingPlayUrl(
+    int tmdbId, {
+    required String mediaType,
+    int? season,
+    int? episode,
+    required String? playUrl,
+    required int? playUrlSavedAt,
+    String? vcloudUrl,
+    String? preferredQuality,
+  }) async {
+    try {
+      final d = await ensureInitialized();
+      final typeKey = _continueWatchingTypeKey(
+        mediaType,
+        season: season,
+        episode: episode,
+      );
+      final values = <String, Object?>{
+        'play_url': playUrl,
+        'play_url_saved_at': playUrl != null ? playUrlSavedAt : null,
+        if (vcloudUrl != null && vcloudUrl.trim().isNotEmpty)
+          'vcloud_url': vcloudUrl,
+        if (preferredQuality != null && preferredQuality.trim().isNotEmpty)
+          'preferred_quality': preferredQuality,
+      };
+      await d.update(
+        'continue_watching',
+        values,
+        where: 'tmdb_id = ? AND (media_type = ? OR media_type = ?)',
+        whereArgs: [tmdbId, typeKey, mediaType],
+      );
+    } catch (_) {}
+  }
+
+  /// Purges all HTTP direct stream `play_url` entries older than [ttlMs] (1h)
+  /// across `continue_watching` while preserving permanent `vcloud_url` links
+  /// and offline local file entries.
+  Future<int> purgeExpiredContinueWatchingPlayUrls({
+    int? nowMs,
+    int ttlMs = directLinkTtlMs,
+  }) async {
+    try {
+      final d = await ensureInitialized();
+      final now = nowMs ?? DateTime.now().millisecondsSinceEpoch;
+      return await d.rawUpdate(
+        '''
+        UPDATE continue_watching
+        SET play_url = NULL, play_url_saved_at = NULL
+        WHERE media_type != 'offline'
+          AND play_url IS NOT NULL
+          AND (play_url LIKE 'http://%' OR play_url LIKE 'https://%')
+          AND (? - COALESCE(play_url_saved_at, 0)) >= ?
+        ''',
+        [now, ttlMs],
+      );
+    } catch (_) {
+      return 0;
+    }
   }
 
   Future<List<Map<String, dynamic>>> getContinueWatchingEntries({
