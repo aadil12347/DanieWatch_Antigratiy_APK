@@ -3,8 +3,15 @@ import '../../services/peachify_extractor.dart';
 import '../widgets/quality_selector_sheet.dart';
 
 class DownloadModalState {
+  static int _sessionCounter = 0;
+
+  /// Generates a unique monotonic session identifier for each modal invocation.
+  static int nextSessionId() => ++_sessionCounter;
+
+  final int sessionId;
   final bool isOpen;
   final bool isLoading;
+  final bool bypassAutoSelect;
   final String? m3u8Url;
   final String? title;
   final int? season;
@@ -23,8 +30,10 @@ class DownloadModalState {
   final void Function()? onCancel;
 
   const DownloadModalState({
+    this.sessionId = 0,
     this.isOpen = false,
     this.isLoading = false,
+    this.bypassAutoSelect = false,
     this.m3u8Url,
     this.title,
     this.season,
@@ -44,8 +53,10 @@ class DownloadModalState {
   });
 
   DownloadModalState copyWith({
+    int? sessionId,
     bool? isOpen,
     bool? isLoading,
+    bool? bypassAutoSelect,
     String? m3u8Url,
     String? title,
     int? season,
@@ -65,8 +76,10 @@ class DownloadModalState {
     void Function()? onCancel,
   }) {
     return DownloadModalState(
+      sessionId: sessionId ?? this.sessionId,
       isOpen: isOpen ?? this.isOpen,
       isLoading: isLoading ?? this.isLoading,
+      bypassAutoSelect: bypassAutoSelect ?? this.bypassAutoSelect,
       m3u8Url: m3u8Url ?? this.m3u8Url,
       title: title ?? this.title,
       season: season ?? this.season,
