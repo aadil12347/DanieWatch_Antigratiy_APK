@@ -7,9 +7,14 @@ library;
 /// Uses BetterPlayer (ExoPlayer wrapper) for all playback — no WebView.
 
 import 'dart:async';
-import 'package:flutter/services.dart';
+import 'dart:io';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:better_player_plus/better_player_plus.dart';
+import 'package:path/path.dart' as p;
+import 'package:volume_controller/volume_controller.dart';
+import 'package:wakelock_plus/wakelock_plus.dart';
+import '../../../pip/pip_controller.dart';
 import '../../../services/extraction/models.dart';
 import '../../../services/extraction/provider_registry.dart';
 import '../../../services/vcloud_extractor.dart';
@@ -77,8 +82,39 @@ class PlayerController extends ChangeNotifier {
   Duration _buffered = Duration.zero;
   Duration get buffered => _buffered;
 
+  /// Granular timeline notifier so 500ms ticks don't rebuild the entire video tree.
+  final ValueNotifier<({Duration position, Duration duration, Duration buffered})>
+      timelineNotifier = ValueNotifier(
+    (
+      position: Duration.zero,
+      duration: Duration.zero,
+      buffered: Duration.zero,
+    ),
+  );
+
+  /// Granular subtitle cues notifier so cues advance smoothly even when controls are hidden.
+  final ValueNotifier<List<String>> subtitleCuesNotifier =
+      ValueNotifier<List<String>>(const []);
+
+  /// Shared system volume state synced across hardware buttons, swipe gestures, and bottom bar.
+  final ValueNotifier<double> volumeNotifier = ValueNotifier<double>(0.5);
+
+  bool _isScrubbing = false;
+  bool get isScrubbing => _isScrubbing;
+
   bool _isPlaying = false;
   bool get isPlaying => _isPlaying;
+
+  void _syncWakelockAndPip() {
+    try {
+      if (_isPlaying) {
+        WakelockPlus.enable();
+      } else {
+        WakelockPlus.disable();
+      }
+    } catch (_) {}
+    PipController.instance.updatePipPlayState(_isPlaying);
+  }
 
   double _playbackSpeed = 1.0;
   double get playbackSpeed => _playbackSpeed;
@@ -127,7 +163,7 @@ class PlayerController extends ChangeNotifier {
 
   final Map<String, int> _subtitleNativeIndices = {};
 
-  // ─── Content Info ──────────────────────────────────────────────────────
+  // ─── Content & Launch Info ──────────────────────────────────────────────
   String _title = '';
   String get title => _title;
 
@@ -137,6 +173,10 @@ class PlayerController extends ChangeNotifier {
   int? _year;
   int? _season;
   int? _episode;
+  String? _initialDirectUrl;
+  Future<String?> Function()? _streamResolver;
+  Map<String, String>? _initialResolutionMap;
+  Future<Map<String, String>> Function()? _resolutionMapResolver;
 
   // ─── Timers ────────────────────────────────────────────────────────────
   Timer? _controlsTimer;
@@ -189,14 +229,30 @@ class PlayerController extends ChangeNotifier {
     _episode = episode;
     _seasonNumbers = seasonNumbers ?? [];
     _totalEpisodes = totalEpisodes ?? 0;
+    _initialDirectUrl = directUrl;
+    _streamResolver = streamResolver;
+    _initialResolutionMap = initialResolutionMap;
+    _resolutionMapResolver = resolutionMapResolver;
     _subtitlesExplicitlyDisabled = true;
 
-    // Lock to landscape
-    await SystemChrome.setPreferredOrientations([
-      DeviceOrientation.landscapeLeft,
-      DeviceOrientation.landscapeRight,
-    ]);
-    await SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
+    // Single shared VolumeController listener for gestures + bottom volume control
+    try {
+      VolumeController.instance.showSystemUI = false;
+      VolumeController.instance.addListener((vol) {
+        if (!_isDisposed) {
+          volumeNotifier.value = vol.clamp(0.0, 1.0);
+        }
+      });
+    } catch (_) {}
+
+    await _launchInitialFlow(startPosition: startPosition);
+  }
+
+  Future<void> _launchInitialFlow({double? startPosition}) async {
+    final directUrl = _initialDirectUrl;
+    final streamResolver = _streamResolver;
+    final initialResolutionMap = _initialResolutionMap;
+    final resolutionMapResolver = _resolutionMapResolver;
 
     if (directUrl != null && directUrl.isNotEmpty) {
       // Direct link mode — skip extraction
@@ -396,12 +452,15 @@ class PlayerController extends ChangeNotifier {
   }
 
   /// Play a specific source.
+  int _playGeneration = 0;
+
   Future<void> _playSource(
     ExtractorLink source, {
     double? startPosition,
     bool skipServerExtraction = false,
   }) async {
     if (_isDisposed) return;
+    final int gen = ++_playGeneration;
     _state = PlaybackState.buffering;
     _currentSource = source;
     _errorMessage = null;
@@ -522,13 +581,22 @@ class PlayerController extends ChangeNotifier {
       }
     }
 
+    if (_isDisposed || gen != _playGeneration) return;
+    if (playableUrl.trim().isEmpty) {
+      _tryNextSource(source, startPosition: startPosition);
+      return;
+    }
+
     final targetSource = ExtractorLink(
       sourceName: source.sourceName,
       displayName: source.displayName,
       url: playableUrl,
+      referer: source.referer,
       quality: source.quality,
       type: source.type,
       headers: source.headers,
+      qualityTags: source.qualityTags,
+      fileSize: source.fileSize,
     );
 
     // Update in _sources list
@@ -545,30 +613,70 @@ class PlayerController extends ChangeNotifier {
       _betterPlayerController?.dispose();
       _betterPlayerController = null;
 
-      final isLocalFile = targetSource.url.startsWith('/') || !targetSource.url.startsWith('http');
-      final isHls = targetSource.resolvedType == LinkType.m3u8 ||
-          targetSource.url.toLowerCase().contains('.m3u8') ||
-          targetSource.url.toLowerCase().contains('hls') ||
-          targetSource.url.toLowerCase().contains('master');
+      final parsedUri = Uri.tryParse(targetSource.url);
+      final isFileScheme = parsedUri?.scheme == 'file';
+      final isHttpScheme = parsedUri?.scheme == 'http' || parsedUri?.scheme == 'https';
+      final isLocalFile = isFileScheme || targetSource.url.startsWith('/') || !isHttpScheme;
+      final localFilePath = isFileScheme ? parsedUri!.toFilePath() : targetSource.url;
+
+      final lowerPath = (parsedUri?.path ?? targetSource.url).toLowerCase();
+      final isHls = !isLocalFile &&
+          (targetSource.resolvedType == LinkType.m3u8 ||
+              lowerPath.endsWith('.m3u8') ||
+              lowerPath.endsWith('.m3u') ||
+              targetSource.url.toLowerCase().contains('.m3u8'));
+
+      final isStorageUrl = targetSource.url.contains('google') ||
+          targetSource.url.contains('storage') ||
+          targetSource.url.contains('r2.dev');
+      final mergedHeaders = <String, String>{
+        if (!isStorageUrl) ...{
+          'User-Agent':
+              'Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36',
+          'Accept': '*/*',
+        },
+        if (targetSource.referer != null &&
+            targetSource.referer!.isNotEmpty &&
+            !isStorageUrl)
+          'Referer': targetSource.referer!,
+        ...targetSource.headers,
+      };
+
+      List<BetterPlayerSubtitlesSource>? localSidecarSubs;
+      if (isLocalFile) {
+        final baseNoExt = p.withoutExtension(localFilePath);
+        for (final subExt in ['.vtt', '.srt']) {
+          final candidate = File('$baseNoExt$subExt');
+          if (await candidate.exists()) {
+            localSidecarSubs = [
+              BetterPlayerSubtitlesSource(
+                type: BetterPlayerSubtitlesSourceType.none,
+                name: 'Off',
+              ),
+              BetterPlayerSubtitlesSource(
+                type: BetterPlayerSubtitlesSourceType.file,
+                name: 'Downloaded Subtitles',
+                urls: [candidate.path],
+              ),
+            ];
+            break;
+          }
+        }
+      }
 
       final dataSource = isLocalFile
           ? BetterPlayerDataSource(
               BetterPlayerDataSourceType.file,
-              targetSource.url,
+              localFilePath,
+              subtitles: localSidecarSubs,
             )
           : BetterPlayerDataSource(
               BetterPlayerDataSourceType.network,
               targetSource.url,
-              headers: targetSource.headers.isNotEmpty
-                  ? targetSource.headers
-                  : {
-                      if (!targetSource.url.contains('google') && !targetSource.url.contains('storage')) ...{
-                        'User-Agent':
-                            'Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36',
-                        'Accept': '*/*',
-                      },
-                    },
-              videoFormat: isHls ? BetterPlayerVideoFormat.hls : BetterPlayerVideoFormat.other,
+              headers: mergedHeaders.isNotEmpty ? mergedHeaders : null,
+              videoFormat: isHls
+                  ? BetterPlayerVideoFormat.hls
+                  : BetterPlayerVideoFormat.other,
               useAsmsTracks: isHls,
               useAsmsAudioTracks: isHls,
               useAsmsSubtitles: isHls,
@@ -707,6 +815,8 @@ class PlayerController extends ChangeNotifier {
       }
     }
 
+    if (_isDisposed) return;
+
     final targetSource = ExtractorLink(
       sourceName: 'VCloud',
       displayName: resKey.toUpperCase(),
@@ -747,87 +857,127 @@ class PlayerController extends ChangeNotifier {
   }
 
   void _onPlayerEvent(BetterPlayerEvent event) {
+    if (_isDisposed) return;
     switch (event.betterPlayerEventType) {
       case BetterPlayerEventType.initialized:
         _state = PlaybackState.playing;
         _isPlaying = true;
+        _syncWakelockAndPip();
         _betterPlayerController?.setVolume(1.0);
+        if (_playbackSpeed != 1.0) {
+          _betterPlayerController?.setSpeed(_playbackSpeed);
+        }
         if (_betterPlayerController?.videoPlayerController?.value.duration !=
             null) {
           _duration = _betterPlayerController!
               .videoPlayerController!.value.duration!;
         }
         if (_targetSeekPosition != null && _targetSeekPosition! > Duration.zero) {
-          _betterPlayerController?.seekTo(_targetSeekPosition!);
+          final currentPos =
+              _betterPlayerController?.videoPlayerController?.value.position ??
+                  Duration.zero;
+          // Only seek if `startAt` didn't already position ExoPlayer within 2s
+          if ((currentPos - _targetSeekPosition!).abs() >
+              const Duration(seconds: 2)) {
+            _betterPlayerController?.seekTo(_targetSeekPosition!);
+          }
           _position = _targetSeekPosition!;
           _targetSeekPosition = null;
         }
+        timelineNotifier.value = (
+          position: _position,
+          duration: _duration,
+          buffered: _buffered,
+        );
         _updateTracksAndSubtitles();
-        notifyListeners();
+        _safeNotify();
         break;
       case BetterPlayerEventType.play:
         _state = PlaybackState.playing;
         _isPlaying = true;
+        _syncWakelockAndPip();
         _betterPlayerController?.setVolume(1.0);
         if (_audioTracks.isEmpty) {
           _updateTracksAndSubtitles();
         }
-        notifyListeners();
+        _safeNotify();
         break;
       case BetterPlayerEventType.pause:
         _state = PlaybackState.paused;
         _isPlaying = false;
-        notifyListeners();
+        _syncWakelockAndPip();
+        _safeNotify();
         break;
       case BetterPlayerEventType.bufferingStart:
         _state = PlaybackState.buffering;
-        notifyListeners();
+        _safeNotify();
         break;
       case BetterPlayerEventType.bufferingEnd:
         _state = _isPlaying ? PlaybackState.playing : PlaybackState.paused;
         if (_audioTracks.isEmpty) {
           _updateTracksAndSubtitles();
         }
-        notifyListeners();
+        _safeNotify();
         break;
       case BetterPlayerEventType.changedSubtitles:
         _updateTracksAndSubtitles();
-        notifyListeners();
+        _safeNotify();
         break;
       case BetterPlayerEventType.tracksChanged:
         _updateTracksAndSubtitles();
-        notifyListeners();
+        _safeNotify();
         break;
       case BetterPlayerEventType.cues:
         final cues = event.parameters?['cues'] as List<dynamic>?;
         if (cues != null) {
           _currentCues = cues.map((e) => e.toString()).toList();
-          notifyListeners();
+          _syncActiveSubtitleNotifier();
         }
         break;
       case BetterPlayerEventType.finished:
         _state = PlaybackState.completed;
         _isPlaying = false;
+        _syncWakelockAndPip();
         onPlaybackComplete?.call();
-        notifyListeners();
+        _safeNotify();
         break;
       case BetterPlayerEventType.exception:
         final exDesc = event.parameters?['exception'];
         debugPrint('[PlayerController] Playback exception: $exDesc');
-        if (!_isDisposed && _currentServers.length > 1) {
+        final resumeSec = (_targetSeekPosition ?? _position).inMilliseconds / 1000.0;
+        if (_currentServers.length > 1) {
           final serverEntries = _currentServers.entries.toList();
           final currentIdx = serverEntries.indexWhere((e) => e.key == _selectedServer);
           final nextIdx = (currentIdx >= 0) ? currentIdx + 1 : 0;
           if (nextIdx < serverEntries.length) {
             final nextEntry = serverEntries[nextIdx];
             debugPrint('[PlayerController] Auto failing over to backup server: ${nextEntry.key}');
-            switchServer(nextEntry.key, nextEntry.value);
+            _selectedServer = nextEntry.key;
+            _playSource(
+              ExtractorLink(
+                sourceName: nextEntry.key,
+                displayName: nextEntry.key,
+                url: nextEntry.value,
+                quality: _currentSource?.quality ?? 720,
+              ),
+              startPosition: resumeSec,
+              skipServerExtraction: true,
+            );
+            break;
+          }
+        }
+        if (_currentSource != null) {
+          final idx = _sources.indexOf(_currentSource!);
+          if (idx >= 0 && idx + 1 < _sources.length) {
+            _tryNextSource(_currentSource!, startPosition: resumeSec);
             break;
           }
         }
         _state = PlaybackState.error;
+        _isPlaying = false;
+        _syncWakelockAndPip();
         _errorMessage = 'Playback error: ${exDesc ?? "Unknown error"}';
-        notifyListeners();
+        _safeNotify();
         break;
       default:
         break;
@@ -870,40 +1020,12 @@ class PlayerController extends ChangeNotifier {
       final asmsAudios = _betterPlayerController!.betterPlayerAsmsAudioTracks;
       if (asmsAudios != null && asmsAudios.isNotEmpty) {
         _audioTracks = asmsAudios;
-        _currentAudioTrack = _betterPlayerController!.betterPlayerAsmsAudioTrack ?? _audioTracks.first;
+        _currentAudioTrack =
+            _betterPlayerController!.betterPlayerAsmsAudioTrack ??
+                _audioTracks.first;
       } else {
-        final lastLangs = VcloudExtractorService().lastLanguages;
-        if (lastLangs.isNotEmpty) {
-          _audioTracks = [
-            for (int i = 0; i < lastLangs.length; i++)
-              BetterPlayerAsmsAudioTrack(
-                id: i,
-                label: lastLangs[i],
-                language: lastLangs[i],
-              ),
-          ];
-          _currentAudioTrack = _audioTracks.first;
-        } else {
-          // Smart fallback: check source url / title
-          final urlOrTitle = '${_currentSource?.url ?? ''} $_title';
-          final List<String> extractedLangs = [];
-          if (urlOrTitle.toLowerCase().contains('hindi')) extractedLangs.add('Hindi (5.1)');
-          if (urlOrTitle.toLowerCase().contains('english')) extractedLangs.add('English (5.1)');
-          if (urlOrTitle.toLowerCase().contains('tamil')) extractedLangs.add('Tamil');
-          if (urlOrTitle.toLowerCase().contains('telugu')) extractedLangs.add('Telugu');
-
-          if (extractedLangs.isNotEmpty) {
-            _audioTracks = [
-              for (int i = 0; i < extractedLangs.length; i++)
-                BetterPlayerAsmsAudioTrack(
-                  id: i,
-                  label: extractedLangs[i],
-                  language: extractedLangs[i].toLowerCase().contains('hindi') ? 'hin' : 'eng',
-                ),
-            ];
-            _currentAudioTrack ??= _audioTracks.first;
-          }
-        }
+        _audioTracks = [];
+        _currentAudioTrack = null;
       }
     }
 
@@ -1005,22 +1127,18 @@ class PlayerController extends ChangeNotifier {
           _betterPlayerController?.setTextTrack(null, -1);
           _currentCues = [];
         }
-      } else if (_currentSource?.url.toLowerCase().contains('.mkv') == true) {
+      } else {
         _subtitleSources = [
           BetterPlayerSubtitlesSource(
-              type: BetterPlayerSubtitlesSourceType.none, name: 'Off'),
-          BetterPlayerSubtitlesSource(
-              type: BetterPlayerSubtitlesSourceType.network, name: 'English'),
+            type: BetterPlayerSubtitlesSourceType.none,
+            name: 'Off',
+          ),
         ];
-        if (!_subtitlesExplicitlyDisabled) {
-          _currentSubtitleSource = _subtitleSources[1];
-        } else {
-          _currentSubtitleSource = _subtitleSources.first;
-          _betterPlayerController?.setTextTrack(null, -1);
-          _currentCues = [];
-        }
+        _currentSubtitleSource = _subtitleSources.first;
+        _currentCues = [];
       }
     }
+    _syncActiveSubtitleNotifier();
   }
 
   String _mapCodeToLanguageName(String code) {
@@ -1299,35 +1417,48 @@ class PlayerController extends ChangeNotifier {
     return baseName;
   }
 
+  void _syncActiveSubtitleNotifier() {
+    if (_isDisposed) return;
+    final next = activeSubtitleTexts;
+    if (!listEquals(subtitleCuesNotifier.value, next)) {
+      subtitleCuesNotifier.value = List<String>.unmodifiable(next);
+    }
+  }
+
   void _startPositionTracking() {
     _positionTimer?.cancel();
     _positionTimer = Timer.periodic(const Duration(milliseconds: 500), (_) {
       if (_isDisposed) return;
+      if (!_isPlaying && _state != PlaybackState.buffering) return;
       final controller = _betterPlayerController?.videoPlayerController;
       if (controller != null && controller.value.initialized) {
-        // Skip periodic position overwrite while user is actively seeking relatively (within last 1000ms)
-        // so ExoPlayer's asynchronous position doesn't cause jitter or snap backwards during rapid taps.
         if (_lastRelativeSeekTime != null &&
-            DateTime.now().difference(_lastRelativeSeekTime!).inMilliseconds < 1000) {
+            DateTime.now().difference(_lastRelativeSeekTime!).inMilliseconds <
+                1000) {
           return;
         }
         final newPosition = controller.value.position;
         final newDuration = controller.value.duration ?? Duration.zero;
-        // Track buffered position
         final bufferedRanges = controller.value.buffered;
         Duration newBuffered = Duration.zero;
         if (bufferedRanges.isNotEmpty) {
           newBuffered = bufferedRanges.last.end;
         }
-        if (newPosition != _position || newDuration != _duration || newBuffered != _buffered) {
+        if (newPosition != _position ||
+            newDuration != _duration ||
+            newBuffered != _buffered) {
           _position = newPosition;
           _duration = newDuration;
           _buffered = newBuffered;
+          timelineNotifier.value = (
+            position: _position,
+            duration: _duration,
+            buffered: _buffered,
+          );
           onProgressUpdate?.call(_position, _duration);
-          // Only trigger UI rebuild if controls are currently on screen and not in PiP
-          if (_controlsVisible && !_isInPip) {
-            _safeNotify();
-          }
+        }
+        if (isSubtitleActive) {
+          _syncActiveSubtitleNotifier();
         }
       }
     });
@@ -1346,6 +1477,7 @@ class PlayerController extends ChangeNotifier {
   void play() {
     _isPlaying = true;
     _state = PlaybackState.playing;
+    _syncWakelockAndPip();
     _safeNotify();
     _betterPlayerController?.play();
   }
@@ -1353,6 +1485,7 @@ class PlayerController extends ChangeNotifier {
   void pause() {
     _isPlaying = false;
     _state = PlaybackState.paused;
+    _syncWakelockAndPip();
     _safeNotify();
     _betterPlayerController?.pause();
   }
@@ -1360,10 +1493,20 @@ class PlayerController extends ChangeNotifier {
   void seekTo(Duration position) {
     final vp = _betterPlayerController?.videoPlayerController;
     if (vp == null || !vp.value.initialized) return;
-    _position = position;
+    final clamped = position < Duration.zero
+        ? Duration.zero
+        : (_duration > Duration.zero && position > _duration
+            ? _duration
+            : position);
+    _position = clamped;
     _targetRelativeSeekPosition = null;
-    _safeNotify();
-    _betterPlayerController?.seekTo(position);
+    timelineNotifier.value = (
+      position: _position,
+      duration: _duration,
+      buffered: _buffered,
+    );
+    _betterPlayerController?.seekTo(clamped);
+    _syncActiveSubtitleNotifier();
   }
 
   void seekRelative(Duration offset) {
@@ -1372,7 +1515,6 @@ class PlayerController extends ChangeNotifier {
 
     final now = DateTime.now();
     Duration basePosition;
-    // If consecutive relative seeks occur within 1200ms (rapid tapping), accumulate onto target seek position
     if (_targetRelativeSeekPosition != null &&
         _lastRelativeSeekTime != null &&
         now.difference(_lastRelativeSeekTime!).inMilliseconds < 1200) {
@@ -1384,15 +1526,21 @@ class PlayerController extends ChangeNotifier {
     final newPos = basePosition + offset;
     final clamped = newPos < Duration.zero
         ? Duration.zero
-        : (newPos > _duration ? _duration : newPos);
+        : (_duration > Duration.zero && newPos > _duration
+            ? _duration
+            : newPos);
 
     _targetRelativeSeekPosition = clamped;
     _lastRelativeSeekTime = now;
     _position = clamped;
+    timelineNotifier.value = (
+      position: _position,
+      duration: _duration,
+      buffered: _buffered,
+    );
     onProgressUpdate?.call(_position, _duration);
-    _safeNotify();
-
     _betterPlayerController?.seekTo(clamped);
+    _syncActiveSubtitleNotifier();
   }
 
   /// Skip forward 10 seconds (CloudStream-style)
@@ -1418,8 +1566,9 @@ class PlayerController extends ChangeNotifier {
   }
 
   void setPlaybackSpeed(double speed) {
-    _playbackSpeed = speed;
-    _betterPlayerController?.setSpeed(speed);
+    final clamped = speed.clamp(0.25, 2.0);
+    _playbackSpeed = clamped;
+    _betterPlayerController?.setSpeed(clamped);
     _safeNotify();
   }
 
@@ -1516,6 +1665,7 @@ class PlayerController extends ChangeNotifier {
     }
     debugPrint(
         '[PlayerController] Switched subtitle to: ${source.name} (index: $idx)');
+    _syncActiveSubtitleNotifier();
     _safeNotify();
   }
 
@@ -1569,6 +1719,7 @@ class PlayerController extends ChangeNotifier {
     _betterPlayerController!.setupSubtitleSource(noneSource);
     _currentSubtitleSource = noneSource;
     _currentCues = [];
+    _syncActiveSubtitleNotifier();
     debugPrint('[PlayerController] Disabled subtitles');
     _safeNotify();
   }
@@ -1583,15 +1734,24 @@ class PlayerController extends ChangeNotifier {
   /// Check if a subtitle track is currently active (not off/none)
   bool get isSubtitleActive =>
       !_subtitlesExplicitlyDisabled &&
-      (_currentSubtitleSource == null ||
-          (_currentSubtitleSource?.type !=
-                  BetterPlayerSubtitlesSourceType.none &&
-              _currentSubtitleSource?.name != 'Off'));
+      _currentSubtitleSource != null &&
+      _currentSubtitleSource!.type != BetterPlayerSubtitlesSourceType.none &&
+      _currentSubtitleSource!.name != 'Off';
 
   // ─── Controls Visibility ───────────────────────────────────────────────
 
   bool _isModalOpen = false;
   bool get isModalOpen => _isModalOpen;
+
+  void setScrubbing(bool scrubbing) {
+    _isScrubbing = scrubbing;
+    if (scrubbing) {
+      _controlsTimer?.cancel();
+      _controlsVisible = true;
+    } else {
+      _resetControlsTimer();
+    }
+  }
 
   DateTime? _lastControlInteractionTime;
   DateTime? get lastControlInteractionTime => _lastControlInteractionTime;
@@ -1657,9 +1817,13 @@ class PlayerController extends ChangeNotifier {
 
   void _resetControlsTimer() {
     _controlsTimer?.cancel();
-    if (_isModalOpen || _isInPip) return;
+    if (_isModalOpen || _isScrubbing || _isInPip) return;
     _controlsTimer = Timer(const Duration(seconds: 3), () {
-      if (_isPlaying && _controlsVisible && !_isModalOpen && !_isInPip) {
+      if (_isPlaying &&
+          _controlsVisible &&
+          !_isModalOpen &&
+          !_isScrubbing &&
+          !_isInPip) {
         hideControls();
       }
     });
@@ -1677,12 +1841,15 @@ class PlayerController extends ChangeNotifier {
 
   Future<void> retry() async {
     if (_isDisposed) return;
+    final resumeSec = _position > Duration.zero
+        ? _position.inMilliseconds / 1000.0
+        : null;
     _state = PlaybackState.extracting;
     _errorMessage = null;
     _sources.clear();
     _providerStatuses.clear();
     _safeNotify();
-    await _startExtraction();
+    await _launchInitialFlow(startPosition: resumeSec);
   }
 
   // ─── Cleanup ───────────────────────────────────────────────────────────
@@ -1692,19 +1859,19 @@ class PlayerController extends ChangeNotifier {
     _isDisposed = true;
     _controlsTimer?.cancel();
     _positionTimer?.cancel();
+    try {
+      WakelockPlus.disable();
+    } catch (_) {}
+    try {
+      VolumeController.instance.removeListener();
+      VolumeController.instance.showSystemUI = true;
+    } catch (_) {}
     _betterPlayerController?.removeEventsListener(_onPlayerEvent);
     _betterPlayerController?.dispose();
     _betterPlayerController = null;
-
-    // Restore orientation
-    SystemChrome.setPreferredOrientations([
-      DeviceOrientation.portraitUp,
-      DeviceOrientation.portraitDown,
-      DeviceOrientation.landscapeLeft,
-      DeviceOrientation.landscapeRight,
-    ]);
-    SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
-
+    timelineNotifier.dispose();
+    subtitleCuesNotifier.dispose();
+    volumeNotifier.dispose();
     super.dispose();
   }
 }

@@ -1,6 +1,7 @@
 /// Model classes for parsing posting_record.json from GitHub.
 /// This file tracks which posts were recently added and their batch order,
 /// used to prioritize display ordering across all Explore tabs.
+library;
 
 class PostingRecord {
   final String lastUpdated;

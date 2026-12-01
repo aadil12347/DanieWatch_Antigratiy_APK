@@ -4,6 +4,7 @@
 ///   `<iframe src="https://bysebuho.com/e/xyz/..." ...></iframe>`
 ///
 /// This utility extracts the src URL and normalizes it for playback extraction.
+library;
 
 class IframeParser {
   /// Extract the embed URL from an iframe HTML string.

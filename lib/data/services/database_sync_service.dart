@@ -22,6 +22,22 @@ class DatabaseSyncService {
   /// the existing future instead of starting a new HTTP request.
   Future<bool>? _activeSyncFuture;
 
+  /// In-memory cache of parsed ManifestItems and site membership sets so
+  /// callers (VcloudExtractor, providers) never re-read/re-parse 1.7MB JSON files.
+  List<ManifestItem>? _cachedItems;
+  Map<int, ManifestItem>? _cachedById;
+  Set<int>? _rogIds;
+  Set<int>? _vegaIds;
+  Future<List<ManifestItem>>? _loadingIndexFuture;
+
+  void _invalidateInMemoryIndex() {
+    _cachedItems = null;
+    _cachedById = null;
+    _rogIds = null;
+    _vegaIds = null;
+    _loadingIndexFuture = null;
+  }
+
   // ─── Remote URLs for site-specific indices ────────────────────────────────
   static const String _remoteRogIndexUrl =
       'https://raw.githubusercontent.com/aadil12347/DanieWatch_Apk_Database/main/streaming_links_sites/Rogmovies_Index/index.json';
@@ -35,11 +51,7 @@ class DatabaseSyncService {
   static const String _vegaTempFileName = 'vega_index_temp.json';
 
   // ─── 3rd Party Hosted Index (DEACTIVATED) ─────────────────────────────────
-  static const String _remote3rdPartyUrl =
-      'https://raw.githubusercontent.com/aadil12347/DanieWatch_Apk_Database/main/3rd%20party%20hosted/3rd_party_hosted_index.json';
   static const String _3rdPartyFileName = '3rd_party_hosted_index.json';
-  static const String _3rdPartyTempFileName = '3rd_party_hosted_temp.json';
-  Future<bool>? _active3rdPartySyncFuture;
 
   /// Returns the file path for a named file in the app documents directory.
   Future<File> _localFile(String name) async {
@@ -173,13 +185,16 @@ class DatabaseSyncService {
         return false;
       }
 
-      // 3. Validation passed! Overwrite the active index file
-      await tempFile.copy(localFile.path);
-
-      // Clean up temp file
-      if (await tempFile.exists()) {
-        await tempFile.delete();
+      // 3. Validation passed! Atomically replace the active index file
+      try {
+        await tempFile.rename(localFile.path);
+      } catch (_) {
+        await tempFile.copy(localFile.path);
+        if (await tempFile.exists()) {
+          await tempFile.delete();
+        }
       }
+      _invalidateInMemoryIndex();
 
       // 4. Save ETag / Last-Modified headers for conditional requests
       final etag = response.headers['etag'];
@@ -211,9 +226,45 @@ class DatabaseSyncService {
   }
 
   /// Load and parse both site indices from local files, merge and deduplicate.
-  /// Returns the combined list of ManifestItems.
+  /// Returns the combined list of ManifestItems (cached in memory after first load).
   /// On first launch (no cached files), falls back to bundled asset seed files.
-  Future<List<ManifestItem>> loadLocalIndex() async {
+  Future<List<ManifestItem>> loadLocalIndex() {
+    if (_cachedItems != null) {
+      return Future.value(_cachedItems!);
+    }
+    if (_loadingIndexFuture != null) {
+      return _loadingIndexFuture!;
+    }
+    _loadingIndexFuture = _doLoadLocalIndex().whenComplete(() {
+      _loadingIndexFuture = null;
+    });
+    return _loadingIndexFuture!;
+  }
+
+  /// Fast O(1) lookup by TMDB ID using the in-memory parsed index.
+  Future<ManifestItem?> getItemById(int tmdbId) async {
+    if (_cachedById == null) {
+      await loadLocalIndex();
+    }
+    return _cachedById?[tmdbId];
+  }
+
+  /// Fast O(1) lookup of source site subfolder ('streaming_links_sites/Rogmovies' or
+  /// 'streaming_links_sites/Vegamovies') without reading 1.7MB JSON on the UI isolate.
+  Future<String> getSubFolderForId(int tmdbId) async {
+    if (_rogIds == null || _vegaIds == null) {
+      await loadLocalIndex();
+    }
+    if (_rogIds?.contains(tmdbId) == true) {
+      return 'streaming_links_sites/Rogmovies';
+    }
+    if (_vegaIds?.contains(tmdbId) == true) {
+      return 'streaming_links_sites/Vegamovies';
+    }
+    return 'streaming_links_sites/Vegamovies';
+  }
+
+  Future<List<ManifestItem>> _doLoadLocalIndex() async {
     try {
       final rogFile = await _localFile(_rogFileName);
       final vegaFile = await _localFile(_vegaFileName);
@@ -254,13 +305,18 @@ class DatabaseSyncService {
       }
 
       // Parse and merge in a background isolate
-      final items = await compute(_parseMergeIndicesIsolate, _DualIndexPayload(
+      final parsed = await compute(_parseMergeIndicesIsolate, _DualIndexPayload(
         rogJson: rogData,
         vegaJson: vegaData,
       ));
 
-      dev.log('[DatabaseSync] Loaded ${items.length} items (merged & deduplicated).');
-      return items;
+      _cachedItems = parsed.items;
+      _rogIds = parsed.rogIds;
+      _vegaIds = parsed.vegaIds;
+      _cachedById = {for (final item in parsed.items) item.id: item};
+
+      dev.log('[DatabaseSync] Loaded ${parsed.items.length} items (merged & deduplicated, cached in memory).');
+      return parsed.items;
     } catch (e, stack) {
       dev.log('[DatabaseSync] Failed to load local database: $e', stackTrace: stack);
       return [];
@@ -276,11 +332,6 @@ class DatabaseSyncService {
     return File('${dir.path}/$_3rdPartyFileName');
   }
 
-  Future<File> get _3rdPartyTempFile async {
-    final dir = await getApplicationDocumentsDirectory();
-    return File('${dir.path}/$_3rdPartyTempFileName');
-  }
-
   Future<bool> hasLocal3rdPartyIndex() async {
     final file = await _3rdPartyFile;
     return await file.exists();
@@ -291,83 +342,6 @@ class DatabaseSyncService {
   Future<bool> sync3rdPartyIndex() {
     dev.log('[DatabaseSync] 3rd party sync DEACTIVATED — skipping.');
     return Future.value(true);
-  }
-
-  Future<bool> _do3rdPartySync() async {
-    try {
-      dev.log('[DatabaseSync] Starting 3rd party sync from $_remote3rdPartyUrl');
-
-      final fileExists = await hasLocal3rdPartyIndex();
-      final prefs = await SharedPreferences.getInstance();
-
-      final headers = <String, String>{};
-      if (fileExists) {
-        final savedEtag = prefs.getString('3rdparty_etag');
-        final savedLastModified = prefs.getString('3rdparty_last_modified');
-        if (savedEtag != null) headers['If-None-Match'] = savedEtag;
-        if (savedLastModified != null) headers['If-Modified-Since'] = savedLastModified;
-      }
-
-      final response = await http.get(Uri.parse(_remote3rdPartyUrl), headers: headers)
-          .timeout(const Duration(seconds: 30));
-
-      if (response.statusCode == 304) {
-        dev.log('[DatabaseSync] 3rd party: 304 Not Modified.');
-        return true;
-      }
-
-      if (response.statusCode != 200) {
-        dev.log('[DatabaseSync] 3rd party HTTP Error: ${response.statusCode}');
-        return false;
-      }
-
-      final rawData = response.body;
-      if (rawData.isEmpty) {
-        dev.log('[DatabaseSync] 3rd party: Downloaded data is empty.');
-        return false;
-      }
-
-      // 1. Write to temp file
-      final tempFile = await _3rdPartyTempFile;
-      await tempFile.writeAsString(rawData, flush: true);
-
-      // 2. Validate
-      final isValid = await compute(_validateIndexIsolate, rawData);
-      if (!isValid) {
-        dev.log('[DatabaseSync] 3rd party validation failed.');
-        if (await tempFile.exists()) await tempFile.delete();
-        return false;
-      }
-
-      // 3. Atomic swap
-      final primaryFile = await _3rdPartyFile;
-      await tempFile.copy(primaryFile.path);
-      if (await tempFile.exists()) await tempFile.delete();
-
-      // 4. Save ETag / Last-Modified
-      final etag = response.headers['etag'];
-      final lastModified = response.headers['last-modified'];
-      if (etag != null) {
-        await prefs.setString('3rdparty_etag', etag);
-      } else {
-        await prefs.remove('3rdparty_etag');
-      }
-      if (lastModified != null) {
-        await prefs.setString('3rdparty_last_modified', lastModified);
-      } else {
-        await prefs.remove('3rdparty_last_modified');
-      }
-
-      dev.log('[DatabaseSync] 3rd party index synced successfully.');
-      return true;
-    } catch (e, stack) {
-      dev.log('[DatabaseSync] 3rd party sync failed: $e', stackTrace: stack);
-      try {
-        final tempFile = await _3rdPartyTempFile;
-        if (await tempFile.exists()) await tempFile.delete();
-      } catch (_) {}
-      return false;
-    }
   }
 
   /// Load and parse the 3rd party index from local cache.
@@ -550,11 +524,23 @@ List<ManifestItem> _parseIndexIsolate(String rawJson) {
   }
 }
 
+class _ParsedDualIndexResult {
+  final List<ManifestItem> items;
+  final Set<int> rogIds;
+  final Set<int> vegaIds;
+
+  const _ParsedDualIndexResult({
+    required this.items,
+    required this.rogIds,
+    required this.vegaIds,
+  });
+}
+
 /// Parse, merge, and deduplicate both Rog and Vega indices in a background isolate.
 /// Deduplication key = tmdbId + mediaType + seasonDetail.
 /// Same show with different seasons → kept as separate entries.
 /// Same show + same season across both indices → merged (union languages/genres).
-List<ManifestItem> _parseMergeIndicesIsolate(_DualIndexPayload payload) {
+_ParsedDualIndexResult _parseMergeIndicesIsolate(_DualIndexPayload payload) {
   try {
     final List<ManifestItem> rogItems = payload.rogJson != null
         ? _parseIndexIsolate(payload.rogJson!)
@@ -564,6 +550,9 @@ List<ManifestItem> _parseMergeIndicesIsolate(_DualIndexPayload payload) {
         : [];
 
     dev.log('[DatabaseSync Isolate] Parsed Rog: ${rogItems.length}, Vega: ${vegaItems.length}');
+
+    final rogIds = <int>{for (final it in rogItems) it.id};
+    final vegaIds = <int>{for (final it in vegaItems) it.id};
 
     // Merge with deduplication by tmdbId + mediaType + seasonDetail
     final Map<String, ManifestItem> merged = {};
@@ -593,23 +582,13 @@ List<ManifestItem> _parseMergeIndicesIsolate(_DualIndexPayload payload) {
     dev.log('[DatabaseSync Isolate] Merged result: ${result.length} items '
         '(${rogItems.length + vegaItems.length - result.length} duplicates removed)');
 
-    return result;
+    return _ParsedDualIndexResult(
+      items: result,
+      rogIds: rogIds,
+      vegaIds: vegaIds,
+    );
   } catch (e) {
     dev.log('[DatabaseSync Isolate] Merge error: $e');
-    return [];
-  }
-}
-
-/// Helper function to parse dict-format seed index (from bundled assets).
-/// The seed uses {title, tmdb_id, imdb_id, languages, type, aired_date} format.
-List<ManifestItem> _parseDictIndexIsolate(String rawJson) {
-  try {
-    final List<dynamic> parsedList = jsonDecode(rawJson);
-    return parsedList.where((e) => e is Map<String, dynamic>).map((e) {
-      return ManifestItem.fromJson(e as Map<String, dynamic>);
-    }).toList();
-  } catch (e) {
-    dev.log('[DatabaseSync Isolate] Seed parsing error: $e');
-    return [];
+    return const _ParsedDualIndexResult(items: [], rogIds: {}, vegaIds: {});
   }
 }

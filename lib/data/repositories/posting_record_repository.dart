@@ -23,7 +23,9 @@ class PostingRecordRepository {
   /// Returns null only if both network and cache fail.
   Future<PostingRecord?> fetch() async {
     try {
-      final response = await http.get(Uri.parse(_remoteUrl));
+      final response = await http
+          .get(Uri.parse(_remoteUrl))
+          .timeout(const Duration(seconds: 10));
       if (response.statusCode == 200) {
         final json = jsonDecode(response.body) as Map<String, dynamic>;
         _cached = PostingRecord.fromJson(json);

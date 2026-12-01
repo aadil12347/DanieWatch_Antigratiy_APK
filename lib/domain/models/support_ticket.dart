@@ -38,25 +38,26 @@ class SupportTicket {
 
   factory SupportTicket.fromJson(Map<String, dynamic> json) {
     // Handle joined profile data
-    final profile = json['profiles'];
+    final profile = json['profiles'] is Map ? json['profiles'] as Map : null;
+    final lastMsgRaw = json['last_message_at']?.toString();
+    final createdRaw = json['created_at']?.toString();
     return SupportTicket(
-      id: json['id'] as String,
-      userId: json['user_id'] as String,
-      subject: json['subject'] as String,
-      description: (json['description'] as String?) ?? '',
-      category: json['category'] as String,
-      status: json['status'] as String,
-      lastMessageAt: json['last_message_at'] != null
-          ? DateTime.parse(json['last_message_at'] as String)
-          : null,
-      lastMessagePreview: json['last_message_preview'] as String?,
-      lastMessageBy: json['last_message_by'] as String?,
+      id: json['id']?.toString() ?? '',
+      userId: json['user_id']?.toString() ?? '',
+      subject: json['subject']?.toString() ?? '',
+      description: json['description']?.toString() ?? '',
+      category: json['category']?.toString() ?? 'other',
+      status: json['status']?.toString() ?? 'new',
+      lastMessageAt: lastMsgRaw != null ? DateTime.tryParse(lastMsgRaw) : null,
+      lastMessagePreview: json['last_message_preview']?.toString(),
+      lastMessageBy: json['last_message_by']?.toString(),
       unreadByAdmin: (json['unread_by_admin'] as bool?) ?? true,
       unreadByUser: (json['unread_by_user'] as bool?) ?? false,
-      createdAt: DateTime.parse(json['created_at'] as String),
-      username: profile != null ? profile['username'] as String? : null,
-      userAvatarUrl: profile != null ? profile['avatar_url'] as String? : null,
-      userEmail: profile != null ? profile['email'] as String? : null,
+      createdAt: (createdRaw != null ? DateTime.tryParse(createdRaw) : null) ??
+          DateTime.now(),
+      username: profile?['username']?.toString(),
+      userAvatarUrl: profile?['avatar_url']?.toString(),
+      userEmail: profile?['email']?.toString(),
     );
   }
 

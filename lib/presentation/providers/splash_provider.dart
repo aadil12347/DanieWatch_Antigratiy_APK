@@ -57,14 +57,17 @@ Future<List<String>> fetchAndCachePosters() async {
       final prefs = await SharedPreferences.getInstance();
       await prefs.setString('cached_splash_posters', jsonEncode(posters));
 
-      // Pre-cache actual images to disk for the next splash launch
-      for (final url in posters) {
-        try {
-          DefaultCacheManager().downloadFile(url).catchError((_) {
-            // Ignore pre-cache errors
-            return DefaultCacheManager().getFileFromMemory(url);
-          });
-        } catch (_) {}
+      // Pre-cache up to 18 images in small batches for the next splash launch
+      final toCache = posters.take(18).toList();
+      for (int i = 0; i < toCache.length; i += 3) {
+        final batch = toCache.skip(i).take(3);
+        await Future.wait(
+          batch.map((url) async {
+            try {
+              await DefaultCacheManager().downloadFile(url);
+            } catch (_) {}
+          }),
+        );
       }
     }
 

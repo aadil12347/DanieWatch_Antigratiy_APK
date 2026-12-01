@@ -63,6 +63,8 @@ class ActorModalContent extends ConsumerWidget {
                             imageUrl:
                                 'https://image.tmdb.org/t/p/w185${modalState.profilePath}',
                             fit: BoxFit.cover,
+                            memCacheWidth: 120,
+                            memCacheHeight: 120,
                             placeholder: (_, __) => Container(
                               color: AppColors.surfaceElevated,
                               child: const Icon(Icons.person,
@@ -144,49 +146,76 @@ class ActorModalContent extends ConsumerWidget {
 
           const SizedBox(height: 12),
 
-          // ── Scrollable content ──
+          // ── Lazy CustomScrollView content ──
           Flexible(
-            child: SingleChildScrollView(
-              padding: const EdgeInsets.symmetric(horizontal: 20),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  // Actor info section
-                  actorInfoAsync.when(
-                    loading: () => _buildInfoSkeleton(),
-                    error: (e, _) => const SizedBox.shrink(),
-                    data: (info) {
-                      if (info == null) return const SizedBox.shrink();
-                      return _buildInfoSection(info);
-                    },
-                  ),
-
-                  const SizedBox(height: 20),
-
-                  // Filmography section
-                  Text(
-                    'Available in DanieWatch',
-                    style: GoogleFonts.plusJakartaSans(
-                      color: AppColors.textPrimary,
-                      fontSize: 16,
-                      fontWeight: FontWeight.w700,
-                      letterSpacing: -0.3,
+            child: CustomScrollView(
+              physics: const BouncingScrollPhysics(),
+              slivers: [
+                SliverPadding(
+                  padding: const EdgeInsets.symmetric(horizontal: 20),
+                  sliver: SliverToBoxAdapter(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        actorInfoAsync.when(
+                          loading: () => _buildInfoSkeleton(),
+                          error: (e, _) => const SizedBox.shrink(),
+                          data: (info) {
+                            if (info == null) return const SizedBox.shrink();
+                            return _buildInfoSection(info);
+                          },
+                        ),
+                        const SizedBox(height: 20),
+                        Text(
+                          'Available in DanieWatch',
+                          style: GoogleFonts.plusJakartaSans(
+                            color: AppColors.textPrimary,
+                            fontSize: 16,
+                            fontWeight: FontWeight.w700,
+                            letterSpacing: -0.3,
+                          ),
+                        ),
+                        const SizedBox(height: 12),
+                      ],
                     ),
                   ),
-                  const SizedBox(height: 12),
-
-                  filmographyAsync.when(
-                    loading: () => _buildFilmographySkeleton(),
-                    error: (e, _) => _buildEmptyFilmography(),
-                    data: (items) {
-                      if (items.isEmpty) return _buildEmptyFilmography();
-                      return _buildFilmographyGrid(context, ref, items);
-                    },
-                  ),
-
-                  const SizedBox(height: 16),
-                ],
-              ),
+                ),
+                ...filmographyAsync.when(
+                  loading: () => [
+                    SliverPadding(
+                      padding: const EdgeInsets.symmetric(horizontal: 20),
+                      sliver: SliverToBoxAdapter(
+                        child: _buildFilmographySkeleton(context),
+                      ),
+                    ),
+                  ],
+                  error: (e, _) => [
+                    SliverPadding(
+                      padding: const EdgeInsets.symmetric(horizontal: 20),
+                      sliver: SliverToBoxAdapter(
+                        child: _buildEmptyFilmography(
+                          onRetry: () =>
+                              ref.invalidate(actorFilmographyProvider(actorId)),
+                        ),
+                      ),
+                    ),
+                  ],
+                  data: (items) {
+                    if (items.isEmpty) {
+                      return [
+                        SliverPadding(
+                          padding: const EdgeInsets.symmetric(horizontal: 20),
+                          sliver: SliverToBoxAdapter(
+                            child: _buildEmptyFilmography(),
+                          ),
+                        ),
+                      ];
+                    }
+                    return [_buildFilmographySliverGrid(context, ref, items)];
+                  },
+                ),
+                const SliverToBoxAdapter(child: SizedBox(height: 16)),
+              ],
             ),
           ),
         ],
@@ -258,42 +287,45 @@ class ActorModalContent extends ConsumerWidget {
     );
   }
 
-  // ─── Filmography Grid ─────────────────────────────────────────────────────
+  // ─── Filmography SliverGrid ───────────────────────────────────────────────
 
-  Widget _buildFilmographyGrid(
+  Widget _buildFilmographySliverGrid(
       BuildContext context, WidgetRef ref, List<ManifestItem> items) {
     final r = Responsive(context);
+    final cols = r.isSmall ? 2 : (r.gridColumns < 3 ? 3 : r.gridColumns);
     final gridSpacing = r.w(12).clamp(8.0, 16.0);
 
-    return GridView.builder(
-      shrinkWrap: true,
-      physics: const NeverScrollableScrollPhysics(),
-      gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-        crossAxisCount: 3,
-        childAspectRatio: 0.55,
-        crossAxisSpacing: gridSpacing,
-        mainAxisSpacing: gridSpacing,
-      ),
-      itemCount: items.length,
-      itemBuilder: (context, index) {
-        final item = items[index];
-        return MovieCard(
-          key: ValueKey('actor_film_${item.id}_$index'),
-          item: item,
-          onTap: () {
-            // Close modal first, then navigate
-            ref.read(actorModalProvider.notifier).state =
-                const ActorModalState();
-            context.push('/details/${item.mediaType}/${item.id}');
+    return SliverPadding(
+      padding: const EdgeInsets.symmetric(horizontal: 20),
+      sliver: SliverGrid(
+        gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+          crossAxisCount: cols,
+          childAspectRatio: 0.55,
+          crossAxisSpacing: gridSpacing,
+          mainAxisSpacing: gridSpacing,
+        ),
+        delegate: SliverChildBuilderDelegate(
+          (context, index) {
+            final item = items[index];
+            return MovieCard(
+              key: ValueKey('actor_film_${item.mediaType}_${item.id}'),
+              item: item,
+              onTap: () {
+                ref.read(actorModalProvider.notifier).state =
+                    const ActorModalState();
+                context.push('/details/${item.mediaType}/${item.id}');
+              },
+            );
           },
-        );
-      },
+          childCount: items.length,
+        ),
+      ),
     );
   }
 
   // ─── Empty / Loading States ───────────────────────────────────────────────
 
-  Widget _buildEmptyFilmography() {
+  Widget _buildEmptyFilmography({VoidCallback? onRetry}) {
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 24),
       child: Center(
@@ -304,12 +336,26 @@ class ActorModalContent extends ConsumerWidget {
                 color: AppColors.textMuted.withValues(alpha: 0.4)),
             const SizedBox(height: 8),
             Text(
-              'No matching titles found',
+              onRetry != null
+                  ? 'Could not load filmography'
+                  : 'No matching titles found',
               style: TextStyle(
                 color: AppColors.textMuted.withValues(alpha: 0.6),
                 fontSize: 13,
               ),
             ),
+            if (onRetry != null) ...[
+              const SizedBox(height: 10),
+              TextButton.icon(
+                onPressed: onRetry,
+                icon: const Icon(Icons.refresh_rounded,
+                    color: AppColors.primary, size: 16),
+                label: const Text(
+                  'Retry',
+                  style: TextStyle(color: AppColors.primary, fontSize: 13),
+                ),
+              ),
+            ],
           ],
         ),
       ),
@@ -337,15 +383,17 @@ class ActorModalContent extends ConsumerWidget {
     );
   }
 
-  Widget _buildFilmographySkeleton() {
+  Widget _buildFilmographySkeleton(BuildContext context) {
+    final r = Responsive(context);
+    final cols = r.isSmall ? 2 : (r.gridColumns < 3 ? 3 : r.gridColumns);
     return Shimmer.fromColors(
       baseColor: Colors.white.withValues(alpha: 0.05),
       highlightColor: Colors.white.withValues(alpha: 0.1),
       child: GridView.builder(
         shrinkWrap: true,
         physics: const NeverScrollableScrollPhysics(),
-        gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-          crossAxisCount: 3,
+        gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+          crossAxisCount: cols,
           childAspectRatio: 0.55,
           crossAxisSpacing: 10,
           mainAxisSpacing: 10,

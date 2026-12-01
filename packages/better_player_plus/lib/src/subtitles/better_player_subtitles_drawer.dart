@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'package:better_player_plus/better_player_plus.dart';
 import 'package:better_player_plus/src/subtitles/better_player_subtitle.dart';
+import 'package:better_player_plus/src/video_player/video_player.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_widget_from_html_core/flutter_widget_from_html_core.dart';
 
@@ -29,18 +30,38 @@ class _BetterPlayerSubtitlesDrawerState extends State<BetterPlayerSubtitlesDrawe
   late TextStyle _outerTextStyle;
 
   VideoPlayerValue? _latestValue;
+  VideoPlayerController? _attachedController;
   BetterPlayerSubtitlesConfiguration? _configuration;
   bool _playerVisible = false;
 
   ///Stream used to detect if play controls are visible or not
   late StreamSubscription<bool> _visibilityStreamSubscription;
 
+  void _attachController(VideoPlayerController? controller) {
+    if (identical(_attachedController, controller)) return;
+    _detachController();
+    _attachedController = controller;
+    _attachedController?.addListener(_updateState);
+  }
+
+  void _detachController() {
+    final ctrl = _attachedController;
+    _attachedController = null;
+    if (ctrl != null) {
+      try {
+        ctrl.removeListener(_updateState);
+      } catch (_) {}
+    }
+  }
+
   @override
   void initState() {
     _visibilityStreamSubscription = widget.playerVisibilityStream.listen((state) {
-      setState(() {
-        _playerVisible = state;
-      });
+      if (mounted) {
+        setState(() {
+          _playerVisible = state;
+        });
+      }
     });
 
     if (widget.betterPlayerSubtitlesConfiguration != null) {
@@ -49,7 +70,7 @@ class _BetterPlayerSubtitlesDrawerState extends State<BetterPlayerSubtitlesDrawe
       _configuration = setupDefaultConfiguration();
     }
 
-    widget.betterPlayerController.videoPlayerController!.addListener(_updateState);
+    _attachController(widget.betterPlayerController.videoPlayerController);
 
     _outerTextStyle = TextStyle(
       fontSize: _configuration!.fontSize,
@@ -70,8 +91,19 @@ class _BetterPlayerSubtitlesDrawerState extends State<BetterPlayerSubtitlesDrawe
   }
 
   @override
+  void didUpdateWidget(covariant BetterPlayerSubtitlesDrawer oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.betterPlayerController.videoPlayerController != _attachedController) {
+      _attachController(widget.betterPlayerController.videoPlayerController);
+    }
+    if (widget.betterPlayerSubtitlesConfiguration != oldWidget.betterPlayerSubtitlesConfiguration) {
+      _configuration = widget.betterPlayerSubtitlesConfiguration ?? setupDefaultConfiguration();
+    }
+  }
+
+  @override
   void dispose() {
-    widget.betterPlayerController.videoPlayerController!.removeListener(_updateState);
+    _detachController();
     _visibilityStreamSubscription.cancel();
     super.dispose();
   }
@@ -79,9 +111,12 @@ class _BetterPlayerSubtitlesDrawerState extends State<BetterPlayerSubtitlesDrawe
   ///Called when player state has changed, i.e. new player position, etc.
   void _updateState() {
     if (mounted) {
-      setState(() {
-        _latestValue = widget.betterPlayerController.videoPlayerController!.value;
-      });
+      final ctrl = widget.betterPlayerController.videoPlayerController;
+      if (ctrl != null) {
+        setState(() {
+          _latestValue = ctrl.value;
+        });
+      }
     }
   }
 

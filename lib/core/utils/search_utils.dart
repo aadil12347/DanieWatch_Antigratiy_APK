@@ -38,7 +38,8 @@ class FilterUtils {
         }
       }
 
-      return _applyPostFilters(baseList, searchState.filters, enforceCategory);
+      baseList = _applyPostFilters(baseList, searchState.filters, enforceCategory);
+      return _applySorting(baseList, searchState.filters.sortBy);
     } else {
       // Not searching: use the items provided by the screen (already category-filtered)
       baseList = List.from(allItems);
@@ -55,9 +56,13 @@ class FilterUtils {
 
     // 2. Apply filters and sorting for non-search mode
     baseList = _applyPostFilters(baseList, f, enforceCategory);
+    return _applySorting(baseList, f.sortBy);
+  }
 
-    // 6. Sort
-    final sortBy = f.sortBy;
+  static List<ManifestItem> _applySorting(
+    List<ManifestItem> baseList,
+    String sortBy,
+  ) {
     if (sortBy == 'Latest' || sortBy == 'Latest Release') {
       baseList.sort((a, b) {
         // Primary: sort by release_date (ISO string, lexicographic = chronological)
@@ -68,12 +73,12 @@ class FilterUtils {
         }
         if (dateA.isNotEmpty) return -1;
         if (dateB.isNotEmpty) return 1;
-        return (b.releaseYear ?? 0).compareTo(a.releaseYear ?? 0);
+        return ((b.displayYear ?? b.releaseYear) ?? 0)
+            .compareTo((a.displayYear ?? a.releaseYear) ?? 0);
       });
     } else if (sortBy == 'Top Rated' || sortBy == 'Rating (High to Low)') {
       baseList.sort((a, b) => b.voteAverage.compareTo(a.voteAverage));
     }
-
     return baseList;
   }
 
@@ -190,8 +195,9 @@ class FilterUtils {
     // 5. Filter by Year
     if (f.years.isNotEmpty) {
       baseList = baseList.where((item) {
-        if (item.releaseYear == null) return false;
-        return f.years.contains(item.releaseYear.toString());
+        final yr = item.displayYear ?? item.releaseYear;
+        if (yr == null) return false;
+        return f.years.contains(yr.toString());
       }).toList();
     }
 
@@ -207,7 +213,9 @@ class FilterUtils {
 
     bool fallbackLang(String name) => !hasOrigLang && hasLang(name);
 
-    final tLower = '${item.rawTitle ?? ''} ${item.title} ${item.overview ?? ''}'.toLowerCase();
+    // Match title/rawTitle only — never item.overview (plot synopses mentioning
+    // "Korean" or "Indian" caused unrelated movies to pollute regional tabs).
+    final tLower = '${item.rawTitle ?? ''} ${item.title}'.toLowerCase();
 
     switch (cat) {
       case 'Movie':
@@ -215,14 +223,20 @@ class FilterUtils {
       case 'TV Shows' || 'Season' || 'Series':
         return item.mediaType == 'tv' || item.mediaType == 'series';
       case 'Anime':
-        return item.genreIds.contains(16) ||
+        final isAnimation = item.genreIds.contains(16) ||
             item.genres.any((g) {
               final gl = g.toLowerCase();
               return gl == 'animation' || gl == 'anime';
-            }) ||
-            tLower.contains('anime') ||
-            (item.originCountry.contains('JP') &&
-                (item.mediaType == 'tv' || item.mediaType == 'series'));
+            });
+        if (tLower.contains('anime')) return true;
+        if (!isAnimation) return false;
+        // Require Japanese origin/language or explicit 'anime' genre when animated
+        if (item.genres.any((g) => g.toLowerCase() == 'anime')) return true;
+        final isJapanese = item.originCountry.contains('JP') ||
+            item.originalLanguage?.toLowerCase() == 'ja' ||
+            hasLang('Japanese');
+        // If origin/language metadata is missing on scraped animation cards, only match if JP/ja
+        return isJapanese;
       case 'K-Drama' || 'Korean':
         return item.originCountry.contains('KR') ||
             ['ko', 'kr', 'korean'].contains(item.originalLanguage?.toLowerCase()) ||

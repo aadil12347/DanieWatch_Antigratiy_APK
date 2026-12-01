@@ -34,9 +34,21 @@ class WatchHistoryItem {
     required this.timestamp,
   });
 
-  /// Unique key for deduplication: same show + season + episode = same entry
+  /// Normalized media type ('tv' or 'movie') so 'series' and 'tv' never collide.
+  String get normalizedMediaType =>
+      (mediaType == 'tv' || mediaType == 'series') ? 'tv' : 'movie';
+
+  /// Unique key for deduplication: mediaType + tmdbId (+ season + episode for TV)
   String get uniqueKey {
-    if (mediaType == 'tv' && season != null && episode != null) {
+    if (normalizedMediaType == 'tv' && season != null && episode != null) {
+      return 'tv-$tmdbId-$season-$episode';
+    }
+    return '$normalizedMediaType-$tmdbId';
+  }
+
+  /// Legacy key format prior to mediaType prefixing, used for seamless migration.
+  String get legacyKey {
+    if (normalizedMediaType == 'tv' && season != null && episode != null) {
       return '$tmdbId-$season-$episode';
     }
     return '$tmdbId';
@@ -123,11 +135,15 @@ class WatchHistoryItem {
 
 class WatchHistoryNotifier extends StateNotifier<List<WatchHistoryItem>> {
   static const _storageKey = 'daniewatch_watch_history';
-  static const _maxItems = 10;
+  static const _maxItems = 25;
+
+  late final Future<void> _loadFuture = _loadFromStorage();
 
   WatchHistoryNotifier() : super([]) {
-    _loadFromStorage();
+    _loadFuture;
   }
+
+  Future<void> ensureLoaded() => _loadFuture;
 
   Future<void> _loadFromStorage() async {
     try {
@@ -136,7 +152,8 @@ class WatchHistoryNotifier extends StateNotifier<List<WatchHistoryItem>> {
       if (raw != null && raw.isNotEmpty) {
         final List<dynamic> decoded = jsonDecode(raw);
         state = decoded
-            .map((e) => WatchHistoryItem.fromJson(e as Map<String, dynamic>))
+            .whereType<Map>()
+            .map((e) => WatchHistoryItem.fromJson(Map<String, dynamic>.from(e)))
             .toList()
           ..sort((a, b) => b.timestamp.compareTo(a.timestamp));
       }
@@ -153,15 +170,32 @@ class WatchHistoryNotifier extends StateNotifier<List<WatchHistoryItem>> {
   }
 
   /// Save or update watch progress for a video.
-  /// Deduplicates by tmdbId + season + episode. Keeps most recent 10.
+  /// Deduplicates by mediaType + tmdbId + season + episode. Keeps most recent 25.
+  /// Removes finished items (>95%) from Continue Watching automatically.
   Future<void> saveProgress(WatchHistoryItem item) async {
+    await _loadFuture;
+
+    final key = item.uniqueKey;
+    final legacyKey = item.legacyKey;
+
+    if (item.isFinished) {
+      final filtered = state
+          .where((existing) =>
+              existing.uniqueKey != key && existing.legacyKey != legacyKey)
+          .toList();
+      if (filtered.length != state.length) {
+        state = filtered;
+        await _persistToStorage();
+      }
+      return;
+    }
+
     // Don't save very short watches (< 15 seconds)
     if (item.currentTime < 15) return;
 
-    final key = item.uniqueKey;
     final updated = <WatchHistoryItem>[item];
     for (final existing in state) {
-      if (existing.uniqueKey != key) {
+      if (existing.uniqueKey != key && existing.legacyKey != legacyKey) {
         updated.add(existing);
       }
     }
@@ -171,20 +205,33 @@ class WatchHistoryNotifier extends StateNotifier<List<WatchHistoryItem>> {
     await _persistToStorage();
   }
 
-  /// Remove a specific item from watch history (e.g. when finished)
-  Future<void> removeItem(int tmdbId, {int? season, int? episode}) async {
-    String key;
-    if (season != null && episode != null) {
-      key = '$tmdbId-$season-$episode';
-    } else {
-      key = '$tmdbId';
-    }
-    state = state.where((e) => e.uniqueKey != key).toList();
+  /// Remove a specific item from watch history (e.g. when finished or dismissed)
+  Future<void> removeItem(
+    int tmdbId, {
+    String? mediaType,
+    int? season,
+    int? episode,
+  }) async {
+    await _loadFuture;
+
+    final normType = mediaType == null
+        ? null
+        : ((mediaType == 'tv' || mediaType == 'series') ? 'tv' : 'movie');
+
+    state = state.where((e) {
+      if (e.tmdbId != tmdbId) return true;
+      if (normType != null && e.normalizedMediaType != normType) return true;
+      if (season != null && episode != null) {
+        return e.season != season || e.episode != episode;
+      }
+      return e.season != null || e.episode != null;
+    }).toList();
     await _persistToStorage();
   }
 
   /// Clear all watch history
   Future<void> clearAll() async {
+    await _loadFuture;
     state = [];
     await _persistToStorage();
   }
@@ -198,13 +245,13 @@ final watchHistoryProvider =
 class ContinueWatchingSettingsNotifier extends StateNotifier<bool> {
   static const _key = 'daniewatch_history_enabled';
 
-  ContinueWatchingSettingsNotifier() : super(false) {
+  ContinueWatchingSettingsNotifier() : super(true) {
     _load();
   }
 
   Future<void> _load() async {
     final prefs = await SharedPreferences.getInstance();
-    state = prefs.getBool(_key) ?? false;
+    state = prefs.getBool(_key) ?? true;
   }
 
   Future<void> toggle(bool value) async {

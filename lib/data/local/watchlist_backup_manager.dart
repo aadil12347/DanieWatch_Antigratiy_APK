@@ -9,180 +9,149 @@ import 'package:sqflite/sqflite.dart';
 
 import '../../domain/models/entry.dart';
 
-/// Permanent Watchlist Backup Manager
+/// App-private Watchlist Backup Manager.
 ///
-/// Guarantees that the user's watchlist/favorites are permanently saved on the device
-/// across:
-/// 1. App restarts
-/// 2. Clearing app cache and app data (Android Settings -> Apps -> Storage -> Clear Data)
-/// 3. App uninstall and re-install
-///
-/// Multi-layer persistence strategy:
-/// - Primary: External public storage (/storage/emulated/0/Documents/DanieWatch/watchlist_backup.json)
-///   which Android NEVER deletes when app data is cleared or app is uninstalled.
-/// - Secondary: External public download (/storage/emulated/0/Download/DanieWatch/watchlist_backup.json)
-/// - Tertiary: Hidden external storage (/storage/emulated/0/.daniewatch/watchlist_backup.json)
-/// - Fallback: SharedPreferences + App documents directory
+/// Persists timestamped backups inside app-private support & external directories
+/// (never spamming public user-visible folders) and restores the newest valid snapshot.
 class WatchlistBackupManager {
   WatchlistBackupManager._();
   static final WatchlistBackupManager instance = WatchlistBackupManager._();
 
   static const String _backupFileName = 'daniewatch_watchlist_backup.json';
-  static const String _folderName = 'DanieWatch';
   static const String _prefBackupKey = 'permanent_watchlist_backup_v1';
 
-  /// Collects candidate directories across public external storage and local storage
-  Future<List<Directory>> _getTargetDirectories() async {
-    final List<Directory> dirs = [];
-    final Set<String> pathsSeen = {};
+  Future<List<Directory>> _getWriteDirectories() async {
+    final dirs = <Directory>[];
+    final seen = <String>{};
 
-    void addDir(String path) {
-      if (path.trim().isEmpty || pathsSeen.contains(path)) return;
-      pathsSeen.add(path);
-      dirs.add(Directory(path));
+    void addDir(Directory? dir) {
+      if (dir == null || seen.contains(dir.path)) return;
+      seen.add(dir.path);
+      dirs.add(dir);
     }
 
     try {
-      // 1. PathProvider Downloads directory
+      addDir(await getApplicationSupportDirectory());
+    } catch (_) {}
+    try {
+      addDir(await getApplicationDocumentsDirectory());
+    } catch (_) {}
+    if (!kIsWeb && Platform.isAndroid) {
       try {
-        final dlDir = await getDownloadsDirectory();
-        if (dlDir != null) {
-          addDir('${dlDir.path}/$_folderName');
-          addDir(dlDir.path);
-        }
+        addDir(await getExternalStorageDirectory());
       } catch (_) {}
-
-      // 2. Determine base external storage root on Android (/storage/emulated/0)
-      if (!kIsWeb && Platform.isAndroid) {
-        String? externalRoot;
-        try {
-          final extDir = await getExternalStorageDirectory();
-          if (extDir != null) {
-            final match = RegExp(r'^(/storage/emulated/\d+|/sdcard)').firstMatch(extDir.path);
-            if (match != null) {
-              externalRoot = match.group(0);
-            } else if (extDir.path.contains('/Android/data/')) {
-              externalRoot = extDir.path.split('/Android/data/').first;
-            }
-          }
-        } catch (_) {}
-
-        externalRoot ??= '/storage/emulated/0';
-
-        // Public folders that survive Clear Data and Uninstall
-        addDir('$externalRoot/Documents/$_folderName');
-        addDir('$externalRoot/Documents');
-        addDir('$externalRoot/Download/$_folderName');
-        addDir('$externalRoot/Download');
-        addDir('$externalRoot/.daniewatch');
-      }
-
-      // 3. App document directory (survives normal app life, backed up via Android Auto Backup)
-      try {
-        final appDocDir = await getApplicationDocumentsDirectory();
-        addDir(appDocDir.path);
-      } catch (_) {}
-
-      // 4. External storage directory
-      try {
-        final extDir = await getExternalStorageDirectory();
-        if (extDir != null) {
-          addDir(extDir.path);
-        }
-      } catch (_) {}
-    } catch (e) {
-      debugPrint('[WatchlistBackup] ⚠️ Error finding target directories: $e');
     }
-
     return dirs;
   }
 
-  /// Saves the current watchlist to all permanent storage locations
+  /// Saves the current watchlist atomically with a monotonic timestamp.
   Future<void> saveBackup(List<WatchlistItem> items) async {
     try {
-      final jsonList = items.map((i) => i.toJson()).toList();
-      final jsonString = jsonEncode(jsonList);
+      final nowMs = DateTime.now().millisecondsSinceEpoch;
+      final payload = jsonEncode({
+        'updatedAt': nowMs,
+        'items': items.map((i) => i.toJson()).toList(),
+      });
 
-      // 1. Save to SharedPreferences (instant fallback)
       try {
         final prefs = await SharedPreferences.getInstance();
-        await prefs.setString(_prefBackupKey, jsonString);
+        await prefs.setString(_prefBackupKey, payload);
       } catch (e) {
         debugPrint('[WatchlistBackup] ⚠️ Prefs backup warning: $e');
       }
 
-      // 2. Save to external files
-      final dirs = await _getTargetDirectories();
+      final dirs = await _getWriteDirectories();
       int successCount = 0;
-
       for (final dir in dirs) {
         try {
           if (!await dir.exists()) {
             await dir.create(recursive: true);
           }
-          final file = File('${dir.path}/$_backupFileName');
-          await file.writeAsString(jsonString, flush: true);
+          final targetPath = '${dir.path}/$_backupFileName';
+          final tmpFile = File('$targetPath.tmp');
+          await tmpFile.writeAsString(payload, flush: true);
+          await tmpFile.rename(targetPath);
           successCount++;
-        } catch (_) {
-          // Continue to next candidate directory
-        }
+        } catch (_) {}
       }
 
-      debugPrint('[WatchlistBackup] 💾 Saved backup of ${items.length} items to $successCount location(s)');
+      debugPrint(
+        '[WatchlistBackup] 💾 Saved backup of ${items.length} items to $successCount app-private location(s)',
+      );
     } catch (e) {
       debugPrint('[WatchlistBackup] ⚠️ Error saving watchlist backup: $e');
     }
   }
 
-  /// Loads watchlist items from the most recent valid backup file or preferences
+  (int timestampMs, List<WatchlistItem> items)? _decodeSnapshot(
+    String raw, {
+    int fallbackTimestampMs = 0,
+  }) {
+    if (raw.trim().isEmpty) return null;
+    final decoded = jsonDecode(raw);
+    if (decoded is Map<String, dynamic> && decoded['items'] is List) {
+      final ts = (decoded['updatedAt'] as num?)?.toInt() ?? fallbackTimestampMs;
+      final list = (decoded['items'] as List)
+          .whereType<Map>()
+          .map((m) => WatchlistItem.fromJson(Map<String, dynamic>.from(m)))
+          .toList();
+      return (ts, list);
+    }
+    if (decoded is List) {
+      final list = decoded
+          .whereType<Map>()
+          .map((m) => WatchlistItem.fromJson(Map<String, dynamic>.from(m)))
+          .toList();
+      return (fallbackTimestampMs, list);
+    }
+    return null;
+  }
+
+  /// Loads watchlist items from the newest valid snapshot across files and SharedPreferences.
   Future<List<WatchlistItem>> loadBackup() async {
-    // 1. Check persistent device file locations
-    final dirs = await _getTargetDirectories();
+    int bestTs = -1;
+    List<WatchlistItem>? bestItems;
+
+    final dirs = await _getWriteDirectories();
     for (final dir in dirs) {
       try {
         final file = File('${dir.path}/$_backupFileName');
-        if (await file.exists()) {
-          final content = await file.readAsString();
-          if (content.trim().isNotEmpty) {
-            final List<dynamic> decoded = jsonDecode(content);
-            final items = decoded
-                .whereType<Map<String, dynamic>>()
-                .map((m) => WatchlistItem.fromJson(m))
-                .toList();
-            if (items.isNotEmpty) {
-              debugPrint('[WatchlistBackup] 📂 Restored ${items.length} items from ${file.path}');
-              return items;
-            }
-          }
+        if (!await file.exists()) continue;
+        final stat = await file.stat();
+        final content = await file.readAsString();
+        final parsed = _decodeSnapshot(
+          content,
+          fallbackTimestampMs: stat.modified.millisecondsSinceEpoch,
+        );
+        if (parsed != null &&
+            parsed.$2.isNotEmpty &&
+            parsed.$1 >= bestTs) {
+          bestTs = parsed.$1;
+          bestItems = parsed.$2;
         }
-      } catch (_) {
-        // Try next candidate
-      }
+      } catch (_) {}
     }
 
-    // 2. Check SharedPreferences fallback
     try {
       final prefs = await SharedPreferences.getInstance();
       final content = prefs.getString(_prefBackupKey);
       if (content != null && content.trim().isNotEmpty) {
-        final List<dynamic> decoded = jsonDecode(content);
-        final items = decoded
-            .whereType<Map<String, dynamic>>()
-            .map((m) => WatchlistItem.fromJson(m))
-            .toList();
-        if (items.isNotEmpty) {
-          debugPrint('[WatchlistBackup] 📂 Restored ${items.length} items from SharedPreferences');
-          return items;
+        final parsed = _decodeSnapshot(content, fallbackTimestampMs: 0);
+        if (parsed != null &&
+            parsed.$2.isNotEmpty &&
+            parsed.$1 >= bestTs) {
+          bestTs = parsed.$1;
+          bestItems = parsed.$2;
         }
       }
     } catch (e) {
       debugPrint('[WatchlistBackup] ⚠️ Error reading prefs backup: $e');
     }
 
-    return [];
+    return bestItems ?? [];
   }
 
-  /// Restores items from device backup into the SQLite database table
+  /// Restores items from the newest device backup into SQLite.
   Future<List<WatchlistItem>> restoreToDatabase(Database db) async {
     try {
       final backupItems = await loadBackup();
@@ -199,14 +168,14 @@ class WatchlistBackupManager {
               'poster_path': item.posterPath,
               'release_date': item.releaseDate,
               'vote_average': item.voteAverage,
-              'added_at': (item.addedAt ?? DateTime.now()).millisecondsSinceEpoch,
+              'added_at':
+                  (item.addedAt ?? DateTime.now()).millisecondsSinceEpoch,
             },
             conflictAlgorithm: ConflictAlgorithm.replace,
           );
         }
       });
 
-      debugPrint('[WatchlistBackup] ✅ Restored and populated ${backupItems.length} items into SQLite database');
       return backupItems;
     } catch (e) {
       debugPrint('[WatchlistBackup] ⚠️ Error restoring to database: $e');

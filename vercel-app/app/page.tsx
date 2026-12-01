@@ -4,16 +4,17 @@ import { useEffect, useState } from "react"
 import { Download, Play, Smartphone, Film, Tv, Star } from "lucide-react"
 import { Button } from "@/components/ui/button"
 
-// Configuration - Update these values
+// Configuration - Override via NEXT_PUBLIC_APK_DOWNLOAD_URL if hosting APK elsewhere
 const APP_CONFIG = {
   name: "DanieWatch",
   tagline: "Stream Movies & TV Shows",
   description: "Your ultimate destination for streaming the latest movies and TV shows. Enjoy unlimited entertainment anytime, anywhere.",
-  // Update this to your actual APK download URL
-  downloadUrl: "#",
-  // Update this to your app's deep link scheme (e.g., "daniewatch://")
+  downloadUrl:
+    process.env.NEXT_PUBLIC_APK_DOWNLOAD_URL ??
+    "https://github.com/aadil12347/DanieWatch_Antigratiy_APK/releases/latest",
+  // Deep link scheme registered in AndroidManifest.xml
   appScheme: "daniewatch://",
-  // Android package name for Play Store fallback
+  // Android package name
   packageName: "com.daniewatch.app",
 }
 

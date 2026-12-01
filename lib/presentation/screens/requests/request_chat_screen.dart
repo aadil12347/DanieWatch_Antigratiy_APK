@@ -1,4 +1,3 @@
-import 'dart:ui';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:google_fonts/google_fonts.dart';
@@ -6,6 +5,7 @@ import 'package:go_router/go_router.dart';
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import '../../../core/theme/app_theme.dart';
+import '../../../core/utils/toast_utils.dart';
 import '../../../domain/models/support_message.dart';
 import '../../../domain/models/support_ticket.dart';
 import '../../providers/support_provider.dart';
@@ -47,11 +47,13 @@ class _RequestChatScreenState extends ConsumerState<RequestChatScreen>
   }
 
   Future<void> _markAsRead() async {
-    final isAdmin = ref.read(isAdminProvider).valueOrNull ?? false;
+    final isAdmin = await ref.read(isAdminProvider.future);
+    if (!mounted) return;
     await ref.read(supportServiceProvider).markTicketRead(
       widget.ticketId,
       isAdmin: isAdmin,
     );
+    if (!mounted) return;
     // Mark messages from the other party as read (blue ticks)
     await ref.read(supportServiceProvider).markMessagesRead(
       widget.ticketId,
@@ -64,17 +66,22 @@ class _RequestChatScreenState extends ConsumerState<RequestChatScreen>
     if (text.isEmpty || _isSending) return;
 
     setState(() => _isSending = true);
-    _messageController.clear();
 
-    final isAdmin = ref.read(isAdminProvider).valueOrNull ?? false;
-    await ref.read(supportServiceProvider).sendMessage(
+    final isAdmin = await ref.read(isAdminProvider.future);
+    final sent = await ref.read(supportServiceProvider).sendMessage(
       ticketId: widget.ticketId,
       body: text,
       isAdmin: isAdmin,
     );
 
+    if (!mounted) return;
     setState(() => _isSending = false);
-    _scrollToBottom();
+    if (sent) {
+      _messageController.clear();
+      _scrollToBottom();
+    } else {
+      CustomToast.show(context, 'Failed to send message. Please try again.', type: ToastType.error);
+    }
   }
 
   void _scrollToBottom() {

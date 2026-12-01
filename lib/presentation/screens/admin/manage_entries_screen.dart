@@ -147,7 +147,7 @@ class _ManageEntriesScreenState extends ConsumerState<ManageEntriesScreen> {
     }
   }
 
-  /// Show batch picker bottom sheet â€” fetches posting_record.json directly
+  /// Show batch picker bottom sheet — fetches posting_record.json directly
   Future<void> _showBatchPickerSheet() async {
     setState(() => _isAutoAdding = true);
 
@@ -459,8 +459,14 @@ class _ManageEntriesScreenState extends ConsumerState<ManageEntriesScreen> {
     if (confirmed != true || !mounted) return;
 
     setState(() => _isSending = true);
-    final count = await AdminService.instance.sendCategoryNotifications(widget.category);
-    setState(() => _isSending = false);
+    int count = 0;
+    try {
+      count = await AdminService.instance.sendCategoryNotifications(widget.category);
+    } finally {
+      if (mounted) {
+        setState(() => _isSending = false);
+      }
+    }
 
     if (mounted) {
       if (count > 0) {
@@ -515,7 +521,7 @@ class _ManageEntriesScreenState extends ConsumerState<ManageEntriesScreen> {
                           const SizedBox(height: 4),
                           Text(
                             addedCount > 0
-                                ? '$addedCount added Â· Search by title, TMDB ID, or IMDB ID'
+                                ? '$addedCount added · Search by title, TMDB ID, or IMDB ID'
                                 : 'Search by title, TMDB ID, or IMDB ID',
                             style: GoogleFonts.inter(
                               fontSize: 13,

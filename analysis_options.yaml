@@ -14,3 +14,8 @@ analyzer:
   exclude:
     - "**/*.g.dart"
     - "**/*.freezed.dart"
+    - "packages/**"
+    - "objective_c_fixed/**"
+    - "scratch/**"
+    - "vercel-app/**"
+    - "cloudflare_worker/**"

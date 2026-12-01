@@ -12,20 +12,6 @@ class ContentRepository {
   ContentRepository._();
   static final ContentRepository instance = ContentRepository._();
 
-  // ─── Safe Parsing Helpers ──────────────────────────────────────────────────
-  static int? _safeInt(dynamic value) {
-    if (value == null) return null;
-    if (value is int) return value;
-    if (value is num) return value.toInt();
-    return int.tryParse(value.toString());
-  }
-
-  static double _safeDouble(dynamic value) {
-    if (value == null) return 0.0;
-    if (value is num) return value.toDouble();
-    return double.tryParse(value.toString()) ?? 0.0;
-  }
-
   // ─── Suspicious Domains Filter ─────────────────────────────────────────────
   static final List<String> _suspiciousDomains = [
     'click',
@@ -72,84 +58,6 @@ class ContentRepository {
     return url;
   }
 
-  // ─── Detect Active Links ───────────────────────────────────────────────────
-  /// Check if content JSON has any non-empty watch/download links
-  static bool _detectActiveLinks(Map<String, dynamic>? content, String type) {
-    if (content == null) return false;
-
-    if (type == 'movie') {
-      final watchLink = (content['watch_link'] ??
-                  content['play_url'] ??
-                  content['stream_url'])
-              ?.toString() ??
-          '';
-      final downloadLink =
-          (content['download_link'] ?? content['download_url'])?.toString() ??
-              '';
-      return watchLink.isNotEmpty || downloadLink.isNotEmpty;
-    }
-
-    // Series: check all season_X keys
-    for (final key in content.keys) {
-      if (!key.startsWith('season_')) continue;
-      final seasonData = content[key] as Map<String, dynamic>?;
-      if (seasonData == null) continue;
-      final watchLinks = seasonData['watch_links'] as List?;
-      final downloadLinks = seasonData['download_links'] as List?;
-      final hasWatch =
-          watchLinks != null && watchLinks.any((l) => l.toString().isNotEmpty);
-      final hasDownload = downloadLinks != null &&
-          downloadLinks.any((l) => l.toString().isNotEmpty);
-      if (hasWatch || hasDownload) return true;
-    }
-    return false;
-  }
-
-  // ─── Extract Season Links ──────────────────────────────────────────────────
-  static ({List<String> watchLinks, List<String> downloadLinks})
-      _extractSeasonLinks(
-    dynamic content,
-    int season,
-  ) {
-    if (content == null) return (watchLinks: [], downloadLinks: []);
-
-    Map<String, dynamic> parsedContent;
-    if (content is String) {
-      try {
-        parsedContent = jsonDecode(content) as Map<String, dynamic>;
-      } catch (e) {
-        return (watchLinks: [], downloadLinks: []);
-      }
-    } else if (content is Map<String, dynamic>) {
-      parsedContent = content;
-    } else if (content is Map) {
-      parsedContent = Map<String, dynamic>.from(content);
-    } else {
-      return (watchLinks: [], downloadLinks: []);
-    }
-
-    final seasonKey = 'season_$season';
-    final seasonData = parsedContent[seasonKey] as Map<String, dynamic>? ??
-        parsedContent[seasonKey] as Map?;
-
-    if (seasonData == null) {
-      return (watchLinks: [], downloadLinks: []);
-    }
-
-    final watchLinks = ((seasonData['watch_links'] as List?) ??
-                (seasonData['play_urls'] as List?))
-            ?.map((e) => e.toString())
-            .toList() ??
-        [];
-    final downloadLinks = ((seasonData['download_links'] as List?) ??
-                (seasonData['download_urls'] as List?))
-            ?.map((e) => e.toString())
-            .toList() ??
-        [];
-
-    return (watchLinks: watchLinks, downloadLinks: downloadLinks);
-  }
-
   // ─── Parse Genres ──────────────────────────────────────────────────────────
   static List<String> _parseGenres(dynamic genresData) {
     if (genresData == null) return [];
@@ -172,26 +80,6 @@ class ContentRepository {
           .map((e) => e.trim())
           .where((g) => g.isNotEmpty)
           .toList();
-    }
-    return [];
-  }
-
-  // ─── Parse Cast ────────────────────────────────────────────────────────────
-  static List<CastMember> _parseCastData(dynamic castData) {
-    if (castData == null) return [];
-    dynamic data = castData;
-    if (data is String) {
-      try {
-        data = jsonDecode(data);
-      } catch (_) {
-        return [];
-      }
-    }
-    if (data is List) {
-      return data.map((e) {
-        if (e is Map<String, dynamic>) return CastMember.fromJson(e);
-        return CastMember(id: 0, name: e.toString());
-      }).toList();
     }
     return [];
   }
@@ -273,17 +161,6 @@ class ContentRepository {
     return common.isNotEmpty;
   }
 
-  // ─── Skip .avif poster URLs ────────────────────────────────────────────────
-  static String? _sanitizePosterForAvif(String? url, String? tmdbPath, {String size = 'w342'}) {
-    if (url != null && url.isNotEmpty && !url.toLowerCase().endsWith('.avif')) {
-      return url;
-    }
-    if (tmdbPath != null && tmdbPath.isNotEmpty) {
-      return TmdbClient.imageUrl(tmdbPath, size: size);
-    }
-    return url;
-  }
-
   Future<ContentDetail?> fetchContentDetail(int tmdbId,
       {String mediaType = 'movie'}) async {
     try {
@@ -296,12 +173,16 @@ class ContentRepository {
       postUrl ??= scraped?.postUrl;
 
       final cachedTmdbId = MovieSiteScraperService.instance.getResolvedTmdbId(tmdbId);
-      if (cachedTmdbId != tmdbId && cachedTmdbId > 0 && cachedTmdbId < 1000000) {
+      if (cachedTmdbId != tmdbId && ManifestItem.isRealTmdbId(cachedTmdbId)) {
         effectiveTmdbId = cachedTmdbId;
         effectiveMediaType = MovieSiteScraperService.instance.getResolvedMediaType(tmdbId, mediaType);
       }
 
-      // If effectiveTmdbId is a fastId (>= 1,000,000) and no postUrl, attempt search
+      // Legacy pre-scraped base_home/categories JSONs used 1M..9.99M hashes when scraped != null
+      final bool looksSynthetic = !ManifestItem.isRealTmdbId(effectiveTmdbId) ||
+          (scraped != null && effectiveTmdbId >= 1000000 && cachedTmdbId == tmdbId && (scraped.imdbId == null || scraped.imdbId!.isEmpty));
+
+      // If we have no postUrl yet for a scraped item, attempt search
       if ((postUrl == null || postUrl.isEmpty) && scraped != null) {
         postUrl = await SitePostExtractor.instance.findPostUrl(
           title: scraped.cleanTitle,
@@ -310,8 +191,8 @@ class ContentRepository {
         );
       }
 
-      // 2. If we have a postUrl and effectiveTmdbId is still a fastId, extract IMDb ID & query TMDB /find
-      if (postUrl != null && postUrl.isNotEmpty && (effectiveTmdbId >= 1000000 || cachedTmdbId == tmdbId)) {
+      // 2. If we have a postUrl and effectiveTmdbId is synthetic, extract IMDb ID & query TMDB /find
+      if (postUrl != null && postUrl.isNotEmpty && looksSynthetic) {
         String? imdbId = await MovieSiteScraperService.instance.fetchImdbIdFromPostUrl(postUrl);
         if (imdbId != null && imdbId.isNotEmpty) {
           final findData = await TmdbClient.instance.findByImdbId(imdbId);
@@ -338,22 +219,25 @@ class ContentRepository {
         }
       }
 
-      // 3. Fallback title search on TMDB if still >= 1,000,000
-      if (effectiveTmdbId >= 1000000 && scraped != null) {
+      // 3. Fallback title search on TMDB if still synthetic
+      if ((!ManifestItem.isRealTmdbId(effectiveTmdbId) || (looksSynthetic && effectiveTmdbId == tmdbId)) && scraped != null) {
         final pureTitle = MovieSiteScraperService.extractPureTitle(scraped.cleanTitle);
         final searchResults = await TmdbClient.instance.searchMulti(
           pureTitle.isNotEmpty ? pureTitle : scraped.cleanTitle,
         );
-        if (searchResults.isNotEmpty) {
-          final first = searchResults.first;
-          final realId = first['id'] as int?;
-          final realType = first['media_type']?.toString();
-          if (realId != null) {
-            effectiveTmdbId = realId;
-            if (realType == 'tv' || realType == 'movie') {
-              effectiveMediaType = realType!;
+        for (final candidate in searchResults) {
+          final candTitle = (candidate['title'] ?? candidate['name'] ?? '').toString();
+          if (_isTitleMatchSane(candTitle, scraped.cleanTitle)) {
+            final realId = candidate['id'] as int?;
+            final realType = candidate['media_type']?.toString();
+            if (realId != null) {
+              effectiveTmdbId = realId;
+              if (realType == 'tv' || realType == 'movie') {
+                effectiveMediaType = realType!;
+              }
+              MovieSiteScraperService.instance.registerResolvedTmdb(tmdbId, realId, effectiveMediaType);
+              break;
             }
-            MovieSiteScraperService.instance.registerResolvedTmdb(tmdbId, realId, effectiveMediaType);
           }
         }
       }
@@ -386,7 +270,7 @@ class ContentRepository {
 
       // 5. Fetch full TMDB details for Trailer, Cast, Overview, Poster, Backdrop
       Map<String, dynamic>? tmdbDetails;
-      if (effectiveTmdbId > 0 && effectiveTmdbId < 1000000) {
+      if (ManifestItem.isRealTmdbId(effectiveTmdbId)) {
         tmdbDetails = isTv
             ? await TmdbClient.instance.getTvDetails(effectiveTmdbId)
             : await TmdbClient.instance.getMovieDetails(effectiveTmdbId);

@@ -115,7 +115,7 @@ internal class BetterPlayer(
             this.customDefaultLoadControl.bufferForPlaybackAfterRebufferMs
         )
         loadBuilder.setPrioritizeTimeOverSizeThresholds(true)
-        loadBuilder.setTargetBufferBytes(15 * 1024 * 1024)
+        loadBuilder.setTargetBufferBytes(64 * 1024 * 1024)
         loadControl = loadBuilder.build()
         val renderersFactory = androidx.media3.exoplayer.DefaultRenderersFactory(context).apply {
             setEnableDecoderFallback(true)
@@ -179,7 +179,7 @@ internal class BetterPlayer(
                     .build(httpMediaDrmCallback)
             }
         } else if (!clearKey.isNullOrEmpty()) {
-            DefaultDrmSessionManager.Builder()
+            drmSessionManager = DefaultDrmSessionManager.Builder()
                 .setUuidAndExoMediaDrmProvider(
                     C.CLEARKEY_UUID,
                     FrameworkMediaDrm.DEFAULT_PROVIDER
@@ -373,6 +373,13 @@ internal class BetterPlayer(
         exoPlayerEventListener?.let { exoPlayerEventListener ->
             exoPlayer?.removeListener(exoPlayerEventListener)
         }
+        exoPlayerEventListener = null
+        for ((uuid, observer) in workerObserverMap) {
+            try {
+                workManager.getWorkInfoByIdLiveData(uuid).removeObserver(observer)
+            } catch (_: Exception) {}
+        }
+        workerObserverMap.clear()
         if (refreshHandler != null) {
             refreshHandler?.removeCallbacksAndMessages(null)
             refreshHandler = null
@@ -380,6 +387,7 @@ internal class BetterPlayer(
         }
         if (playerNotificationManager != null) {
             playerNotificationManager?.setPlayer(null)
+            playerNotificationManager = null
         }
         bitmap = null
     }
@@ -883,6 +891,7 @@ internal class BetterPlayer(
 
             val mappedTrackInfo = trackSelector.currentMappedTrackInfo
             if (mappedTrackInfo != null) {
+                var flatIndex = 0
                 for (rendererIndex in 0 until mappedTrackInfo.rendererCount) {
                     if (mappedTrackInfo.getRendererType(rendererIndex) != C.TRACK_TYPE_TEXT) {
                         continue
@@ -890,7 +899,6 @@ internal class BetterPlayer(
                     val trackGroupArray = mappedTrackInfo.getTrackGroups(rendererIndex)
                     var matchedGroupIndex = -1
                     var matchedTrackIndex = 0
-                    var flatIndex = 0
 
                     for (g in 0 until trackGroupArray.length) {
                         val group = trackGroupArray.get(g)
@@ -962,6 +970,15 @@ internal class BetterPlayer(
 
                         if (isMatch) {
                             Log.d(TAG, "setTextTrack: Matched on currentTracks: group=${group.mediaTrackGroup}, track=$i")
+                            if (mappedTrackInfo != null) {
+                                for (rIdx in 0 until mappedTrackInfo.rendererCount) {
+                                    if (mappedTrackInfo.getRendererType(rIdx) == C.TRACK_TYPE_TEXT) {
+                                        trackSelector.setParameters(
+                                            trackSelector.parameters.buildUpon().setRendererDisabled(rIdx, false)
+                                        )
+                                    }
+                                }
+                            }
                             val builder = player.trackSelectionParameters
                                 .buildUpon()
                                 .clearOverridesOfType(C.TRACK_TYPE_TEXT)

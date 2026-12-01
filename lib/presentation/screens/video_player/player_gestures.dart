@@ -52,13 +52,16 @@ class _PlayerGesturesState extends State<PlayerGestures>
   final ValueNotifier<bool> _showSeekPreviewNotifier = ValueNotifier<bool>(false);
   final ValueNotifier<Duration> _seekPreviewPosNotifier = ValueNotifier<Duration>(Duration.zero);
 
-  // Platform channel throttlers to prevent IPC saturation
-  int _lastPlatformCallMs = 0;
+  // Platform channel throttlers (independent for brightness vs volume)
+  int _lastBrightnessCallMs = 0;
+  int _lastVolumeCallMs = 0;
   double? _pendingBrightness;
   double? _pendingVolume;
-  Timer? _platformThrottleTimer;
+  Timer? _brightnessThrottleTimer;
+  Timer? _volumeThrottleTimer;
   Timer? _volumeIndicatorTimer;
   Timer? _brightnessIndicatorTimer;
+  bool _brightnessModified = false;
 
   // ─── Pinch-to-zoom (YouTube style: Zoomed to fill vs Original) ───────────
   final Map<int, Offset> _pointerPositions = {};
@@ -82,7 +85,15 @@ class _PlayerGesturesState extends State<PlayerGestures>
         vsync: this, duration: const Duration(milliseconds: 400));
     _speedPillAnim = AnimationController(
         vsync: this, duration: const Duration(milliseconds: 200));
+    widget.controller.volumeNotifier.addListener(_onSharedVolumeChanged);
     _initVolumeAndBrightness();
+  }
+
+  void _onSharedVolumeChanged() {
+    if (!mounted) return;
+    final v = widget.controller.volumeNotifier.value;
+    _currentVolume = v;
+    _volumeNotifier.value = v;
   }
 
   Future<void> _initVolumeAndBrightness() async {
@@ -94,39 +105,43 @@ class _PlayerGesturesState extends State<PlayerGestures>
       _currentVolume = 0.5;
       _currentBrightness = 0.5;
     }
+    if (!mounted) return;
     _volumeNotifier.value = _currentVolume;
+    widget.controller.volumeNotifier.value = _currentVolume;
     _brightnessNotifier.value = _currentBrightness;
   }
 
   void _throttledSetBrightness(double val) {
+    _brightnessModified = true;
     _pendingBrightness = val;
     final now = DateTime.now().millisecondsSinceEpoch;
-    if (now - _lastPlatformCallMs >= 24) {
-      _lastPlatformCallMs = now;
+    if (now - _lastBrightnessCallMs >= 24) {
+      _lastBrightnessCallMs = now;
       final target = _pendingBrightness!;
       _pendingBrightness = null;
       try {
         ScreenBrightness().setScreenBrightness(target);
       } catch (_) {}
     } else {
-      _platformThrottleTimer?.cancel();
-      _platformThrottleTimer = Timer(const Duration(milliseconds: 24), () {
-        if (_pendingBrightness != null) {
-          final target = _pendingBrightness!;
-          _pendingBrightness = null;
-          try {
-            ScreenBrightness().setScreenBrightness(target);
-          } catch (_) {}
-        }
+      _brightnessThrottleTimer?.cancel();
+      _brightnessThrottleTimer = Timer(const Duration(milliseconds: 24), () {
+        if (!mounted || _pendingBrightness == null) return;
+        _lastBrightnessCallMs = DateTime.now().millisecondsSinceEpoch;
+        final target = _pendingBrightness!;
+        _pendingBrightness = null;
+        try {
+          ScreenBrightness().setScreenBrightness(target);
+        } catch (_) {}
       });
     }
   }
 
   void _throttledSetVolume(double val) {
     _pendingVolume = val;
+    widget.controller.volumeNotifier.value = val;
     final now = DateTime.now().millisecondsSinceEpoch;
-    if (now - _lastPlatformCallMs >= 24) {
-      _lastPlatformCallMs = now;
+    if (now - _lastVolumeCallMs >= 24) {
+      _lastVolumeCallMs = now;
       final target = _pendingVolume!;
       _pendingVolume = null;
       try {
@@ -134,25 +149,38 @@ class _PlayerGesturesState extends State<PlayerGestures>
         VolumeController.instance.setVolume(target);
       } catch (_) {}
     } else {
-      _platformThrottleTimer?.cancel();
-      _platformThrottleTimer = Timer(const Duration(milliseconds: 24), () {
-        if (_pendingVolume != null) {
-          final target = _pendingVolume!;
-          _pendingVolume = null;
-          try {
-            VolumeController.instance.showSystemUI = false;
-            VolumeController.instance.setVolume(target);
-          } catch (_) {}
-        }
+      _volumeThrottleTimer?.cancel();
+      _volumeThrottleTimer = Timer(const Duration(milliseconds: 24), () {
+        if (!mounted || _pendingVolume == null) return;
+        _lastVolumeCallMs = DateTime.now().millisecondsSinceEpoch;
+        final target = _pendingVolume!;
+        _pendingVolume = null;
+        try {
+          VolumeController.instance.showSystemUI = false;
+          VolumeController.instance.setVolume(target);
+        } catch (_) {}
       });
     }
   }
 
   @override
   void dispose() {
-    _platformThrottleTimer?.cancel();
+    widget.controller.volumeNotifier.removeListener(_onSharedVolumeChanged);
+    _brightnessThrottleTimer?.cancel();
+    _volumeThrottleTimer?.cancel();
     _volumeIndicatorTimer?.cancel();
     _brightnessIndicatorTimer?.cancel();
+    if (_isLongPressing) {
+      widget.controller.setPlaybackSpeed(_savedSpeed);
+    }
+    if (_brightnessModified) {
+      try {
+        ScreenBrightness().resetScreenBrightness();
+      } catch (_) {}
+    }
+    try {
+      VolumeController.instance.showSystemUI = true;
+    } catch (_) {}
     _volumeNotifier.dispose();
     _brightnessNotifier.dispose();
     _showVolumeNotifier.dispose();
@@ -186,12 +214,15 @@ class _PlayerGesturesState extends State<PlayerGestures>
             onDoubleTap: () {},
             onLongPressStart: _onLongPressStart,
             onLongPressEnd: _onLongPressEnd,
+            onLongPressCancel: _onLongPressCancel,
             onVerticalDragStart: _onVerticalDragStart,
             onVerticalDragUpdate: _onVerticalDragUpdate,
             onVerticalDragEnd: _onVerticalDragEnd,
+            onVerticalDragCancel: _onVerticalDragCancel,
             onHorizontalDragStart: _onHorizontalDragStart,
             onHorizontalDragUpdate: _onHorizontalDragUpdate,
             onHorizontalDragEnd: _onHorizontalDragEnd,
+            onHorizontalDragCancel: _onHorizontalDragCancel,
             child: RepaintBoundary(child: widget.child),
           ),
         ),
@@ -621,10 +652,22 @@ class _PlayerGesturesState extends State<PlayerGestures>
   }
 
   void _onLongPressEnd(LongPressEndDetails details) {
-    if (widget.controller.isLocked) return;
+    _restoreLongPressSpeed();
+  }
+
+  void _onLongPressCancel() {
+    _restoreLongPressSpeed();
+  }
+
+  void _restoreLongPressSpeed() {
+    if (!_isLongPressing) return;
     widget.controller.setPlaybackSpeed(_savedSpeed);
-    setState(() => _isLongPressing = false);
-    _speedPillAnim.reverse();
+    if (mounted) {
+      setState(() => _isLongPressing = false);
+      _speedPillAnim.reverse();
+    } else {
+      _isLongPressing = false;
+    }
   }
 
   // ─── Vertical drag (volume/brightness) ──────────────────────────────────
@@ -671,6 +714,14 @@ class _PlayerGesturesState extends State<PlayerGestures>
   }
 
   void _onVerticalDragEnd(DragEndDetails details) {
+    _finishVerticalDrag();
+  }
+
+  void _onVerticalDragCancel() {
+    _finishVerticalDrag();
+  }
+
+  void _finishVerticalDrag() {
     if (!_isVerticalDrag) return;
     _isVerticalDrag = false;
     _volumeIndicatorTimer?.cancel();
@@ -715,6 +766,11 @@ class _PlayerGesturesState extends State<PlayerGestures>
     if (_isHorizontalDrag && !widget.controller.isLocked) {
       widget.controller.seekTo(_seekPreviewPosition);
     }
+    _isHorizontalDrag = false;
+    _showSeekPreviewNotifier.value = false;
+  }
+
+  void _onHorizontalDragCancel() {
     _isHorizontalDrag = false;
     _showSeekPreviewNotifier.value = false;
   }

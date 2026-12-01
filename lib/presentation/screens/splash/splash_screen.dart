@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
-import 'package:flutter/foundation.dart';
 import 'package:go_router/go_router.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:google_fonts/google_fonts.dart';
@@ -43,6 +42,8 @@ class _SplashScreenState extends ConsumerState<SplashScreen> with TickerProvider
 
   // Safety timeout — prevents the splash screen from being stuck forever.
   Timer? _safetyTimer;
+  Timer? _periodicCheckTimer;
+  Timer? _authFallbackTimer;
 
   @override
   void initState() {
@@ -66,14 +67,12 @@ class _SplashScreenState extends ConsumerState<SplashScreen> with TickerProvider
     });
 
     // Fallback periodic timer to check for session/user recovery every 500ms.
-    // This handles cases where the Supabase session is recovered asynchronously
-    // but the stream listener is registered after the event has already fired.
-    Timer.periodic(const Duration(milliseconds: 500), (timer) {
+    _periodicCheckTimer = Timer.periodic(const Duration(milliseconds: 500), (timer) {
       if (_hasNavigated || !mounted) {
         timer.cancel();
         return;
       }
-      
+
       // Stop periodic check after 3 seconds
       if (DateTime.now().difference(_startTime).inSeconds >= 3) {
         timer.cancel();
@@ -91,6 +90,12 @@ class _SplashScreenState extends ConsumerState<SplashScreen> with TickerProvider
     // CRITICAL FIX: To listen outside of build, we must use ref.listenManual
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
+
+      // Seed posters immediately if already cached
+      final initialPosters = ref.read(trendingPostersProvider).valueOrNull;
+      if (initialPosters != null) {
+        _initializePosters(initialPosters);
+      }
 
       // Evaluate immediately on first frame — no sync/cache work here
       _evaluateTransition();
@@ -150,17 +155,16 @@ class _SplashScreenState extends ConsumerState<SplashScreen> with TickerProvider
         debugPrint('SplashScreen: Auth loading, waiting up to 3s...');
         _isTransitioning = false;
 
-        // Schedule a fallback check after 3s
-        Future.delayed(const Duration(milliseconds: 1500), () {
+        // Schedule a single deduplicated fallback check after 1.5s
+        _authFallbackTimer?.cancel();
+        _authFallbackTimer = Timer(const Duration(milliseconds: 1500), () {
           if (_hasNavigated || !mounted) return;
-          // Re-check synchronously
           final syncUser = ref.read(currentUserProvider);
           if (syncUser != null) {
-            debugPrint('SplashScreen: Auth resolved via sync check after 3s');
+            debugPrint('SplashScreen: Auth resolved via sync check');
             _evaluateTransition();
           } else {
-            // Still no user after 3s — show auth modal
-            debugPrint('SplashScreen: No user after 3s — showing auth modal');
+            debugPrint('SplashScreen: No user — showing auth modal');
             if (mounted && !_showAuthModal && !_hasNavigated) {
               setState(() => _showAuthModal = true);
             }
@@ -283,6 +287,8 @@ class _SplashScreenState extends ConsumerState<SplashScreen> with TickerProvider
   void dispose() {
     debugPrint('SplashScreen: DISPOSED.');
     _safetyTimer?.cancel();
+    _periodicCheckTimer?.cancel();
+    _authFallbackTimer?.cancel();
     _authSub?.close();
     _postersSub?.close();
     _fadeController.dispose();
@@ -291,14 +297,9 @@ class _SplashScreenState extends ConsumerState<SplashScreen> with TickerProvider
 
   @override
   Widget build(BuildContext context) {
-    // build() is for UI ONLY. Zero ref.listen calls here — they are all in initState.
-
-    // ref.watch is safe in build() because it does not register a navigation callback.
-    // It only causes a rebuild, which is harmless since build() has no side effects.
-    final postersAsync = ref.watch(trendingPostersProvider);
-    if (postersAsync.hasValue && col1.isEmpty) {
-      Future.microtask(() => _initializePosters(postersAsync.value!));
-    }
+    // Watch posters so rebuilds occur when async data arrives; initialization
+    // happens in initState/_postersSub without scheduling microtasks in build().
+    ref.watch(trendingPostersProvider);
 
     return Scaffold(
       backgroundColor: Colors.black,
@@ -325,8 +326,8 @@ class _SplashScreenState extends ConsumerState<SplashScreen> with TickerProvider
                     begin: Alignment.topCenter,
                     end: Alignment.bottomCenter,
                     colors: [
-                      Colors.black.withOpacity(0.95),
-                      Colors.black.withOpacity(0.7),
+                      Colors.black.withValues(alpha: 0.95),
+                      Colors.black.withValues(alpha: 0.7),
                       Colors.transparent,
                     ],
                   ),
@@ -341,8 +342,8 @@ class _SplashScreenState extends ConsumerState<SplashScreen> with TickerProvider
                     begin: Alignment.bottomCenter,
                     end: Alignment.topCenter,
                     colors: [
-                      Colors.black.withOpacity(1.0),
-                      Colors.black.withOpacity(0.8),
+                      Colors.black.withValues(alpha: 1.0),
+                      Colors.black.withValues(alpha: 0.8),
                       Colors.transparent,
                     ],
                   ),
@@ -370,7 +371,7 @@ class _SplashScreenState extends ConsumerState<SplashScreen> with TickerProvider
                       fontSize: 12,
                       fontWeight: FontWeight.w500,
                       letterSpacing: 2,
-                      color: Colors.white.withOpacity(0.6),
+                      color: Colors.white.withValues(alpha: 0.6),
                     ),
                   ),
                 ],
@@ -380,7 +381,7 @@ class _SplashScreenState extends ConsumerState<SplashScreen> with TickerProvider
             if (_showAuthModal)
               Positioned.fill(
                 child: Container(
-                  color: Colors.black.withOpacity(0.6),
+                  color: Colors.black.withValues(alpha: 0.6),
                   child: Center(
                     child: AuthScreen(
                       isLogin: _isLogin,
@@ -419,7 +420,7 @@ class MarqueeColumn extends StatefulWidget {
 
 class _MarqueeColumnState extends State<MarqueeColumn> {
   late ScrollController _scrollController;
-  late Timer _timer;
+  Timer? _timer;
 
   @override
   void initState() {
@@ -468,7 +469,7 @@ class _MarqueeColumnState extends State<MarqueeColumn> {
 
   @override
   void dispose() {
-    if (_timer.isActive) _timer.cancel();
+    _timer?.cancel();
     _scrollController.dispose();
     super.dispose();
   }

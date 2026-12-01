@@ -3,6 +3,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:permission_handler/permission_handler.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../../core/services/app_update_service.dart';
@@ -211,10 +212,15 @@ class AppUpdateStateNotifier extends StateNotifier<AppUpdateState> {
     state = AppUpdateDownloading(info, 0.0, 0, 0);
 
     try {
+      int lastUpdateMs = 0;
       final apkPath = await _service.downloadApk(
         downloadUrl: downloadUrl,
         targetVersion: info.version,
         onProgress: (received, total) {
+          final nowMs = DateTime.now().millisecondsSinceEpoch;
+          final isDone = total > 0 && received >= total;
+          if (!isDone && nowMs - lastUpdateMs < 150) return;
+          lastUpdateMs = nowMs;
           final progress = total > 0 ? received / total : 0.0;
           state = AppUpdateDownloading(info, progress.clamp(0.0, 1.0), received, total);
         },
@@ -304,7 +310,7 @@ class AppUpdateStateNotifier extends StateNotifier<AppUpdateState> {
   }
 
   /// Called when the app returns to foreground after install/settings intent.
-  void onAppResumed() {
+  Future<void> onAppResumed() async {
     final currentState = state;
     debugPrint('🔄 AppUpdateProvider: onAppResumed (state: ${currentState.runtimeType})');
 
@@ -312,8 +318,14 @@ class AppUpdateStateNotifier extends StateNotifier<AppUpdateState> {
       debugPrint('🔄 AppUpdateProvider: Install was cancelled → ReadyToInstall');
       state = AppUpdateReadyToInstall(currentState.info, currentState.apkPath);
     } else if (currentState is AppUpdateNeedsPermission) {
-      debugPrint('🔄 AppUpdateProvider: Returned from Settings → retrying install');
-      startInstall();
+      final granted = await Permission.requestInstallPackages.isGranted;
+      if (granted) {
+        debugPrint('🔄 AppUpdateProvider: Permission granted in Settings → retrying install');
+        await startInstall();
+      } else {
+        debugPrint('🔄 AppUpdateProvider: Permission still not granted → ReadyToInstall');
+        state = AppUpdateReadyToInstall(currentState.info, currentState.apkPath);
+      }
     }
   }
 

@@ -31,6 +31,8 @@ import '../../providers/support_provider.dart';
 import '../../../domain/models/support_ticket.dart';
 import '../../widgets/support_fab.dart';
 import '../../providers/app_update_provider.dart';
+import '../../../core/services/deep_link_service.dart';
+import '../../../core/services/notification_service.dart';
 
 import '../../widgets/force_update_modal.dart';
 
@@ -64,10 +66,35 @@ class _AppShellState extends ConsumerState<AppShell>
     _downloadSub =
         DownloadManager.instance.updateStream.listen(_handleDownloadUpdate);
 
-    // Initialize the app update check
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) {
-        ref.read(appUpdateStateProvider.notifier).initialize();
+    // Initialize the app update check and drain any cold-start deep links or
+    // notification taps (returning users skip SplashScreen directly to /home).
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      if (!mounted) return;
+      ref.read(appUpdateStateProvider.notifier).initialize();
+      DeepLinkService.instance.setAppReady();
+
+      final pendingNotif = NotificationService.instance.consumePendingPayload();
+      final navigateTo = pendingNotif?['navigate_to']?.toString();
+      if (navigateTo == 'support_chat') {
+        final ticketId = pendingNotif?['ticket_id']?.toString();
+        if (ticketId != null && ticketId.isNotEmpty && mounted) {
+          context.push('/requests/chat/$ticketId');
+          return;
+        }
+      } else if (navigateTo == 'notifications') {
+        final hlId = pendingNotif?['highlight_tmdb_id']?.toString();
+        if (hlId != null && hlId.isNotEmpty) {
+          NotificationService.instance.highlightTmdbId = hlId;
+        }
+        if (mounted) {
+          context.go('/notifications');
+          return;
+        }
+      }
+
+      final pendingDeepLink = await DeepLinkService.consumePendingLink();
+      if (pendingDeepLink != null && mounted) {
+        context.push(pendingDeepLink);
       }
     });
   }
@@ -79,18 +106,6 @@ class _AppShellState extends ConsumerState<AppShell>
       // If we return from the Android installer, check if install was cancelled
       ref.read(appUpdateStateProvider.notifier).onAppResumed();
     }
-  }
-
-
-  static void closeModals(WidgetRef ref) {
-    ref.read(downloadModalProvider.notifier).state = const DownloadModalState();
-    ref.read(filterModalProvider.notifier).state =
-        const FilterModalState(view: FilterView.none);
-    ref.read(confirmationModalProvider.notifier).state =
-        const ConfirmationModalState();
-    ref.read(actorModalProvider.notifier).state = const ActorModalState();
-    ref.read(batchZipModalProvider.notifier).state = const BatchZipModalState();
-    ref.read(supportModalProvider.notifier).state = false;
   }
 
   void _onTap(int index) {
@@ -156,11 +171,6 @@ class _AppShellState extends ConsumerState<AppShell>
     super.dispose();
   }
 
-  // Navigation state is now managed by StatefulNavigationShell
-  bool _isTabSelected(int index) {
-    return widget.navigationShell.currentIndex == index;
-  }
-
   void _closeAllModals() {
     ref.read(downloadModalProvider.notifier).state = const DownloadModalState();
     ref.read(filterModalProvider.notifier).state =
@@ -168,6 +178,7 @@ class _AppShellState extends ConsumerState<AppShell>
     ref.read(confirmationModalProvider.notifier).state =
         const ConfirmationModalState();
     ref.read(actorModalProvider.notifier).state = const ActorModalState();
+    ref.read(batchZipModalProvider.notifier).state = const BatchZipModalState();
     _closeSupportModal();
   }
 
@@ -177,11 +188,6 @@ class _AppShellState extends ConsumerState<AppShell>
         if (mounted) ref.read(supportModalProvider.notifier).state = false;
       });
     }
-  }
-
-  void _openSupportModal() {
-    ref.read(supportModalProvider.notifier).state = true;
-    _supportModalController.forward(from: 0);
   }
 
   @override
@@ -196,8 +202,11 @@ class _AppShellState extends ConsumerState<AppShell>
     final actorState = ref.watch(actorModalProvider);
     final batchZipState = ref.watch(batchZipModalProvider);
     final isSupportOpen = ref.watch(supportModalProvider);
-    final isOtherModalOpen =
-        downloadState.isOpen || filterState.isOpen || confirmState.isOpen || actorState.isOpen || batchZipState.isOpen;
+    final isOtherModalOpen = downloadState.isOpen ||
+        filterState.isOpen ||
+        confirmState.isOpen ||
+        actorState.isOpen ||
+        (batchZipState.isOpen && batchZipState.content != null);
     final isModalOpen = isOtherModalOpen || isSupportOpen;
     final isAdmin = ref.watch(isAdminProvider).valueOrNull ?? false;
 
@@ -394,15 +403,28 @@ class _AppShellState extends ConsumerState<AppShell>
                               },
                               child: isSupportOpen
                                 ? _SupportModalContent(
+                                    key: const ValueKey('support_modal'),
                                     isAdmin: isAdmin,
                                     animation: _supportModalController,
                                     onClose: _closeSupportModal,
                                   )
                                 : isOtherModalOpen
                                 ? Material(
+                                    key: ValueKey(
+                                      downloadState.isOpen
+                                          ? 'download_modal'
+                                          : confirmState.isOpen
+                                              ? 'confirm_modal'
+                                              : actorState.isOpen
+                                                  ? 'actor_modal_wrap'
+                                                  : batchZipState.isOpen
+                                                      ? 'batch_zip_wrap'
+                                                      : 'filter_modal_${filterState.view.name}',
+                                    ),
                                     color: Colors.transparent,
                                     child: downloadState.isOpen
                                             ? QualitySelectorContent(
+                                                key: const ValueKey('quality_selector'),
                                                 m3u8Url:
                                                     downloadState.m3u8Url ??
                                                         '',
@@ -418,6 +440,7 @@ class _AppShellState extends ConsumerState<AppShell>
                                               )
                                             : confirmState.isOpen
                                                 ? ConfirmationModalContent(
+                                                    key: const ValueKey('confirm_content'),
                                                     title: confirmState.title,
                                                     message:
                                                         confirmState.message,
@@ -444,7 +467,8 @@ class _AppShellState extends ConsumerState<AppShell>
                                                     ? const ActorModalContent(
                                                         key: ValueKey('actor_modal'),
                                                       )
-                                                    : batchZipState.isOpen
+                                                    : (batchZipState.isOpen &&
+                                                            batchZipState.content != null)
                                                         ? BatchZipSelectorContent(
                                                             key: const ValueKey('batch_zip_modal'),
                                                             content: batchZipState.content!,
@@ -453,6 +477,7 @@ class _AppShellState extends ConsumerState<AppShell>
                                                           )
                                                         : (filterState.view == FilterView.optionsList
                                                             ? FilterSelectorContent(
+                                                                key: ValueKey('filter_opts_${filterState.title}'),
                                                                 title: filterState.title,
                                                                 currentValue: filterState.currentValue,
                                                                 options: filterState.options,
@@ -515,6 +540,7 @@ class _SupportModalContent extends ConsumerWidget {
   final VoidCallback onClose;
 
   const _SupportModalContent({
+    super.key,
     required this.isAdmin,
     required this.animation,
     required this.onClose,
@@ -623,6 +649,7 @@ class _FullUserTicketList extends ConsumerWidget {
                     ticket: ticket,
                     isAdmin: false,
                     onTap: () {
+                      onClose();
                       context.push('/requests/chat/${ticket.id}');
                     },
                   );
@@ -720,6 +747,7 @@ class _FullAdminTicketList extends ConsumerWidget {
                     ticket: ticket,
                     isAdmin: true,
                     onTap: () {
+                      onClose();
                       context.push('/requests/chat/${ticket.id}');
                     },
                   );
@@ -949,6 +977,7 @@ class ShellPopScope extends ConsumerWidget {
     final filterState = ref.watch(filterModalProvider);
     final confirmState = ref.watch(confirmationModalProvider);
     final actorState = ref.watch(actorModalProvider);
+    final batchZipState = ref.watch(batchZipModalProvider);
     final isSupportOpen = ref.watch(supportModalProvider);
 
     // When the support modal is open but user is on a support sub-route
@@ -960,8 +989,11 @@ class ShellPopScope extends ConsumerWidget {
         location.startsWith('/requests/new');
     final shouldInterceptSupport = isSupportOpen && !isOnSupportSubRoute;
 
-    final isOtherModalOpen =
-        downloadState.isOpen || filterState.isOpen || confirmState.isOpen || actorState.isOpen;
+    final isOtherModalOpen = downloadState.isOpen ||
+        filterState.isOpen ||
+        confirmState.isOpen ||
+        actorState.isOpen ||
+        batchZipState.isOpen;
     final isModalOpen = isOtherModalOpen || shouldInterceptSupport;
 
     return PopScope(
@@ -973,6 +1005,9 @@ class ShellPopScope extends ConsumerWidget {
           } else if (downloadState.isOpen) {
             ref.read(downloadModalProvider.notifier).state =
                 const DownloadModalState();
+          } else if (batchZipState.isOpen) {
+            ref.read(batchZipModalProvider.notifier).state =
+                const BatchZipModalState();
           } else if (confirmState.isOpen) {
             ref.read(confirmationModalProvider.notifier).state =
                 const ConfirmationModalState();

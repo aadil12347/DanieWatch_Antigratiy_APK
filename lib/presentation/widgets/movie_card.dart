@@ -176,9 +176,6 @@ class _MovieCardState extends ConsumerState<MovieCard>
   @override
   Widget build(BuildContext context) {
     final item = widget.item;
-    final posterUrlAsync = ref.watch(posterUrlProvider('${item.id}_${item.mediaType}'));
-    final posterUrl = posterUrlAsync.valueOrNull ?? '';
-    final logoUrl = item.logoUrl;
 
     // Selective watch: only rebuild THIS card when its active state changes
     final isActive = ref.watch(activeCardProvider.select((key) => key == _cardKey));
@@ -190,36 +187,32 @@ class _MovieCardState extends ConsumerState<MovieCard>
       _hoverController.reverse();
     }
 
-    return RepaintBoundary(
-      child: SizedBox(
-        width: widget.width,
-        height: widget.height,
-        child: Stack(
-          clipBehavior: Clip.none,
-          children: [
-            // Main card with touch handler
-            Positioned.fill(
-              child: PosterTouchHandler(
-                onTap: _navigate,
-                onDoubleTap: _onDoubleTap,
-                onLongHold: _onLongHoldChanged,
-                child: _buildCardContent(
-                  item: item,
-                  posterUrl: posterUrl,
-                  logoUrl: logoUrl,
-                  isInWatchlist: false,
-                  isHovering: isActive,
-                  hoverAnimation: _hoverController,
+    return Semantics(
+      button: true,
+      label: item.cleanTitle,
+      child: RepaintBoundary(
+        child: SizedBox(
+          width: widget.width,
+          height: widget.height,
+          child: Stack(
+            clipBehavior: Clip.none,
+            children: [
+              // Main card with touch handler
+              Positioned.fill(
+                child: PosterTouchHandler(
+                  onTap: _navigate,
+                  onDoubleTap: _onDoubleTap,
+                  onLongHold: _onLongHoldChanged,
+                  child: _buildCardContent(item: item),
                 ),
               ),
-            ),
-            // Save button: positioned OUTSIDE PosterTouchHandler
-            // so tapping it doesn't trigger navigation — moved to bottom-right
-            Positioned(
-              bottom: 6,
-              right: 6,
-              child: _SaveButton(item: item),
-            ),
+              // Save button: positioned OUTSIDE PosterTouchHandler
+              // so tapping it doesn't trigger navigation — moved to bottom-right
+              Positioned(
+                bottom: 2,
+                right: 2,
+                child: _SaveButton(item: item),
+              ),
             // Floating Double-Tap Animated Feedback Icon
             if (_showDoubleTapAnim)
               Positioned.fill(
@@ -267,7 +260,8 @@ class _MovieCardState extends ConsumerState<MovieCard>
                   ),
                 ),
               ),
-          ],
+            ],
+          ),
         ),
       ),
     );
@@ -275,11 +269,6 @@ class _MovieCardState extends ConsumerState<MovieCard>
 
   Widget _buildCardContent({
     required ManifestItem item,
-    required String posterUrl,
-    required String? logoUrl,
-    required bool isInWatchlist,
-    required bool isHovering,
-    AnimationController? hoverAnimation,
   }) {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -377,12 +366,16 @@ class _MovieCardState extends ConsumerState<MovieCard>
                         style: TextStyle(
                             color: AppColors.textMuted, fontSize: 10)),
                   ),
-                  Text(
-                    item.mediaType == 'tv' ? 'Series' : 'Movie',
-                    style: GoogleFonts.inter(
-                      color: AppColors.textSecondary,
-                      fontSize: 11,
-                      fontWeight: FontWeight.w500,
+                  Flexible(
+                    child: Text(
+                      item.mediaType == 'tv' ? 'Series' : 'Movie',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: GoogleFonts.inter(
+                        color: AppColors.textSecondary,
+                        fontSize: 11,
+                        fontWeight: FontWeight.w500,
+                      ),
                     ),
                   ),
                 ],
@@ -472,61 +465,73 @@ class _SaveButtonState extends ConsumerState<_SaveButton>
 
   @override
   Widget build(BuildContext context) {
-    final watchlistAsync = ref.watch(watchlistProvider);
-    final isInWatchlist = watchlistAsync.maybeWhen(
-      data: (items) => items.any((w) =>
-          w.tmdbId == widget.item.id && w.mediaType == widget.item.mediaType),
-      orElse: () => false,
+    final isInWatchlist = ref.watch(
+      watchlistProvider.select(
+        (asyncVal) =>
+            asyncVal.valueOrNull?.any(
+              (w) =>
+                  w.tmdbId == widget.item.id &&
+                  w.mediaType == widget.item.mediaType,
+            ) ??
+            false,
+      ),
     );
 
-    return AnimatedBuilder(
-      animation: _scaleAnimation,
-      builder: (context, child) {
-        return Transform.scale(
-          scale: _scaleAnimation.value,
-          child: child,
-        );
-      },
-      child: GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        onTap: () {
-          _controller.forward(from: 0.0);
-          HapticFeedback.lightImpact();
-          
-          final effectiveDate = widget.item.releaseDate ??
-              (widget.item.displayYear ?? widget.item.releaseYear)?.toString();
-          ref.read(watchlistProvider.notifier).toggle(
-                tmdbId: widget.item.id,
-                mediaType: widget.item.mediaType,
-                title: widget.item.title,
-                posterPath: widget.item.posterUrl,
-                releaseDate: effectiveDate,
-                voteAverage: widget.item.voteAverage,
-              );
-
-          CustomToast.show(
-            context,
-            isInWatchlist ? 'Removed from watchlist' : 'Added to watchlist',
-            type: isInWatchlist ? ToastType.info : ToastType.success,
-            icon: isInWatchlist
-                ? Icons.bookmark_remove_rounded
-                : Icons.bookmark_added_rounded,
+    return Semantics(
+      button: true,
+      label: isInWatchlist ? 'Remove from watchlist' : 'Add to watchlist',
+      child: AnimatedBuilder(
+        animation: _scaleAnimation,
+        builder: (context, child) {
+          return Transform.scale(
+            scale: _scaleAnimation.value,
+            child: child,
           );
         },
-        child: Container(
-          padding: const EdgeInsets.all(6),
-          decoration: BoxDecoration(
-            color: Colors.black.withValues(alpha: 0.4),
-            shape: BoxShape.circle,
-            border: Border.all(
-              color: isInWatchlist ? AppColors.primary : Colors.white24,
-              width: 1,
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: () {
+            _controller.forward(from: 0.0);
+            HapticFeedback.lightImpact();
+
+            final effectiveDate = widget.item.releaseDate ??
+                (widget.item.displayYear ?? widget.item.releaseYear)?.toString();
+            ref.read(watchlistProvider.notifier).toggle(
+                  tmdbId: widget.item.id,
+                  mediaType: widget.item.mediaType,
+                  title: widget.item.title,
+                  posterPath: widget.item.posterUrl,
+                  releaseDate: effectiveDate,
+                  voteAverage: widget.item.voteAverage,
+                );
+
+            CustomToast.show(
+              context,
+              isInWatchlist ? 'Removed from watchlist' : 'Added to watchlist',
+              type: isInWatchlist ? ToastType.info : ToastType.success,
+              icon: isInWatchlist
+                  ? Icons.bookmark_remove_rounded
+                  : Icons.bookmark_added_rounded,
+            );
+          },
+          child: Padding(
+            padding: const EdgeInsets.all(4),
+            child: Container(
+              padding: const EdgeInsets.all(6),
+              decoration: BoxDecoration(
+                color: Colors.black.withValues(alpha: 0.4),
+                shape: BoxShape.circle,
+                border: Border.all(
+                  color: isInWatchlist ? AppColors.primary : Colors.white24,
+                  width: 1,
+                ),
+              ),
+              child: Icon(
+                isInWatchlist ? Icons.bookmark : Icons.bookmark_outline,
+                size: 18,
+                color: isInWatchlist ? AppColors.primary : Colors.white,
+              ),
             ),
-          ),
-          child: Icon(
-            isInWatchlist ? Icons.bookmark : Icons.bookmark_outline,
-            size: 18,
-            color: isInWatchlist ? AppColors.primary : Colors.white,
           ),
         ),
       ),

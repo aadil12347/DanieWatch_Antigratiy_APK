@@ -993,8 +993,11 @@ class BetterPlayerController {
   }
 
   ///Setup overridden aspect ratio.
-  void setOverriddenAspectRatio(double aspectRatio) {
-    _overriddenAspectRatio = aspectRatio;
+  void setOverriddenAspectRatio(double? aspectRatio) {
+    if (_overriddenAspectRatio != aspectRatio) {
+      _overriddenAspectRatio = aspectRatio;
+      _postControllerEvent(BetterPlayerControllerEvent.setFit);
+    }
   }
 
   ///Get aspect ratio used in current video. If aspect ratio is null, then

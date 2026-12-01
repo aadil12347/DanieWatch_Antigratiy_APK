@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -13,7 +14,7 @@ import '../../presentation/screens/splash/splash_screen.dart';
 import '../../presentation/screens/profile/profile_screen.dart';
 import '../../presentation/screens/profile/account_settings_screen.dart';
 import '../../presentation/screens/profile/placeholder_screen.dart';
-import '../../presentation/screens/profile/gip_course_screen.dart';
+import '../../presentation/screens/profile/earn_money_screen.dart';
 import '../../presentation/screens/admin/admin_console_screen.dart';
 import '../../presentation/screens/admin/manage_entries_screen.dart';
 import '../../presentation/screens/admin/admin_message_screen.dart';
@@ -25,7 +26,7 @@ import '../../presentation/screens/requests/request_list_screen.dart';
 import '../../presentation/screens/requests/create_request_screen.dart';
 import '../../presentation/screens/requests/request_chat_screen.dart';
 import '../../presentation/providers/auth_provider.dart';
-import '../../presentation/providers/manifest_provider.dart';
+import '../../presentation/providers/admin_provider.dart';
 
 import '../../main.dart' show hasPersistedSession;
 
@@ -58,16 +59,29 @@ class RouterNotifier extends ChangeNotifier {
   final Ref _ref;
 
   RouterNotifier(this._ref) {
-    // Listen to auth state. Only notify GoRouter when the user identity
-    // actually changes (login or logout), not on every AsyncValue emission.
+    // Notify GoRouter when user identity changes OR when authStateProvider
+    // finishes loading with `null` (expired/revoked session), so an optimistic
+    // `hasPersistedSession` boot doesn't stay trapped inside `/home`.
     _ref.listen(authStateProvider, (previous, next) {
-      if (previous?.valueOrNull?.id != next.valueOrNull?.id) {
+      final prevId = previous?.valueOrNull?.id;
+      final nextId = next.valueOrNull?.id;
+      final settledNull = (previous == null || previous.isLoading) &&
+          !next.isLoading &&
+          nextId == null;
+      if (prevId != nextId || settledNull) {
+        if (!next.isLoading && nextId == null) {
+          hasPersistedSession = false;
+        }
         notifyListeners();
       }
     });
 
-    // We DO NOT listen to manifestProvider here. The splash screen manually
-    // listens to it to execute the cinematic context.go('/home') transition.
+    // Re-evaluate admin route guards when admin status resolves/changes.
+    _ref.listen(isAdminProvider, (previous, next) {
+      if (previous?.valueOrNull != next.valueOrNull) {
+        notifyListeners();
+      }
+    });
   }
 }
 
@@ -152,6 +166,17 @@ final routerProvider = Provider<GoRouter>((ref) {
         return '/splash';
       }
 
+      // Admin route guard: redirect non-admins away from admin/inbox screens
+      final matched = state.matchedLocation;
+      final isAdminRoute = matched.startsWith('/admin-console') ||
+          matched == '/support-inbox';
+      if (isAdminRoute) {
+        final adminAsync = ref.read(isAdminProvider);
+        if (!adminAsync.isLoading && adminAsync.valueOrNull != true) {
+          return '/home';
+        }
+      }
+
       return null;
     },
     routes: [
@@ -186,8 +211,11 @@ final routerProvider = Provider<GoRouter>((ref) {
             GoRoute(
               path: '/notification-details/:mediaType/:id',
               pageBuilder: (context, state) {
-                final mediaType = state.pathParameters['mediaType']!;
-                final id = int.parse(state.pathParameters['id']!);
+                final mediaType = _normalizeMediaType(state.pathParameters['mediaType']);
+                final id = int.tryParse(state.pathParameters['id'] ?? '');
+                if (mediaType == null || id == null) {
+                  return _quickPage(const HomeScreen(), state);
+                }
                 return _quickPage(
                   PopScope(
                     canPop: false,
@@ -299,8 +327,11 @@ final routerProvider = Provider<GoRouter>((ref) {
     GoRoute(
       path: '/details/:mediaType/:id',
       pageBuilder: (context, state) {
-        final mediaType = state.pathParameters['mediaType']!;
-        final id = int.parse(state.pathParameters['id']!);
+        final mediaType = _normalizeMediaType(state.pathParameters['mediaType']);
+        final id = int.tryParse(state.pathParameters['id'] ?? '');
+        if (mediaType == null || id == null) {
+          return _quickPage(const HomeScreen(), state);
+        }
         return _quickPage(
           PopScope(
             canPop: false,
@@ -345,10 +376,15 @@ final routerProvider = Provider<GoRouter>((ref) {
                 style: TextStyle(color: Colors.white, fontSize: 20, fontWeight: FontWeight.bold),
               ),
               const SizedBox(height: 8),
-              Text(
-                state.error.toString(),
-                textAlign: TextAlign.center,
-                style: TextStyle(color: Colors.white.withValues(alpha: 0.6), fontSize: 14),
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 24),
+                child: Text(
+                  kDebugMode
+                      ? state.error.toString()
+                      : 'The page you requested could not be opened.',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(color: Colors.white.withValues(alpha: 0.6), fontSize: 14),
+                ),
               ),
               const SizedBox(height: 32),
               ElevatedButton(
@@ -369,13 +405,23 @@ final routerProvider = Provider<GoRouter>((ref) {
   );
 });
 
+String? _normalizeMediaType(String? raw) {
+  final lower = raw?.toLowerCase().trim();
+  if (lower == 'movie' || lower == 'tv') return lower;
+  if (lower == 'series' || lower == 'tv series') return 'tv';
+  return null;
+}
+
 // Helper to keep details route definition DRY across branches
 GoRoute _detailsRoute() {
   return GoRoute(
     path: '/details/:mediaType/:id',
     pageBuilder: (context, state) {
-      final mediaType = state.pathParameters['mediaType']!;
-      final id = int.parse(state.pathParameters['id']!);
+      final mediaType = _normalizeMediaType(state.pathParameters['mediaType']);
+      final id = int.tryParse(state.pathParameters['id'] ?? '');
+      if (mediaType == null || id == null) {
+        return _quickPage(const HomeScreen(), state);
+      }
       return _quickPage(DetailsScreen(tmdbId: id, mediaType: mediaType), state);
     },
   );

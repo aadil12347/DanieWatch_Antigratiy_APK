@@ -13,9 +13,11 @@ class ScrollControllerManager {
     _controllers[index] = controller;
   }
 
-  /// Unregister a controller for a specific tab index.
-  void unregister(int index) {
-    _controllers.remove(index);
+  /// Unregister a controller for a specific tab index (only if it still matches).
+  void unregister(int index, [ScrollController? controller]) {
+    if (controller == null || identical(_controllers[index], controller)) {
+      _controllers.remove(index);
+    }
   }
 
   /// Smoothly scroll the controller at the given index to the top.

@@ -4,14 +4,14 @@ version: 1.3.5+9
 publish_to: 'none'
 
 environment:
-  sdk: '>=3.2.0 <4.0.0'
-  flutter: '>=3.16.0'
+  sdk: '>=3.9.0 <4.0.0'
+  flutter: '>=3.35.0'
 
 dependencies:
   flutter:
     sdk: flutter
 
-  # Supabase removed - Migrated to GitHub
+  # Backend, Auth & HTTP
   http: ^1.2.2
   supabase_flutter: ^2.8.1
   google_sign_in: ^6.2.1
@@ -37,6 +37,7 @@ dependencies:
 
   # Images (native cached, hardware decoded)
   cached_network_image: ^3.4.1
+  flutter_cache_manager: ^3.4.1
 
   # UI / Animations
   shimmer: ^3.0.0
@@ -44,15 +45,11 @@ dependencies:
   # External URL launcher (for fallback / share)
   url_launcher: ^6.3.1
 
-  # Icons
-  cupertino_icons: ^1.0.8
-
-  # Serialization
+  # Typography & WebView
   google_fonts: ^8.0.2
   flutter_inappwebview: ^6.1.5
 
-  # Download management
-  flutter_downloader: ^1.11.8
+  # Permissions & File opening
   permission_handler: ^11.3.1
   open_file: ^3.5.10
 
@@ -66,19 +63,13 @@ dependencies:
   # Notification progress for downloads
   flutter_local_notifications: ^18.0.1
 
-  # UUID for unique download IDs
-  uuid: ^4.5.1
   better_player_plus:
     path: packages/better_player_plus
-  
+
   # Background service for persistent downloads
   flutter_background_service: ^5.0.7
-  media_store_plus: ^0.1.3
   wakelock_plus: ^1.2.8
   echo_wifi_lock: ^0.0.1
-
-
-
   share_plus: ^12.0.2
   app_links: ^6.4.0
   volume_controller: ^3.4.4
@@ -90,20 +81,17 @@ dependencies:
   device_info_plus: ^12.4.0
   package_info_plus: ^9.0.0
   palette_generator: ^0.3.3+7
-  # ffmpeg_kit_flutter_new_min: ^3.1.0  # REMOVED — using native_muxer instead (~15-30MB APK savings)
+  crypto: ^3.0.7
   encrypt: ^5.0.3
   html: ^0.15.7
 
 dev_dependencies:
-  flutter_driver:
-    sdk: flutter
   flutter_test:
     sdk: flutter
   test: ^1.24.9
   flutter_lints: ^5.0.0
   flutter_launcher_icons: ^0.14.4
 
-  supabase: any
 flutter_launcher_icons:
   android: "launcher_icon"
   ios: false
@@ -122,17 +110,12 @@ flutter_native_splash:
 flutter:
   uses-material-design: true
   assets:
-    - assets/logo.png
-    - assets/logo.svg
     - assets/html/
-    - assets/index_seed.json
     - assets/rog_index.json
     - assets/vega_index.json
     - assets/base_home.json
     - assets/categories/
-    - poster/
 
 dependency_overrides:
   objective_c:
     path: ./objective_c_fixed
-  sqlite3: 3.0.0

@@ -34,8 +34,8 @@ final localManifestItemsProvider = FutureProvider<List<ManifestItem>>((ref) asyn
     return []; // Still initializing — return empty, will rebuild when ready
   }
 
-  // PERF: Yield to UI first so home screen renders at 120 FPS before heavy 1.7MB index parse
-  await Future.delayed(const Duration(milliseconds: 3000));
+  // Yield a single frame so initial paint completes; compute() parses off the UI thread.
+  await Future<void>.delayed(Duration.zero);
 
   // Load main index only (3rd party index DEACTIVATED)
   final items = await DatabaseSyncService.instance.loadLocalIndex();
@@ -155,8 +155,8 @@ final releaseYearProvider = FutureProvider.family<int?, String>((ref, key) async
       ? MovieSiteScraperService.instance.getResolvedTmdbId(parsedId)
       : 0;
 
-  // 2. Query TMDB details if we have a valid TMDB ID (< 1,000,000)
-  if (resolvedId > 0 && resolvedId < 1000000) {
+  // 2. Query TMDB details if we have a valid real TMDB ID
+  if (ManifestItem.isRealTmdbId(resolvedId) && scrapedItem == null) {
     try {
       final isTv = type == 'tv' || type == 'series';
       final details = isTv
@@ -628,12 +628,19 @@ class PaginatedCategoryNotifier extends StateNotifier<AsyncValue<PaginatedCatego
   final String category;
   final Ref ref;
   bool _initialized = false;
+  StreamSubscription<({String category, List<ManifestItem> items})>? _refreshSub;
 
   PaginatedCategoryNotifier(this.category, this.ref) : super(_getInitialState(category)) {
     if (state.hasValue && state.value!.items.isNotEmpty) {
       _initialized = true;
     }
     _listenToBackgroundRefresh();
+  }
+
+  @override
+  void dispose() {
+    _refreshSub?.cancel();
+    super.dispose();
   }
 
   static AsyncValue<PaginatedCategoryState> _getInitialState(String category) {
@@ -653,18 +660,16 @@ class PaginatedCategoryNotifier extends StateNotifier<AsyncValue<PaginatedCatego
   }
 
   void _listenToBackgroundRefresh() {
-    final originalCb = MovieSiteScraperService.instance.onSingleCategoryRefreshed;
-    MovieSiteScraperService.instance.onSingleCategoryRefreshed = (catKey, newItems) {
-      originalCb?.call(catKey, newItems);
+    final thisCat = category.toLowerCase().trim();
+    _refreshSub = MovieSiteScraperService.instance.categoryRefreshedStream.listen((event) {
       if (!mounted) return;
-      final thisCat = category.toLowerCase().trim();
-      if (catKey == thisCat && newItems.isNotEmpty) {
+      if (event.category == thisCat && event.items.isNotEmpty) {
         final current = state.valueOrNull;
         if (current != null && current.currentPage == 1) {
-          state = AsyncValue.data(current.copyWith(items: newItems));
+          state = AsyncValue.data(current.copyWith(items: event.items));
         }
       }
-    };
+    });
   }
 
   /// Call this to trigger the first page load or check background refresh.

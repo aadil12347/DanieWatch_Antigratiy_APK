@@ -64,7 +64,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         final androidInfo = await deviceInfo.androidInfo;
         final sdkInt = androidInfo.version.sdkInt;
         if (sdkInt >= 33) {
-          await [Permission.notification, Permission.videos, Permission.photos].request();
+          await Permission.notification.request();
         } else {
           await [Permission.notification, Permission.storage].request();
         }
@@ -76,7 +76,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
 
   @override
   void dispose() {
-    _scrollManager.unregister(0);
+    _scrollManager.unregister(0, _scrollController);
     _scrollController.dispose();
     super.dispose();
   }
@@ -169,18 +169,24 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     final homeSectionsAsync = ref.watch(homeSectionsProvider);
     final carouselAsync = ref.watch(mergedCarouselProvider);
 
-    // Always render the scaffold — show shimmer placeholders for missing sections.
-    // As the StreamProvider yields more data, sections replace shimmers one by one.
     final sections = homeSectionsAsync.valueOrNull ?? [];
     final carouselItems = carouselAsync.valueOrNull ?? [];
+    final hasErrorAndEmpty = homeSectionsAsync.hasError &&
+        sections.isEmpty &&
+        carouselItems.isEmpty;
 
-    return _buildHomeContent(sections, carouselItems);
+    return _buildHomeContent(
+      sections,
+      carouselItems,
+      hasErrorAndEmpty: hasErrorAndEmpty,
+    );
   }
 
   Widget _buildHomeContent(
     List<ContentSection> sections,
-    List<ManifestItem> carouselItems
-  ) {
+    List<ManifestItem> carouselItems, {
+    bool hasErrorAndEmpty = false,
+  }) {
     // Build a lookup of loaded section titles for O(1) check
     final loadedTitles = <String>{for (final s in sections) s.title};
 
@@ -218,8 +224,6 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
               cacheExtent: 200,
               slivers: [
                 // Hero section: Header + Carousel (shimmer if empty)
-                // RepaintBoundary prevents expensive gradient repaints
-                // from cascading to the rest of the scroll view
                 SliverToBoxAdapter(
                   child: RepaintBoundary(
                     child: _HeroGradientSection(
@@ -234,13 +238,61 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                     child: ContinueWatchingRow(),
                   ),
 
-                // Progressive sections: show loaded data OR shimmer placeholder
-                // Only show shimmer for the first few unloaded sections to avoid
-                // overwhelming the GPU with 50+ shimmer widgets at once.
-                ..._buildProgressiveSections(sections, loadedTitles),
+                if (hasErrorAndEmpty)
+                  SliverToBoxAdapter(
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 24, vertical: 32),
+                      child: Column(
+                        children: [
+                          const Icon(Icons.wifi_off_rounded,
+                              color: AppColors.textMuted, size: 42),
+                          const SizedBox(height: 12),
+                          const Text(
+                            'Unable to load catalog right now',
+                            style: TextStyle(
+                              color: AppColors.textPrimary,
+                              fontSize: 16,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                          const SizedBox(height: 6),
+                          const Text(
+                            'Check your internet connection and tap Retry.',
+                            textAlign: TextAlign.center,
+                            style: TextStyle(
+                              color: AppColors.textMuted,
+                              fontSize: 13,
+                            ),
+                          ),
+                          const SizedBox(height: 16),
+                          TextButton.icon(
+                            onPressed: () {
+                              ref.invalidate(mergedCarouselProvider);
+                              ref.invalidate(top10IndianProvider);
+                              ref.invalidate(top10HindiDubProvider);
+                              ref.invalidate(homeSectionsProvider);
+                            },
+                            icon: const Icon(Icons.refresh_rounded,
+                                color: AppColors.primary),
+                            label: const Text(
+                              'Retry',
+                              style: TextStyle(
+                                color: AppColors.primary,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  )
+                else
+                  ..._buildProgressiveSections(sections, loadedTitles),
 
-                const SliverToBoxAdapter(
-                  child: SizedBox(height: 80),
+                SliverToBoxAdapter(
+                  child: SizedBox(
+                      height: MediaQuery.paddingOf(context).bottom + 96),
                 ),
               ],
             ),
@@ -438,95 +490,129 @@ class _HeroGradientSection extends ConsumerWidget {
           children: [
             // Personalized Header
             Padding(
-              padding: EdgeInsets.fromLTRB(r.w(16), r.h(44), r.w(16), r.h(8)),
+              padding: EdgeInsets.fromLTRB(
+                r.w(16),
+                MediaQuery.paddingOf(context).top + r.h(12),
+                r.w(16),
+                r.h(8),
+              ),
               child: Row(
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
-                  GestureDetector(
-                    onTap: () => context.push('/profile'),
-                    child: Row(
-                      children: [
-                        Hero(
-                          tag: 'profile-avatar',
-                          child: UserAvatar(
-                              size: r.d(48).clamp(40.0, 60.0), canEdit: false),
-                        ),
-                        SizedBox(width: r.w(16)),
-                        Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
+                  Expanded(
+                    child: Semantics(
+                      button: true,
+                      label: 'Open profile',
+                      child: GestureDetector(
+                        onTap: () => context.push('/profile'),
+                        behavior: HitTestBehavior.opaque,
+                        child: Row(
                           children: [
-                            Text('Hello,',
-                                style: GoogleFonts.inter(
-                                    color: AppColors.textMuted,
-                                    fontSize: r.f(13).clamp(11.0, 16.0),
-                                    fontWeight: FontWeight.w500,
-                                    height: 1.1)),
-                            ref.watch(profileProvider).when(
-                                  data: (profile) => Text(
-                                    profile?.username ?? 'User',
-                                    style: GoogleFonts.lora(
-                                        color: AppColors.textPrimary,
-                                        fontSize: r.f(18).clamp(14.0, 24.0),
-                                        fontWeight: FontWeight.w500,
-                                        height: 1.2),
-                                  ),
-                                  loading: () => const SizedBox(
-                                    height: 24,
-                                    width: 24,
-                                    child: CircularProgressIndicator(
-                                        strokeWidth: 2),
-                                  ),
-                                  error: (_, __) => Text(
-                                    'User',
-                                    style: GoogleFonts.lora(
-                                        color: AppColors.textPrimary,
-                                        fontSize: r.f(18).clamp(14.0, 24.0),
-                                        fontWeight: FontWeight.w500,
-                                        height: 1.2),
-                                  ),
-                                ),
+                            Hero(
+                              tag: 'profile-avatar',
+                              child: UserAvatar(
+                                  size: r.d(48).clamp(40.0, 60.0),
+                                  canEdit: false),
+                            ),
+                            SizedBox(width: r.w(16)),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text('Hello,',
+                                      style: GoogleFonts.inter(
+                                          color: AppColors.textMuted,
+                                          fontSize: r.f(13).clamp(11.0, 16.0),
+                                          fontWeight: FontWeight.w500,
+                                          height: 1.1)),
+                                  ref.watch(profileProvider).when(
+                                        data: (profile) => Text(
+                                          profile?.username ?? 'User',
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: GoogleFonts.lora(
+                                              color: AppColors.textPrimary,
+                                              fontSize:
+                                                  r.f(18).clamp(14.0, 24.0),
+                                              fontWeight: FontWeight.w500,
+                                              height: 1.2),
+                                        ),
+                                        loading: () => const SizedBox(
+                                          height: 24,
+                                          width: 24,
+                                          child: CircularProgressIndicator(
+                                              strokeWidth: 2),
+                                        ),
+                                        error: (_, __) => Text(
+                                          'User',
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: GoogleFonts.lora(
+                                              color: AppColors.textPrimary,
+                                              fontSize:
+                                                  r.f(18).clamp(14.0, 24.0),
+                                              fontWeight: FontWeight.w500,
+                                              height: 1.2),
+                                        ),
+                                      ),
+                                ],
+                              ),
+                            ),
                           ],
                         ),
-                      ],
+                      ),
                     ),
                   ),
-                  GestureDetector(
-                    onTap: () => context.push('/notifications'),
-                    child: Stack(
-                      clipBehavior: Clip.none,
-                      children: [
-                        Icon(Icons.notifications_none_rounded,
-                            size: r.d(28).clamp(22.0, 34.0),
-                            color: Colors.white),
-                        Consumer(
-                          builder: (context, ref, _) {
-                            final unread = ref.watch(unreadCountProvider);
-                            if (unread == 0) return const SizedBox.shrink();
-                            return Positioned(
-                              right: -4,
-                              top: -4,
-                              child: Container(
-                                padding: const EdgeInsets.all(4),
-                                decoration: const BoxDecoration(
-                                  color: Color(0xFFE91E63),
-                                  shape: BoxShape.circle,
-                                ),
-                                constraints: const BoxConstraints(
-                                    minWidth: 18, minHeight: 18),
-                                child: Text(
-                                  unread > 9 ? '9+' : '$unread',
-                                  style: const TextStyle(
-                                    color: Colors.white,
-                                    fontSize: 10,
-                                    fontWeight: FontWeight.bold,
-                                  ),
-                                  textAlign: TextAlign.center,
-                                ),
+                  Semantics(
+                    button: true,
+                    label: 'Notifications',
+                    child: GestureDetector(
+                      onTap: () => context.push('/notifications'),
+                      behavior: HitTestBehavior.opaque,
+                      child: SizedBox(
+                        width: 48,
+                        height: 48,
+                        child: Center(
+                          child: Stack(
+                            clipBehavior: Clip.none,
+                            children: [
+                              Icon(Icons.notifications_none_rounded,
+                                  size: r.d(28).clamp(22.0, 34.0),
+                                  color: Colors.white),
+                              Consumer(
+                                builder: (context, ref, _) {
+                                  final unread = ref.watch(unreadCountProvider);
+                                  if (unread == 0) {
+                                    return const SizedBox.shrink();
+                                  }
+                                  return Positioned(
+                                    right: -4,
+                                    top: -4,
+                                    child: Container(
+                                      padding: const EdgeInsets.all(4),
+                                      decoration: const BoxDecoration(
+                                        color: Color(0xFFE91E63),
+                                        shape: BoxShape.circle,
+                                      ),
+                                      constraints: const BoxConstraints(
+                                          minWidth: 18, minHeight: 18),
+                                      child: Text(
+                                        unread > 9 ? '9+' : '$unread',
+                                        style: const TextStyle(
+                                          color: Colors.white,
+                                          fontSize: 10,
+                                          fontWeight: FontWeight.bold,
+                                        ),
+                                        textAlign: TextAlign.center,
+                                      ),
+                                    ),
+                                  );
+                                },
                               ),
-                            );
-                          },
+                            ],
+                          ),
                         ),
-                      ],
+                      ),
                     ),
                   ),
                 ],

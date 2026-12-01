@@ -114,16 +114,23 @@ class MainActivity : FlutterFragmentActivity() {
             when (call.method) {
                 "enterPipMode" -> {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                        val aspectWidth = call.argument<Int>("aspectWidth") ?: 16
-                        val aspectHeight = call.argument<Int>("aspectHeight") ?: 9
+                        val rawWidth = (call.argument<Int>("aspectWidth") ?: 16).coerceAtLeast(1)
+                        val rawHeight = (call.argument<Int>("aspectHeight") ?: 9).coerceAtLeast(1)
+                        val ratio = rawWidth.toDouble() / rawHeight.toDouble()
+                        // Android requires PiP aspect ratio within [0.418410, 2.390000]
+                        val safeRational = when {
+                            ratio < 0.42 -> Rational(42, 100)
+                            ratio > 2.38 -> Rational(238, 100)
+                            else -> Rational(rawWidth, rawHeight)
+                        }
                         try {
-                            isPlaying = true // Assume playing when entering PiP
+                            isPlaying = call.argument<Boolean>("isPlaying") ?: true
                             val params = PictureInPictureParams.Builder()
-                                .setAspectRatio(Rational(aspectWidth, aspectHeight))
+                                .setAspectRatio(safeRational)
                                 .setActions(buildPipActions())
                                 .build()
-                            enterPictureInPictureMode(params)
-                            result.success(true)
+                            val entered = enterPictureInPictureMode(params)
+                            result.success(entered)
                         } catch (e: Exception) {
                             result.error("PIP_ERROR", "Failed to enter PiP: ${e.message}", null)
                         }

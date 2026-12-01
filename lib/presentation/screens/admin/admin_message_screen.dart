@@ -41,15 +41,20 @@ class _AdminMessageScreenState extends ConsumerState<AdminMessageScreen> {
 
     setState(() => _isSending = true);
 
-    final success = await AdminService.instance.sendNotification(
-      type: 'admin_message',
-      title: title,
-      body: body,
-      imageUrl: imageUrl.isNotEmpty ? imageUrl : null,
-      data: imageUrl.isNotEmpty ? {'image_url': imageUrl} : null,
-    );
-
-    setState(() => _isSending = false);
+    bool success = false;
+    try {
+      success = await AdminService.instance.sendNotification(
+        type: 'admin_message',
+        title: title,
+        body: body,
+        imageUrl: imageUrl.isNotEmpty ? imageUrl : null,
+        data: imageUrl.isNotEmpty ? {'image_url': imageUrl} : null,
+      );
+    } finally {
+      if (mounted) {
+        setState(() => _isSending = false);
+      }
+    }
 
     if (mounted) {
       if (success) {

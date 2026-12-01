@@ -1,3 +1,4 @@
+import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:google_fonts/google_fonts.dart';
@@ -5,6 +6,7 @@ import 'package:cached_network_image/cached_network_image.dart';
 import '../providers/watch_history_provider.dart';
 import '../../core/theme/app_theme.dart';
 import '../../core/utils/responsive.dart';
+import '../../core/utils/toast_utils.dart';
 import '../screens/video_player/video_player_screen.dart';
 import '../providers/detail_provider.dart';
 import '../providers/delete_mode_provider.dart';
@@ -18,109 +20,71 @@ class ContinueWatchingRow extends ConsumerStatefulWidget {
 
 class _ContinueWatchingRowState extends ConsumerState<ContinueWatchingRow> {
   void _resumePlayback(BuildContext context, WatchHistoryItem item) {
-    // Look up seasons data for episode picker in player
-    List<int>? seasons;
-    try {
-      final detailAsync = ref.read(
-        detailProvider(
-          DetailParams(tmdbId: item.tmdbId, mediaType: item.mediaType),
-        ),
-      );
-      final detail = detailAsync.valueOrNull;
-      seasons = detail?.seasonNumbers;
-      final backdrop = detail?.backdropUrl != null && detail!.backdropUrl!.isNotEmpty
-          ? (detail.backdropUrl!.startsWith('/')
-              ? 'https://image.tmdb.org/t/p/w1280${detail.backdropUrl}'
-              : detail.backdropUrl!)
-          : item.posterUrl;
-      final logo = detail?.logoUrl ?? detail?.tmdbLogoUrl;
-      final desc = detail?.overview;
-
-      if (item.mediaType == 'offline') {
-        Navigator.of(context, rootNavigator: true).push(
-          MaterialPageRoute(
-            builder: (_) => VideoPlayerScreen(
-              title: item.title,
-              url: item.playUrl ?? '',
-              originalUrl: item.playUrl,
-              tmdbId: item.tmdbId,
+    if (item.mediaType == 'offline') {
+      final rawUrl = item.playUrl ?? '';
+      final localPath = rawUrl.startsWith('file://')
+          ? Uri.parse(rawUrl).toFilePath()
+          : rawUrl;
+      if (localPath.isEmpty || !File(localPath).existsSync()) {
+        CustomToast.show(
+          context,
+          'Offline video file is no longer on this device',
+          type: ToastType.warning,
+        );
+        ref.read(watchHistoryProvider.notifier).removeItem(
+              item.tmdbId,
               mediaType: item.mediaType,
               season: item.season,
               episode: item.episode,
-              seasons: seasons,
-              startPosition: item.currentTime,
-              posterUrl: item.posterUrl,
-              backdropUrl: backdrop,
-              logoUrl: logo,
-              description: desc,
-              isOffline: true,
-              isDirectLink: true,
-            ),
-          ),
-        );
-      } else {
-        Navigator.of(context, rootNavigator: true).push(
-          MaterialPageRoute(
-            builder: (_) => VideoPlayerScreen(
-              title: item.title,
-              url: '',
-              tmdbId: item.tmdbId,
-              mediaType: item.mediaType,
-              season: item.season,
-              episode: item.episode,
-              seasons: seasons,
-              startPosition: item.currentTime,
-              posterUrl: item.posterUrl,
-              backdropUrl: backdrop,
-              logoUrl: logo,
-              description: desc,
-              isOffline: false,
-              isDirectLink: false,
-            ),
-          ),
-        );
+            );
+        return;
       }
-      return;
+    }
+
+    List<int>? seasons;
+    String? backdrop = item.posterUrl;
+    String? logo;
+    String? desc;
+    try {
+      final detail = ref
+          .read(
+            detailProvider(
+              DetailParams(tmdbId: item.tmdbId, mediaType: item.mediaType),
+            ),
+          )
+          .valueOrNull;
+      seasons = detail?.seasonNumbers;
+      if (detail?.backdropUrl != null && detail!.backdropUrl!.isNotEmpty) {
+        backdrop = detail.backdropUrl!.startsWith('/')
+            ? 'https://image.tmdb.org/t/p/w1280${detail.backdropUrl}'
+            : detail.backdropUrl!;
+      }
+      logo = detail?.logoUrl ?? detail?.tmdbLogoUrl;
+      desc = detail?.overview;
     } catch (_) {}
 
-    if (item.mediaType == 'offline') {
-      Navigator.of(context, rootNavigator: true).push(
-        MaterialPageRoute(
-          builder: (_) => VideoPlayerScreen(
-            title: item.title,
-            url: item.playUrl ?? '',
-            originalUrl: item.playUrl,
-            tmdbId: item.tmdbId,
-            mediaType: item.mediaType,
-            season: item.season,
-            episode: item.episode,
-            seasons: seasons,
-            startPosition: item.currentTime,
-            posterUrl: item.posterUrl,
-            isOffline: true,
-            isDirectLink: true,
-          ),
+    final isOffline = item.mediaType == 'offline';
+    Navigator.of(context, rootNavigator: true).push(
+      MaterialPageRoute(
+        builder: (_) => VideoPlayerScreen(
+          title: item.title,
+          url: isOffline ? (item.playUrl ?? '') : '',
+          originalUrl: isOffline ? item.playUrl : null,
+          tmdbId: item.tmdbId,
+          mediaType: item.mediaType,
+          season: item.season,
+          episode: item.episode,
+          seasons: seasons,
+          startPosition: item.currentTime,
+          posterUrl: item.posterUrl,
+          backdropUrl: backdrop,
+          logoUrl: logo,
+          description: desc,
+          isOffline: isOffline,
+          isDirectLink: isOffline,
         ),
-      );
-    } else {
-      Navigator.of(context, rootNavigator: true).push(
-        MaterialPageRoute(
-          builder: (_) => VideoPlayerScreen(
-            title: item.title,
-            url: '',
-            tmdbId: item.tmdbId,
-            mediaType: item.mediaType,
-            season: item.season,
-            episode: item.episode,
-            seasons: seasons,
-            startPosition: item.currentTime,
-            posterUrl: item.posterUrl,
-            isOffline: false,
-            isDirectLink: false,
-          ),
-        ),
-      );
-    }
+      ),
+    );
   }
 
   @override
@@ -182,6 +146,7 @@ class _ContinueWatchingRowState extends ConsumerState<ContinueWatchingRow> {
                 onDelete: () {
                   ref.read(watchHistoryProvider.notifier).removeItem(
                     item.tmdbId,
+                    mediaType: item.mediaType,
                     season: item.season,
                     episode: item.episode,
                   );

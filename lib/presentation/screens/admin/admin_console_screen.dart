@@ -255,7 +255,7 @@ class _ActionCard extends StatelessWidget {
                 ),
                 const SizedBox(width: 6),
               ],
-              Icon(Icons.chevron_right_rounded, color: AppColors.textMuted, size: 20),
+              const Icon(Icons.chevron_right_rounded, color: AppColors.textMuted, size: 20),
             ],
           ),
         ),

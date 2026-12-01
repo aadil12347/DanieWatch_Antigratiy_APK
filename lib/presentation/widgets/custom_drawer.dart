@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:go_router/go_router.dart';
 import 'package:daniewatch_app/core/theme/app_theme.dart';
+import '../../core/config/env.dart';
 
 class CustomDrawer extends StatelessWidget {
   const CustomDrawer({super.key});
@@ -156,7 +157,7 @@ class CustomDrawer extends StatelessWidget {
                           color: AppColors.textMuted.withValues(alpha: 0.4)),
                       const SizedBox(width: 6),
                       Text(
-                        'DanieWatch v1.0.0',
+                        'DanieWatch v${Env.appVersion}',
                         style: TextStyle(
                           color: AppColors.textMuted.withValues(alpha: 0.4),
                           fontSize: 11,
@@ -203,11 +204,7 @@ class _NavItem extends StatelessWidget {
           onTap: () {
             Navigator.pop(context);
             if (!isSelected) {
-              if (route == '/search' || route == '/downloads') {
-                context.push(route);
-              } else {
-                context.go(route);
-              }
+              context.go(route);
             }
           },
           borderRadius: BorderRadius.circular(12),

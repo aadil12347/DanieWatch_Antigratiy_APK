@@ -1,11 +1,13 @@
 import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite/sqflite.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import '../../data/local/database.dart';
 import '../../data/local/watchlist_backup_manager.dart';
 import '../../domain/models/entry.dart';
+import '../../domain/models/manifest_item.dart';
 import '../../data/clients/tmdb_client.dart';
 import '../../services/extraction/movie_site_scraper_service.dart';
 import 'auth_provider.dart';
@@ -17,18 +19,26 @@ import 'auth_provider.dart';
 /// 2. Permanently synced to the user's cloud account (via Supabase auth user_metadata, 0 DB tables)
 /// 3. Automatically recovered upon login after "Clear Data", app uninstall/reinstall, or switching phones.
 class WatchlistNotifier extends AsyncNotifier<List<WatchlistItem>> {
+  static const String _deletedTombstonesKey = 'daniewatch_deleted_watchlist_keys';
+  static const int _maxCloudMetadataItems = 250;
+
   Timer? _cloudDebounceTimer;
+  bool _isDisposed = false;
 
   @override
   Future<List<WatchlistItem>> build() async {
+    _isDisposed = false;
+    ref.onDispose(() {
+      _isDisposed = true;
+      _cloudDebounceTimer?.cancel();
+    });
+
     // Ensure SQLite database is fully initialized before loading
     await AppDatabase.instance.ensureInitialized();
 
-    // Listen to auth state so when the user logs in, the watchlist auto-recovers from cloud!
+    // Listen to auth state so when the user logs in or out, watchlist refreshes!
     ref.listen(authStateProvider, (prev, next) {
-      final user = next.valueOrNull;
-      if (user != null) {
-        // User logged in: trigger refresh to recover cloud watchlist
+      if (prev?.valueOrNull?.id != next.valueOrNull?.id) {
         Future.microtask(() => ref.invalidateSelf());
       }
     });
@@ -57,7 +67,7 @@ class WatchlistNotifier extends AsyncNotifier<List<WatchlistItem>> {
     List<WatchlistItem> items = await _queryWatchlist(db);
 
     // Check if user is logged in to sync with cloud user_metadata
-    final user = Supabase.instance.client.auth.currentUser;
+    final user = safeSupabaseClient?.auth.currentUser;
     if (user != null) {
       items = await _syncWithCloud(db, user, items);
     } else if (items.isEmpty) {
@@ -77,21 +87,47 @@ class WatchlistNotifier extends AsyncNotifier<List<WatchlistItem>> {
     return items;
   }
 
+  Future<Set<String>> _loadDeletedTombstones() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final list = prefs.getStringList(_deletedTombstonesKey);
+      return list != null ? list.toSet() : <String>{};
+    } catch (_) {
+      return <String>{};
+    }
+  }
+
+  Future<void> _saveDeletedTombstones(Set<String> tombstones) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      // Cap tombstone set at 500 entries
+      final list = tombstones.length > 500
+          ? tombstones.skip(tombstones.length - 500).toList()
+          : tombstones.toList();
+      await prefs.setStringList(_deletedTombstonesKey, list);
+    } catch (_) {}
+  }
+
   /// Automatically fetch and backfill missing release dates for previously saved items
   void _enrichMissingDates(Database db, List<WatchlistItem> items) {
     final missing = items
-        .where((i) => i.releaseDate == null || i.releaseDate!.isEmpty || i.releaseDate == 'N/A')
+        .where((i) =>
+            i.releaseDate == null ||
+            i.releaseDate!.isEmpty ||
+            i.releaseDate == 'N/A')
         .toList();
     if (missing.isEmpty) return;
 
     Future.microtask(() async {
       bool hasUpdates = false;
       for (final item in missing) {
+        if (_isDisposed) return;
         try {
           String? date;
 
           // 1. Check if scraper has cached this item
-          final cached = MovieSiteScraperService.instance.itemMap[item.tmdbId.toString()];
+          final cached =
+              MovieSiteScraperService.instance.itemMap[item.tmdbId.toString()];
           if (cached != null) {
             final yr = cached.displayYear ?? cached.releaseYear;
             if (yr != null && yr > 0) {
@@ -100,14 +136,17 @@ class WatchlistNotifier extends AsyncNotifier<List<WatchlistItem>> {
           }
 
           // 2. Check resolved TMDB ID (if item was mapped to a real TMDB ID)
-          final resolvedId = MovieSiteScraperService.instance.getResolvedTmdbId(item.tmdbId);
-          if ((date == null || date.isEmpty) && resolvedId > 0 && resolvedId < 1000000) {
+          final resolvedId =
+              MovieSiteScraperService.instance.getResolvedTmdbId(item.tmdbId);
+          if ((date == null || date.isEmpty) &&
+              ManifestItem.isRealTmdbId(resolvedId)) {
             try {
               if (item.mediaType == 'tv') {
                 final details = await TmdbClient.instance.getTvDetails(resolvedId);
                 date = details?['first_air_date'] as String?;
               } else {
-                final details = await TmdbClient.instance.getMovieDetails(resolvedId);
+                final details =
+                    await TmdbClient.instance.getMovieDetails(resolvedId);
                 date = details?['release_date'] as String?;
               }
             } catch (_) {}
@@ -117,10 +156,12 @@ class WatchlistNotifier extends AsyncNotifier<List<WatchlistItem>> {
           if (date == null || date.isEmpty) {
             try {
               final pure = MovieSiteScraperService.extractPureTitle(item.title);
-              final searchResults = await TmdbClient.instance.searchMulti(pure.isNotEmpty ? pure : item.title);
+              final searchResults = await TmdbClient.instance
+                  .searchMulti(pure.isNotEmpty ? pure : item.title);
               if (searchResults.isNotEmpty) {
                 final first = searchResults.first;
-                date = (first['release_date'] ?? first['first_air_date'])?.toString();
+                date =
+                    (first['release_date'] ?? first['first_air_date'])?.toString();
               }
             } catch (_) {}
           }
@@ -129,7 +170,8 @@ class WatchlistNotifier extends AsyncNotifier<List<WatchlistItem>> {
           if (date == null || date.isEmpty) {
             try {
               final pure = MovieSiteScraperService.extractPureTitle(item.title);
-              final siteResults = await MovieSiteScraperService.instance.searchBothSites(pure.isNotEmpty ? pure : item.title);
+              final siteResults = await MovieSiteScraperService.instance
+                  .searchBothSites(pure.isNotEmpty ? pure : item.title);
               if (siteResults.isNotEmpty) {
                 final first = siteResults.first;
                 final yr = first.displayYear ?? first.releaseYear;
@@ -148,26 +190,31 @@ class WatchlistNotifier extends AsyncNotifier<List<WatchlistItem>> {
             }
           }
 
+          if (_isDisposed) return;
           if (date != null && date.isNotEmpty) {
-            await db.update(
+            final count = await db.update(
               'watchlist',
               {'release_date': date},
               where: 'tmdb_id = ? AND media_type = ?',
               whereArgs: [item.tmdbId, item.mediaType],
             );
-            hasUpdates = true;
+            if (count > 0) {
+              hasUpdates = true;
+            }
           }
         } catch (e) {
           debugPrint('[Watchlist] Enrich error for ${item.title}: $e');
         }
       }
 
-      if (hasUpdates) {
+      if (hasUpdates && !_isDisposed) {
         final updated = await _queryWatchlist(db);
+        if (_isDisposed) return;
         state = AsyncValue.data(updated);
         _uploadToUserMetadata(updated);
         unawaited(WatchlistBackupManager.instance.saveBackup(updated));
-        debugPrint('[Watchlist] 📅 Enriched missing release dates for ${missing.length} items');
+        debugPrint(
+            '[Watchlist] 📅 Enriched missing release dates for ${missing.length} items');
       }
     });
   }
@@ -176,6 +223,7 @@ class WatchlistNotifier extends AsyncNotifier<List<WatchlistItem>> {
   Future<List<WatchlistItem>> _syncWithCloud(
       Database db, User user, List<WatchlistItem> localItems) async {
     try {
+      final tombstones = await _loadDeletedTombstones();
       final dynamic cloudRaw = user.userMetadata?['watchlist'];
       final List<WatchlistItem> cloudItems = [];
 
@@ -191,10 +239,16 @@ class WatchlistNotifier extends AsyncNotifier<List<WatchlistItem>> {
 
       // Merge cloud items and local items (keyed by tmdbId + mediaType)
       final Map<String, WatchlistItem> mergedMap = {};
+      bool skippedTombstonedCloudItem = false;
 
-      // 1. Add cloud items
+      // 1. Add cloud items unless explicitly deleted locally (tombstoned)
       for (final item in cloudItems) {
-        mergedMap['${item.tmdbId}_${item.mediaType}'] = item;
+        final key = '${item.tmdbId}_${item.mediaType}';
+        if (tombstones.contains(key)) {
+          skippedTombstonedCloudItem = true;
+          continue;
+        }
+        mergedMap[key] = item;
       }
 
       // 2. Add local items (local takes priority if present)
@@ -208,12 +262,11 @@ class WatchlistNotifier extends AsyncNotifier<List<WatchlistItem>> {
       }
 
       final mergedList = mergedMap.values.toList()
-        ..sort((a, b) =>
-            (b.addedAt ?? DateTime(2000)).compareTo(a.addedAt ?? DateTime(2000)));
+        ..sort((a, b) => (b.addedAt ?? DateTime(2000))
+            .compareTo(a.addedAt ?? DateTime(2000)));
 
-      // If cloud had items that were missing in local SQLite (e.g. after Clear Data or reinstall),
-      // populate local SQLite sandbox immediately
-      if (cloudItems.isNotEmpty || hasNewLocalItems) {
+      // If cloud had non-tombstoned items that were missing in local SQLite, populate SQLite
+      if (mergedList.length > localItems.length) {
         await db.transaction((txn) async {
           for (final item in mergedList) {
             await txn.insert(
@@ -234,13 +287,16 @@ class WatchlistNotifier extends AsyncNotifier<List<WatchlistItem>> {
         });
       }
 
-      // If local had items not yet in cloud, sync up to user_metadata
-      if (hasNewLocalItems || (cloudItems.length != mergedList.length)) {
+      // Sync cleaned/merged list up to user_metadata when needed
+      if (hasNewLocalItems ||
+          skippedTombstonedCloudItem ||
+          (cloudItems.length != mergedList.length)) {
         _uploadToUserMetadata(mergedList);
       }
 
       unawaited(WatchlistBackupManager.instance.saveBackup(mergedList));
-      debugPrint('[Watchlist] ✅ Cloud sync complete: ${mergedList.length} items (Cloud had ${cloudItems.length}, Local had ${localItems.length})');
+      debugPrint(
+          '[Watchlist] ✅ Cloud sync complete: ${mergedList.length} items (Cloud had ${cloudItems.length}, Local had ${localItems.length})');
       return mergedList;
     } catch (e) {
       debugPrint('[Watchlist] ⚠️ Cloud sync warning: $e');
@@ -252,16 +308,19 @@ class WatchlistNotifier extends AsyncNotifier<List<WatchlistItem>> {
   void _uploadToUserMetadata(List<WatchlistItem> items) {
     _cloudDebounceTimer?.cancel();
     _cloudDebounceTimer = Timer(const Duration(milliseconds: 1000), () async {
-      final user = Supabase.instance.client.auth.currentUser;
+      if (_isDisposed) return;
+      final user = safeSupabaseClient?.auth.currentUser;
       if (user == null) return;
 
       try {
-        final compactList = items.map((i) => i.toCompactJson()).toList();
-        await Supabase.instance.client.auth.updateUser(
+        // Cap JWT metadata size so HTTP Authorization header limits are never exceeded
+        final capped = items.take(_maxCloudMetadataItems);
+        final compactList = capped.map((i) => i.toCompactJson()).toList();
+        await safeSupabaseClient!.auth.updateUser(
           UserAttributes(data: {'watchlist': compactList}),
         );
         debugPrint(
-            '[Watchlist] ☁️ Backed up ${items.length} titles to Supabase user_metadata (0 DB load)');
+            '[Watchlist] ☁️ Backed up ${compactList.length} titles to Supabase user_metadata (0 DB load)');
       } catch (e) {
         debugPrint('[Watchlist] ⚠️ Failed to update user_metadata: $e');
       }
@@ -277,6 +336,9 @@ class WatchlistNotifier extends AsyncNotifier<List<WatchlistItem>> {
     double voteAverage = 0.0,
   }) async {
     final db = await AppDatabase.instance.database;
+    final key = '${tmdbId}_$mediaType';
+    final tombstones = await _loadDeletedTombstones();
+
     final existing = await db.query(
       'watchlist',
       where: 'tmdb_id = ? AND media_type = ?',
@@ -284,19 +346,30 @@ class WatchlistNotifier extends AsyncNotifier<List<WatchlistItem>> {
     );
 
     if (existing.isNotEmpty) {
-      await db.delete('watchlist',
-          where: 'tmdb_id = ? AND media_type = ?',
-          whereArgs: [tmdbId, mediaType]);
+      await db.delete(
+        'watchlist',
+        where: 'tmdb_id = ? AND media_type = ?',
+        whereArgs: [tmdbId, mediaType],
+      );
+      tombstones.add(key);
+      await _saveDeletedTombstones(tombstones);
     } else {
-      await db.insert('watchlist', {
-        'tmdb_id': tmdbId,
-        'media_type': mediaType,
-        'title': title,
-        'poster_path': posterPath,
-        'release_date': releaseDate,
-        'vote_average': voteAverage,
-        'added_at': DateTime.now().millisecondsSinceEpoch,
-      });
+      await db.insert(
+        'watchlist',
+        {
+          'tmdb_id': tmdbId,
+          'media_type': mediaType,
+          'title': title,
+          'poster_path': posterPath,
+          'release_date': releaseDate,
+          'vote_average': voteAverage,
+          'added_at': DateTime.now().millisecondsSinceEpoch,
+        },
+        conflictAlgorithm: ConflictAlgorithm.replace,
+      );
+      if (tombstones.remove(key)) {
+        await _saveDeletedTombstones(tombstones);
+      }
     }
 
     final updatedItems = await _queryWatchlist(db);
@@ -329,74 +402,3 @@ class WatchlistNotifier extends AsyncNotifier<List<WatchlistItem>> {
 final watchlistProvider =
     AsyncNotifierProvider<WatchlistNotifier, List<WatchlistItem>>(
         () => WatchlistNotifier());
-
-/// Continue watching provider
-class ContinueWatchingNotifier
-    extends AsyncNotifier<List<ContinueWatchingItem>> {
-  @override
-  Future<List<ContinueWatchingItem>> build() async {
-    await AppDatabase.instance.ensureInitialized();
-    return _load();
-  }
-
-  Future<List<ContinueWatchingItem>> _load() async {
-    final db = await AppDatabase.instance.database;
-    final rows =
-        await db.query('continue_watching', orderBy: 'updated_at DESC');
-    return rows
-        .map((r) => ContinueWatchingItem(
-              tmdbId: r['tmdb_id'] as int,
-              mediaType: r['media_type'] as String,
-              title: r['title'] as String,
-              posterPath: r['poster_path'] as String?,
-              season: r['season'] as int?,
-              episode: r['episode'] as int?,
-              progressSeconds: r['progress_seconds'] as int? ?? 0,
-              totalSeconds: r['total_seconds'] as int? ?? 0,
-              updatedAt:
-                  DateTime.fromMillisecondsSinceEpoch(r['updated_at'] as int),
-            ))
-        .toList();
-  }
-
-  Future<void> updateProgress({
-    required int tmdbId,
-    required String mediaType,
-    required String title,
-    String? posterPath,
-    int? season,
-    int? episode,
-    required int progressSeconds,
-    required int totalSeconds,
-  }) async {
-    final db = await AppDatabase.instance.database;
-    await db.insert(
-      'continue_watching',
-      {
-        'tmdb_id': tmdbId,
-        'media_type': mediaType,
-        'title': title,
-        'poster_path': posterPath,
-        'season': season,
-        'episode': episode,
-        'progress_seconds': progressSeconds,
-        'total_seconds': totalSeconds,
-        'updated_at': DateTime.now().millisecondsSinceEpoch,
-      },
-      conflictAlgorithm: ConflictAlgorithm.replace,
-    );
-    state = AsyncValue.data(await _load());
-  }
-
-  Future<void> remove(int tmdbId, String mediaType) async {
-    final db = await AppDatabase.instance.database;
-    await db.delete('continue_watching',
-        where: 'tmdb_id = ? AND media_type = ?',
-        whereArgs: [tmdbId, mediaType]);
-    state = AsyncValue.data(await _load());
-  }
-}
-
-final continueWatchingProvider =
-    AsyncNotifierProvider<ContinueWatchingNotifier, List<ContinueWatchingItem>>(
-        () => ContinueWatchingNotifier());

@@ -30,7 +30,8 @@ class UserAvatar extends ConsumerWidget {
       const Color(0xFFFF9800), // Orange
       const Color(0xFFFF5722), // Deep Orange
     ];
-    final index = username.codeUnits.reduce((a, b) => a + b) % colors.length;
+    final safeName = username.isEmpty ? 'U' : username;
+    final index = safeName.codeUnits.reduce((a, b) => a + b) % colors.length;
     return colors[index];
   }
 
@@ -111,10 +112,9 @@ class UserAvatar extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final profile = ref.watch(profileProvider).valueOrNull;
-    final username = profile?.username ?? 'U';
+    final rawName = profile?.username.trim() ?? '';
+    final username = rawName.isEmpty ? 'U' : rawName;
     final avatarUrl = profile?.avatarUrl;
-
-    final baseColor = _getVibrantColor(username);
 
     Widget avatarContent;
     if (avatarUrl != null && avatarUrl.isNotEmpty) {
@@ -182,11 +182,12 @@ class UserAvatar extends ConsumerWidget {
   }
 
   Widget _buildLetterFallback(String username) {
+    final safeName = username.isEmpty ? 'U' : username;
     return Container(
-      color: _getVibrantColor(username),
+      color: _getVibrantColor(safeName),
       alignment: Alignment.center,
       child: Text(
-        username.substring(0, 1).toUpperCase(),
+        safeName.substring(0, 1).toUpperCase(),
         style: TextStyle(
           color: Colors.white,
           fontSize: size * 0.45,

@@ -1,4 +1,3 @@
-import 'dart:ui';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
@@ -32,6 +31,8 @@ class _SearchScreenState extends ConsumerState<SearchScreen>
   final TextEditingController _searchController = TextEditingController();
   final FocusNode _searchFocus = FocusNode();
   final ScrollController _outerScrollController = ScrollController();
+  late final ScrollControllerManager _scrollManager;
+  late final StateController<bool> _searchFocusNotifier;
 
   late TabController _tabController;
 
@@ -47,6 +48,8 @@ class _SearchScreenState extends ConsumerState<SearchScreen>
   @override
   void initState() {
     super.initState();
+    _scrollManager = ref.read(scrollProvider);
+    _searchFocusNotifier = ref.read(searchFocusProvider.notifier);
 
     _loadRecentSearches();
 
@@ -68,7 +71,8 @@ class _SearchScreenState extends ConsumerState<SearchScreen>
 
     // Register outer scroll controller for scroll-to-top (Explore = bottom nav index 1)
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      ref.read(scrollProvider).register(1, _outerScrollController);
+      if (!mounted) return;
+      _scrollManager.register(1, _outerScrollController);
       // Handle initial sync from external navigation (e.g. Home "See All")
       _syncTabToFiltersOnce();
     });
@@ -184,7 +188,7 @@ class _SearchScreenState extends ConsumerState<SearchScreen>
   void _onFocusChange() {
     if (mounted) {
       setState(() {});
-      ref.read(searchFocusProvider.notifier).state = _searchFocus.hasFocus;
+      _searchFocusNotifier.state = _searchFocus.hasFocus;
     }
   }
 
@@ -194,9 +198,8 @@ class _SearchScreenState extends ConsumerState<SearchScreen>
     _tabController.dispose();
     _searchController.dispose();
     _searchFocus.removeListener(_onFocusChange);
-    ref.read(searchFocusProvider.notifier).state = false;
     _searchFocus.dispose();
-    ref.read(scrollProvider).unregister(1);
+    _scrollManager.unregister(1, _outerScrollController);
     _outerScrollController.dispose();
     super.dispose();
   }
@@ -424,8 +427,8 @@ class _SearchScreenState extends ConsumerState<SearchScreen>
                             SliverToBoxAdapter(
                               child: _buildDedicatedSearchBar(r),
                             ),
-                          // Filter chips — on category tabs (hidden on dedicated Search tab)
-                          if (!isSearchTab)
+                          // Filter chips — visible on category tabs AND when an active search query is entered
+                          if (!isSearchTab || _searchController.text.trim().isNotEmpty)
                             const SliverToBoxAdapter(
                               child: CategoryFilterChips(),
                             ),
@@ -528,12 +531,9 @@ class _CategoryPage extends ConsumerStatefulWidget {
   ConsumerState<_CategoryPage> createState() => _CategoryPageState();
 }
 
-class _CategoryPageState extends ConsumerState<_CategoryPage>
-    with AutomaticKeepAliveClientMixin {
+class _CategoryPageState extends ConsumerState<_CategoryPage> {
   late final ScrollController _scrollController;
-
-  @override
-  bool get wantKeepAlive => true;
+  late final ScrollControllerManager _scrollManager;
 
   /// The catalog slug for this category tab.
   String get _slug => categoryLabelToSlug(widget.categoryLabel);
@@ -542,11 +542,12 @@ class _CategoryPageState extends ConsumerState<_CategoryPage>
   void initState() {
     super.initState();
     _scrollController = ScrollController();
-    // Trigger lazy load only when this content tab is first built (visited).
-    // Dedicated Search tab uses search bar & landing, not category pagination.
+    _scrollManager = ref.read(scrollProvider);
+    // Trigger lazy load only when this content tab is built (visited).
     if (widget.categoryLabel != 'Search') {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) {
+          _scrollManager.register(1, _scrollController);
           ref.read(paginatedCategoryProvider(_slug).notifier).ensureInitialized();
         }
       });
@@ -555,6 +556,7 @@ class _CategoryPageState extends ConsumerState<_CategoryPage>
 
   @override
   void dispose() {
+    _scrollManager.unregister(1, _scrollController);
     _scrollController.dispose();
     super.dispose();
   }
@@ -585,8 +587,6 @@ class _CategoryPageState extends ConsumerState<_CategoryPage>
 
   @override
   Widget build(BuildContext context) {
-    super.build(context); // Required by AutomaticKeepAliveClientMixin
-
     // ── Dedicated Search Tab Landing & Results ──
     if (widget.categoryLabel == 'Search') {
       final searchState = ref.watch(searchProvider('explore'));
@@ -961,7 +961,7 @@ class _CategoryPageState extends ConsumerState<_CategoryPage>
         delegate: SliverChildBuilderDelegate(
           (context, idx) {
             return MovieCard(
-              key: ValueKey('result_${items[idx].id}_$idx'),
+              key: ValueKey('result_${items[idx].mediaType}_${items[idx].id}'),
               item: items[idx],
               onTap: () {
                 widget.onSaveRecentSearch(widget.searchController.text);

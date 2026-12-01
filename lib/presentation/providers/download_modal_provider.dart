@@ -59,6 +59,7 @@ class DownloadModalState {
     Map<String, String>? resolutionUrls,
     Map<String, String>? resolutionSizes,
     String? extractingResolution,
+    bool clearExtractingResolution = false,
     void Function(String resolution)? onSelectResolution,
     void Function(DownloadSelection)? onSelected,
     void Function()? onCancel,
@@ -78,7 +79,9 @@ class DownloadModalState {
       availableResolutions: availableResolutions ?? this.availableResolutions,
       resolutionUrls: resolutionUrls ?? this.resolutionUrls,
       resolutionSizes: resolutionSizes ?? this.resolutionSizes,
-      extractingResolution: extractingResolution ?? this.extractingResolution,
+      extractingResolution: clearExtractingResolution
+          ? null
+          : (extractingResolution ?? this.extractingResolution),
       onSelectResolution: onSelectResolution ?? this.onSelectResolution,
       onSelected: onSelected ?? this.onSelected,
       onCancel: onCancel ?? this.onCancel,

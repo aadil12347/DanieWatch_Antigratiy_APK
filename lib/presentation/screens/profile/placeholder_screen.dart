@@ -32,7 +32,7 @@ class PlaceholderScreen extends StatelessWidget {
                   color: AppColors.primary.withValues(alpha: 0.1),
                   shape: BoxShape.circle,
                 ),
-                child: Icon(
+                child: const Icon(
                   Icons.construction_rounded,
                   size: 60,
                   color: AppColors.primary,

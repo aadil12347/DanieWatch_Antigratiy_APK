@@ -64,6 +64,7 @@ class PipController {
   Future<bool> enterPipMode({
     int aspectWidth = 16,
     int aspectHeight = 9,
+    bool isPlaying = true,
   }) async {
     if (_isInPipMode) {
       debugPrint('[PIP] Already in PiP mode');
@@ -71,7 +72,6 @@ class PipController {
     }
 
     // Immediately update state so Flutter UI hides controls before native PiP window appears.
-    // This prevents the brief flash of controls on top of the video during the transition.
     _isInPipMode = true;
     onPipModeChanged?.call(true);
     debugPrint('[PIP] Entering PiP mode (state updated optimistically)');
@@ -80,9 +80,15 @@ class PipController {
       final result = await _channel.invokeMethod<bool>('enterPipMode', {
         'aspectWidth': aspectWidth,
         'aspectHeight': aspectHeight,
+        'isPlaying': isPlaying,
       });
-      debugPrint('[PIP] enterPipMode result: $result');
-      return result ?? false;
+      final entered = result ?? false;
+      debugPrint('[PIP] enterPipMode result: $entered');
+      if (!entered) {
+        _isInPipMode = false;
+        onPipModeChanged?.call(false);
+      }
+      return entered;
     } on PlatformException catch (e) {
       debugPrint('[PIP] Failed to enter PiP: ${e.message}');
       // Rollback on failure

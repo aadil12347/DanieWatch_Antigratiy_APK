@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:go_router/go_router.dart';
@@ -554,12 +553,12 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
     if (confirm == true) {
       if (!mounted) return;
 
-      // Start Logout Process with Cinematic Overlay
+      // Show lightweight sign-out overlay while session cleanup completes
       showGeneralDialog(
         context: context,
         barrierDismissible: false,
         barrierColor: Colors.black,
-        transitionDuration: const Duration(milliseconds: 1500),
+        transitionDuration: const Duration(milliseconds: 250),
         pageBuilder: (context, anim1, anim2) {
           return PopScope(
             canPop: false,
@@ -594,14 +593,7 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
         },
       );
 
-      // Give time for animation to start
-      await Future.delayed(const Duration(milliseconds: 1000));
-
-      // NUCLEAR RESET
       await ref.read(profileProvider.notifier).signOut();
-
-      // Final Delay for cinematic effect
-      await Future.delayed(const Duration(milliseconds: 2000));
 
       // Restart the app from scratch using RestartWidget (will show the splash screen)
       if (context.mounted) {

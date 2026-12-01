@@ -273,7 +273,7 @@ class VideoPlayerController extends ValueNotifier<VideoPlayerValue> {
         final PlatformException e = object;
         value = value.copyWith(errorDescription: e.message);
       } else {
-        value.copyWith(errorDescription: object.toString());
+        value = value.copyWith(errorDescription: object.toString());
       }
       _timer?.cancel();
       if (!_initializingCompleter.isCompleted) {
@@ -538,10 +538,12 @@ class VideoPlayerController extends ValueNotifier<VideoPlayerValue> {
     }
 
     Duration? positionToSeek = position;
-    if (position! > value.duration!) {
-      positionToSeek = value.duration;
-    } else if (position < Duration.zero) {
-      positionToSeek = Duration.zero;
+    if (position != null) {
+      if (value.duration != null && position > value.duration!) {
+        positionToSeek = value.duration;
+      } else if (position < Duration.zero) {
+        positionToSeek = Duration.zero;
+      }
     }
     _seekPosition = positionToSeek;
 

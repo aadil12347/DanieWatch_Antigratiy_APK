@@ -82,11 +82,13 @@ class SeriesVcloudRepository {
   static final SeriesVcloudRepository instance = SeriesVcloudRepository._internal();
   SeriesVcloudRepository._internal();
 
+  static const int _maxCachedSeries = 30;
+
   /// Cache: postUrl/tmdbId -> Map<int seasonNumber, Map<int episodeNumber, SeriesVcloudEpisode>>
   final Map<String, Map<int, Map<int, SeriesVcloudEpisode>>> _seriesCache = {};
 
-  /// Tracks ongoing background crawling tasks to prevent duplicate network calls
-  final Set<String> _crawlingPosts = {};
+  /// Tracks ongoing background crawling futures so concurrent callers await the in-flight crawl
+  final Map<String, Future<void>> _crawlingFutures = {};
 
   /// Stream controller to notify UI when new seasons or qualities finish crawling
   final StreamController<String> _updatesController = StreamController<String>.broadcast();
@@ -143,6 +145,10 @@ class SeriesVcloudRepository {
     String? thumbnailUrl,
   }) {
     final q = quality.toLowerCase().trim();
+    if (!_seriesCache.containsKey(postKey) &&
+        _seriesCache.length >= _maxCachedSeries) {
+      _seriesCache.remove(_seriesCache.keys.first);
+    }
     final seasons = _seriesCache.putIfAbsent(postKey, () => {});
     final episodes = seasons.putIfAbsent(seasonNumber, () => {});
 
@@ -193,14 +199,27 @@ class SeriesVcloudRepository {
     required String postUrl,
     int? prioritySeason,
     String? posterUrl,
-  }) async {
-    if (postUrl.isEmpty) return;
-    if (_crawlingPosts.contains(postUrl)) {
-      debugPrint('[SeriesVcloudRepository] Already crawling $postUrl');
-      return;
+  }) {
+    if (postUrl.isEmpty) return Future.value();
+    final existing = _crawlingFutures[postUrl];
+    if (existing != null) {
+      debugPrint('[SeriesVcloudRepository] Joining in-flight crawl for $postUrl');
+      return existing;
     }
-    _crawlingPosts.add(postUrl);
+    final future = _doCrawlAllSeasonsVcloud(
+      postUrl: postUrl,
+      prioritySeason: prioritySeason,
+      posterUrl: posterUrl,
+    ).whenComplete(() => _crawlingFutures.remove(postUrl));
+    _crawlingFutures[postUrl] = future;
+    return future;
+  }
 
+  Future<void> _doCrawlAllSeasonsVcloud({
+    required String postUrl,
+    int? prioritySeason,
+    String? posterUrl,
+  }) async {
     try {
       debugPrint('[SeriesVcloudRepository] Starting universal V-Cloud extraction for $postUrl');
       final extractor = SitePostExtractor.instance;
@@ -285,8 +304,6 @@ class SeriesVcloudRepository {
       }
     } catch (e) {
       debugPrint('[SeriesVcloudRepository] Error in crawlAllSeasonsVcloud: $e');
-    } finally {
-      _crawlingPosts.remove(postUrl);
     }
   }
 

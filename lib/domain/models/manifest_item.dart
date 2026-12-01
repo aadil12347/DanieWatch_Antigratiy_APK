@@ -105,15 +105,22 @@ class ManifestItem {
 
     // Remove curly and square brackets: {S01E04 Added}, [Hindi DD5.1], [400MB], etc.
     t = t.replaceAll(RegExp(r'\s*[\{\[].*?[\}\]]'), ' ');
-    // Remove season or episode in parentheses: (Season 1 - 6), (Season 2), (Episode 1 - 5 Added), (S01), (S1-S2)
-    t = t.replaceAll(RegExp(r'\s*\((?:Season|\d{4}|S\d+|Episode).*?\)', caseSensitive: false), ' ');
+    // Remove season, episode, year, or language/audio tags in parentheses BEFORE colon/dash stripping
+    // so "(Hindi-Tamil)" isn't sliced in half at "-Tamil)".
+    t = t.replaceAll(
+      RegExp(
+        r'\s*\((?:Season|\d{4}|S\d+|Episode|Hindi|English|Dual|Multi|Tamil|Telugu|Malayalam|Kannada|Punjabi|Bengali|Korean|Japanese|Chinese|ORG).*?\)',
+        caseSensitive: false,
+      ),
+      ' ',
+    );
     // Remove standalone season tags: "- Season 5"
     t = t.replaceAll(RegExp(r'\s*[-–]\s*Season\s*\d+', caseSensitive: false), ' ');
     // Remove isolated year in parentheses: (2026)
     t = t.replaceAll(RegExp(r'\s*\(\d{4}\)'), ' ');
     // Remove trailing specs starting with colon or dash: ": English with Substitle", "- Episode 1 - 5 Added"
     t = t.replaceAll(
-      RegExp(r'\s*[:\-–]\s*(?:English|Hindi|Dual|Multi|Tamil|Telugu|Punjabi|Season|Substitle|Subtitle|Episode).*$', caseSensitive: false),
+      RegExp(r'\s*[:\-–]\s*(?:English|Hindi|Dual|Multi|Tamil|Telugu|Punjabi|Season|Substitle|Subtitle|Episode)\b.*$', caseSensitive: false),
       '',
     );
     // Remove common release words and quality tags
@@ -419,6 +426,23 @@ class ManifestItem {
     return '';
   }
 
+  /// Synthetic scraper IDs live at >= 100,000,000 so they never collide with
+  /// real 7-digit TMDB IDs (e.g. 2024–2026 titles in the 1,000,000–2,000,000+ range).
+  static const int syntheticIdThreshold = 100000000;
+
+  static bool isRealTmdbId(int id) => id > 0 && id < syntheticIdThreshold;
+
+  /// Deterministic FNV-1a 32-bit hash mapped into [100_000_000, 999_999_999].
+  /// Unlike Dart's `String.hashCode`, this is identical across isolates and restarts.
+  static int syntheticIdFromKey(String key) {
+    int hash = 0x811c9dc5;
+    for (int i = 0; i < key.length; i++) {
+      hash ^= key.codeUnitAt(i);
+      hash = (hash * 0x01000193) & 0xFFFFFFFF;
+    }
+    return syntheticIdThreshold + ((hash & 0x7FFFFFFF) % 900000000);
+  }
+
   factory ManifestItem.fromArray(List<dynamic> arr) {
     final rawId = arr.isNotEmpty ? arr[0] : null;
     int id;
@@ -426,7 +450,7 @@ class ManifestItem {
       id = rawId;
     } else if (rawId != null) {
       final parsed = int.tryParse(rawId.toString());
-      id = parsed ?? (rawId.toString().hashCode & 0x7FFFFFFF);
+      id = parsed ?? syntheticIdFromKey(rawId.toString());
     } else {
       id = 0;
     }
@@ -481,13 +505,13 @@ class ManifestItem {
 
   factory ManifestItem.fromJson(Map<String, dynamic> json) {
     // Convert string IDs (ULIDs like "0HHVROFDOD9M80V12IHZQ345F2") to stable positive ints
-    final rawId = json['id'];
+    final rawId = json['id'] ?? json['tmdb_id'];
     int id;
     if (rawId is int) {
       id = rawId;
     } else if (rawId != null) {
       final parsed = int.tryParse(rawId.toString());
-      id = parsed ?? (rawId.toString().hashCode & 0x7FFFFFFF);
+      id = parsed ?? syntheticIdFromKey(rawId.toString());
     } else {
       id = 0;
     }

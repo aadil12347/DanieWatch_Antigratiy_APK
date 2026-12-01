@@ -6,6 +6,7 @@
 /// 2. Extracts the iframe embed URL for the correct movie/episode
 /// 3. Runs it through VideoExtractorService (headless WebView) to get a playable m3u8/mp4
 /// 4. Returns ExtractorLink results
+library;
 
 import 'dart:convert';
 import 'package:flutter/foundation.dart';

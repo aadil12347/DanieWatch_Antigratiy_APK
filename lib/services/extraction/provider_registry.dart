@@ -4,6 +4,7 @@
 /// concurrently and streams results via callbacks.
 ///
 /// Ported from CSX's CineStreamExtractors.kt provider registry pattern.
+library;
 
 import 'dart:async';
 import 'package:flutter/foundation.dart';
@@ -551,47 +552,48 @@ class ProviderRegistry {
 
       List<ExtractorLink> links;
       if (mediaType == 'movie') {
-        links = await provider.extractMovie(
-          tmdbId: tmdbId,
-          imdbId: imdbId,
-          title: title,
-          year: year,
-        );
+        links = await provider
+            .extractMovie(
+              tmdbId: tmdbId,
+              imdbId: imdbId,
+              title: title,
+              year: year,
+            )
+            .timeout(const Duration(seconds: 25));
       } else {
-        links = await provider.extractEpisode(
-          tmdbId: tmdbId,
-          imdbId: imdbId,
-          title: title,
-          year: year,
-          season: season ?? 1,
-          episode: episode ?? 1,
-        );
+        links = await provider
+            .extractEpisode(
+              tmdbId: tmdbId,
+              imdbId: imdbId,
+              title: title,
+              year: year,
+              season: season ?? 1,
+              episode: episode ?? 1,
+            )
+            .timeout(const Duration(seconds: 25));
       }
 
-      // Process any VCloud/HubCloud/GDFlix URLs found by scrapers
-      final resolvedLinks = <ExtractorLink>[];
-      for (final link in links) {
+      // Process any GDFlix/Driveleech URLs concurrently rather than sequentially
+      final batches = await Future.wait(links.map((link) async {
         final url = link.url.toLowerCase();
         if (url.contains('gdflix') || url.contains('gdlink')) {
-          // Resolve through GDFlix extractor
           try {
-            final gdflixLinks = await GDFlixExtractor.extract(link.url);
-            resolvedLinks.addAll(gdflixLinks);
-          } catch (e) {
-            resolvedLinks.add(link);
+            return await GDFlixExtractor.extract(link.url)
+                .timeout(const Duration(seconds: 20));
+          } catch (_) {
+            return <ExtractorLink>[link];
           }
         } else if (url.contains('driveleech') || url.contains('driveseed')) {
-          // Resolve through Driveleech extractor
           try {
-            final dlLinks = await DriveleechExtractor.extract(link.url);
-            resolvedLinks.addAll(dlLinks);
-          } catch (e) {
-            resolvedLinks.add(link);
+            return await DriveleechExtractor.extract(link.url)
+                .timeout(const Duration(seconds: 20));
+          } catch (_) {
+            return <ExtractorLink>[link];
           }
-        } else {
-          resolvedLinks.add(link);
         }
-      }
+        return <ExtractorLink>[link];
+      }));
+      final resolvedLinks = batches.expand((b) => b).toList();
 
       for (final link in resolvedLinks) {
         onLinkFound(link);

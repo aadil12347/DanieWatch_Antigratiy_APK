@@ -4,8 +4,11 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../../domain/models/support_ticket.dart';
 import '../../domain/models/support_message.dart';
+import '../../main.dart' show supabaseReady;
+import 'auth_provider.dart';
+import 'admin_provider.dart';
 
-final _supabase = Supabase.instance.client;
+SupabaseClient get _supabase => Supabase.instance.client;
 
 // ─── Support Service (mutations) ──────────────────────────────────────────
 
@@ -66,9 +69,6 @@ class SupportService {
           }
         } catch (_) {}
 
-        final preview = description.length > 80
-            ? '${description.substring(0, 80)}...'
-            : description;
         await _supabase.functions.invoke(
           'send-push-notification',
           body: {
@@ -256,13 +256,15 @@ class SupportService {
   /// Bulk update status for multiple tickets
   Future<bool> bulkUpdateStatus(List<String> ticketIds, String newStatus) async {
     try {
-      final user = _supabase.auth.currentUser;
-      if (user == null) return false;
+      final user = safeSupabaseClient?.auth.currentUser;
+      if (user == null || ticketIds.isEmpty) return false;
 
+      var allOk = true;
       for (final ticketId in ticketIds) {
-        await updateTicketStatus(ticketId, newStatus);
+        final ok = await updateTicketStatus(ticketId, newStatus);
+        if (!ok) allOk = false;
       }
-      return true;
+      return allOk;
     } catch (e) {
       debugPrint('Error bulk updating: $e');
       return false;
@@ -272,10 +274,13 @@ class SupportService {
   /// Bulk reply to multiple tickets
   Future<bool> bulkReply(List<String> ticketIds, String message) async {
     try {
+      if (ticketIds.isEmpty) return false;
+      var allOk = true;
       for (final ticketId in ticketIds) {
-        await sendMessage(ticketId: ticketId, body: message, isAdmin: true);
+        final ok = await sendMessage(ticketId: ticketId, body: message, isAdmin: true);
+        if (!ok) allOk = false;
       }
-      return true;
+      return allOk;
     } catch (e) {
       debugPrint('Error bulk replying: $e');
       return false;
@@ -324,6 +329,7 @@ class SupportService {
   String _statusLabel(String status) {
     switch (status) {
       case 'new': return 'New';
+      case 'open': return 'Open';
       case 'pending': return 'Pending';
       case 'completed': return 'Completed';
       case 'rejected': return 'Rejected';
@@ -332,18 +338,21 @@ class SupportService {
   }
 
   /// Delete tickets from the database permanently
-  Future<void> deleteTickets(List<String> ticketIds) async {
+  Future<bool> deleteTickets(List<String> ticketIds) async {
+    if (ticketIds.isEmpty) return true;
     try {
-      // Delete messages first (foreign key constraint)
-      for (final id in ticketIds) {
-        await _supabase.from('support_messages').delete().eq('ticket_id', id);
-      }
-      // Delete the tickets themselves
-      for (final id in ticketIds) {
-        await _supabase.from('support_tickets').delete().eq('id', id);
-      }
+      await _supabase
+          .from('support_messages')
+          .delete()
+          .inFilter('ticket_id', ticketIds);
+      await _supabase
+          .from('support_tickets')
+          .delete()
+          .inFilter('id', ticketIds);
+      return true;
     } catch (e) {
       debugPrint('Error deleting tickets: $e');
+      return false;
     }
   }
 
@@ -384,12 +393,22 @@ Future<void> loadHiddenTicketIds(WidgetRef ref, {required bool isAdmin}) async {
 }
 
 /// Stream of current user's tickets (real-time) with hidden filter
-final userTicketsProvider = StreamProvider<List<SupportTicket>>((ref) {
-  final user = _supabase.auth.currentUser;
-  if (user == null) return Stream.value([]);
+final userTicketsProvider = StreamProvider<List<SupportTicket>>((ref) async* {
+  final authUser = ref.watch(authStateProvider).valueOrNull;
+  await supabaseReady.future;
+  final user = authUser ?? safeSupabaseClient?.auth.currentUser;
+  if (user == null) {
+    yield [];
+    return;
+  }
   final hiddenIds = ref.watch(hiddenUserTicketIdsProvider);
+  final client = safeSupabaseClient;
+  if (client == null) {
+    yield [];
+    return;
+  }
 
-  return _supabase
+  yield* client
       .from('support_tickets')
       .stream(primaryKey: ['id'])
       .eq('user_id', user.id)
@@ -401,45 +420,71 @@ final userTicketsProvider = StreamProvider<List<SupportTicket>>((ref) {
 });
 
 /// Stream of ALL tickets for admin (real-time) — with profile join and hidden filter
-final allTicketsProvider = StreamProvider<List<SupportTicket>>((ref) {
+final allTicketsProvider = StreamProvider<List<SupportTicket>>((ref) async* {
+  final isAdmin = await ref.watch(isAdminProvider.future);
+  if (!isAdmin) {
+    yield [];
+    return;
+  }
   final hiddenIds = ref.watch(hiddenAdminTicketIdsProvider);
-  return _supabase
+  await supabaseReady.future;
+  final client = safeSupabaseClient;
+  if (client == null) {
+    yield [];
+    return;
+  }
+
+  yield* client
       .from('support_tickets')
       .stream(primaryKey: ['id'])
       .order('last_message_at', ascending: false)
       .asyncMap((tickets) async {
-        final userIds = tickets.map((t) => t['user_id'] as String).toSet().toList();
+        final userIds = tickets
+            .map((t) => t['user_id']?.toString() ?? '')
+            .where((id) => id.isNotEmpty)
+            .toSet()
+            .toList();
         if (userIds.isEmpty) return <SupportTicket>[];
 
         try {
-          final profiles = await _supabase
+          final profiles = await client
               .from('profiles')
               .select('id, username, avatar_url, email')
               .inFilter('id', userIds);
 
           final profileMap = <String, Map<String, dynamic>>{};
           for (final p in profiles) {
-            profileMap[p['id'] as String] = p;
+            final pid = p['id']?.toString();
+            if (pid != null) profileMap[pid] = p;
           }
 
           return tickets.map((t) {
-            final userId = t['user_id'] as String;
+            final copy = Map<String, dynamic>.from(t);
+            final userId = copy['user_id']?.toString() ?? '';
             final profile = profileMap[userId];
             if (profile != null) {
-              t['profiles'] = profile;
+              copy['profiles'] = profile;
             }
-            return SupportTicket.fromJson(t);
+            return SupportTicket.fromJson(copy);
           }).where((t) => !hiddenIds.contains(t.id)).toList();
         } catch (e) {
-          return tickets.map((t) => SupportTicket.fromJson(t))
-              .where((t) => !hiddenIds.contains(t.id)).toList();
+          return tickets
+              .map((t) => SupportTicket.fromJson(Map<String, dynamic>.from(t)))
+              .where((t) => !hiddenIds.contains(t.id))
+              .toList();
         }
       });
 });
 
 /// Stream of messages for a specific ticket (real-time)
-final ticketMessagesProvider = StreamProvider.family<List<SupportMessage>, String>((ref, ticketId) {
-  return _supabase
+final ticketMessagesProvider = StreamProvider.family<List<SupportMessage>, String>((ref, ticketId) async* {
+  await supabaseReady.future;
+  final client = safeSupabaseClient;
+  if (client == null) {
+    yield [];
+    return;
+  }
+  yield* client
       .from('support_messages')
       .stream(primaryKey: ['id'])
       .eq('ticket_id', ticketId)

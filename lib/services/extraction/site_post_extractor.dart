@@ -310,9 +310,12 @@ class SitePostExtractor {
                 r'atob\(\s*atob\(\s*[\x22\x27]([^\x22\x27]+)[\x22\x27]\s*\)\s*\)')
             .firstMatch(html);
         if (doubleAtobMatch != null) {
-          final s1 = utf8.decode(base64.decode(doubleAtobMatch.group(1)!));
-          tokenUrl = utf8.decode(base64.decode(s1));
-        } else {
+          try {
+            final s1 = utf8.decode(base64.decode(doubleAtobMatch.group(1)!), allowMalformed: true);
+            tokenUrl = utf8.decode(base64.decode(s1.trim()), allowMalformed: true);
+          } catch (_) {}
+        }
+        if (tokenUrl == null) {
           final varUrlMatch = RegExp(
                   r'''(?:location\.href|window\.location|var\s+url)\s*=\s*['"]([^'"]+)['"]''',
                   caseSensitive: false)
@@ -1458,8 +1461,16 @@ class SitePostExtractor {
     return fallbackRes ?? VcloudStreamResult();
   }
 
-  Future<VcloudStreamResult> _resolveSingleStreamLink(String url,
-      {String? referer}) async {
+  Future<VcloudStreamResult> _resolveSingleStreamLink(
+    String url, {
+    String? referer,
+    int depth = 0,
+    Set<String>? visited,
+  }) async {
+    if (depth > 4 || url.trim().isEmpty) return VcloudStreamResult();
+    final seen = visited ?? <String>{};
+    if (!seen.add(url.trim())) return VcloudStreamResult();
+
     try {
       final lurl = url.toLowerCase();
 
@@ -1526,7 +1537,7 @@ class SitePostExtractor {
           final h = a.attributes['href'] ?? '';
           final lh = h.toLowerCase();
           if (lh.contains('vcloud') || lh.contains('hubcloud')) {
-            return _resolveSingleStreamLink(h, referer: url);
+            return _resolveSingleStreamLink(h, referer: url, depth: depth + 1, visited: seen);
           }
         }
       }
@@ -1539,11 +1550,11 @@ class SitePostExtractor {
         try {
           final extractedVcloud = await _extractVcloudFromLanding(url);
           if (extractedVcloud != null && extractedVcloud.isNotEmpty) {
-            return _resolveSingleStreamLink(extractedVcloud, referer: url);
+            return _resolveSingleStreamLink(extractedVcloud, referer: url, depth: depth + 1, visited: seen);
           }
           final episodes = await extractNextdriveEpisodes(url);
           if (episodes.isNotEmpty && episodes.first.vcloudUrl.isNotEmpty) {
-            return _resolveSingleStreamLink(episodes.first.vcloudUrl, referer: url);
+            return _resolveSingleStreamLink(episodes.first.vcloudUrl, referer: url, depth: depth + 1, visited: seen);
           }
         } catch (e) {
           debugPrint('[SitePostExtractor] Error resolving landing page $url: $e');
@@ -1560,18 +1571,23 @@ class SitePostExtractor {
               r'atob\(\s*atob\(\s*[\x22\x27]([^\x22\x27]+)[\x22\x27]\s*\)\s*\)')
           .firstMatch(vHtml);
       if (doubleAtobMatch != null) {
-        final s1 = utf8.decode(base64.decode(doubleAtobMatch.group(1)!));
-        tokenUrl = utf8.decode(base64.decode(s1));
-      } else {
+        try {
+          final s1 = utf8.decode(base64.decode(doubleAtobMatch.group(1)!), allowMalformed: true);
+          tokenUrl = utf8.decode(base64.decode(s1.trim()), allowMalformed: true);
+        } catch (_) {}
+      }
+      if (tokenUrl == null) {
         // 2. Single atob
         final singleAtobMatch =
             RegExp(r'atob\(\s*[\x22\x27]([^\x22\x27]+)[\x22\x27]\s*\)')
                 .firstMatch(vHtml);
         if (singleAtobMatch != null) {
-          final s1 = utf8.decode(base64.decode(singleAtobMatch.group(1)!));
-          if (s1.contains('/') || s1.startsWith('http')) {
-            tokenUrl = s1;
-          }
+          try {
+            final s1 = utf8.decode(base64.decode(singleAtobMatch.group(1)!), allowMalformed: true);
+            if (s1.contains('/') || s1.startsWith('http')) {
+              tokenUrl = s1;
+            }
+          } catch (_) {}
         }
       }
 

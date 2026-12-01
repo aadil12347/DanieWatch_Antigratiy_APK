@@ -25,12 +25,15 @@ class Responsive {
 
   final double screenWidth;
   final double screenHeight;
+  final double _textScale;
 
-  Responsive._(this.screenWidth, this.screenHeight);
+  Responsive._(this.screenWidth, this.screenHeight, this._textScale);
 
   factory Responsive(BuildContext context) {
     final size = MediaQuery.sizeOf(context);
-    return Responsive._(size.width, size.height);
+    final rawTextScale = MediaQuery.textScalerOf(context).scale(1.0);
+    final clampedTextScale = rawTextScale.clamp(0.85, 1.25);
+    return Responsive._(size.width, size.height, clampedTextScale);
   }
 
   // ── Scale Factors ──────────────────────────────────────────────────────────
@@ -50,6 +53,10 @@ class Responsive {
 
   /// Scale a **font size**. Uses the smaller axis ratio for safety.
   double f(double value) => value * _sf;
+
+  /// Scale a **font size** while respecting OS accessibility text scaling
+  /// within a safe clamped range (0.85x – 1.25x).
+  double sp(double value) => f(value) * _textScale;
 
   /// Scale using the **diagonal** ratio (balanced for squares, icons, etc.).
   double d(double value) {

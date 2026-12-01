@@ -339,8 +339,12 @@ class ContentDetail {
     return raw.substring(1, raw.length - 1).trim();
   }
 
-  String get displayYear =>
-      releaseYear?.toString() ?? (releaseDate?.substring(0, 4) ?? '');
+  String get displayYear {
+    if (releaseYear != null) return releaseYear.toString();
+    final rd = releaseDate;
+    if (rd != null && rd.length >= 4) return rd.substring(0, 4);
+    return rd ?? '';
+  }
 
   String get displayGenres => genres?.join(', ') ?? '';
 

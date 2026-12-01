@@ -1,5 +1,4 @@
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'vidstack_theme.dart';
 
 /// Vidstack Spring-Scale Interactive Icon Button.

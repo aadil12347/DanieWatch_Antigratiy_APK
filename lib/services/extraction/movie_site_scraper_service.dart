@@ -1,9 +1,12 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:collection';
 import 'dart:developer' as dev;
+import 'dart:io';
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart' show rootBundle;
+import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../../domain/models/manifest_item.dart';
 import '../../data/clients/tmdb_client.dart';
@@ -49,18 +52,20 @@ class MovieSiteScraperService {
   ));
 
   static const String edgeWorkerUrl = String.fromEnvironment('EDGE_WORKER_URL', defaultValue: '');
-  static const String _diskCacheKeyHome = 'daniewatch_scraped_home_v1';
-  static const String _diskCacheKeyCategories = 'daniewatch_scraped_cats_v1';
+  static const String _legacyDiskCacheKeyHome = 'daniewatch_scraped_home_v1';
+  static const String _legacyDiskCacheKeyCategories = 'daniewatch_scraped_cats_v1';
+  static const String _homeCacheFileName = 'scraped_home_v2.json';
+  static const String _catsCacheFileName = 'scraped_cats_v2.json';
   static const Duration _staleDuration = Duration(minutes: 5);
 
   // Memory management constants — prevent unbounded growth → OOM crashes
   static const int _maxItemMapSize = 5000;
   static const int _maxPostUrlMapSize = 5000;
   static const int _maxPostImdbCacheSize = 500;
+  static const int _maxCategoryPageCacheSize = 60;
 
-  // Disk save throttling — prevent excessive SharedPreferences writes
-  DateTime? _lastDiskSaveTime;
-  static const Duration _minSaveInterval = Duration(seconds: 30);
+  // Trailing debounce timer so rapid category refreshes coalesce without dropping the final state
+  Timer? _saveDebounceTimer;
 
   bool _isDiskCacheLoaded = false;
   bool get isDiskCacheLoaded => _isDiskCacheLoaded;
@@ -70,7 +75,13 @@ class MovieSiteScraperService {
   /// Set by the provider layer to trigger UI rebuilds.
   void Function()? onHomeRefreshed;
   void Function()? onCategoriesRefreshed;
-  void Function(String category, List<ManifestItem> items)? onSingleCategoryRefreshed;
+
+  final StreamController<({String category, List<ManifestItem> items})>
+      _categoryRefreshedController =
+      StreamController<({String category, List<ManifestItem> items})>.broadcast();
+
+  Stream<({String category, List<ManifestItem> items})>
+      get categoryRefreshedStream => _categoryRefreshedController.stream;
 
   final Map<String, DateTime> _lastCategoryRefreshTimes = {};
   static const Duration _categoryCooldown = Duration(minutes: 30);
@@ -308,20 +319,69 @@ class MovieSiteScraperService {
 
   static bool isExcludedIndianShow(String title) => isExcludedShow(title);
 
+  Future<Directory> _cacheDir() => getApplicationSupportDirectory();
+
+  Future<String?> _readCacheFile(String fileName) async {
+    try {
+      final dir = await _cacheDir();
+      final f = File('${dir.path}/$fileName');
+      if (await f.exists()) {
+        final raw = await f.readAsString();
+        if (raw.isNotEmpty && raw != '{}') return raw;
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  Future<void> _writeCacheFileAtomic(String fileName, String content) async {
+    try {
+      final dir = await _cacheDir();
+      final tmp = File('${dir.path}/$fileName.tmp');
+      final dest = File('${dir.path}/$fileName');
+      await tmp.writeAsString(content, flush: true);
+      try {
+        await tmp.rename(dest.path);
+      } catch (_) {
+        await tmp.copy(dest.path);
+        if (await tmp.exists()) await tmp.delete();
+      }
+    } catch (e) {
+      dev.log('[MovieSiteScraperService] Error writing $fileName: $e');
+    }
+  }
+
   /// Loads cached home sections from local disk into memory.
   /// Falls back to bundled `assets/base_home.json` on fresh launch or cache clear.
   Future<void> loadDiskCache() async {
     if (_isDiskCacheLoaded) return;
     try {
-      final prefs = await SharedPreferences.getInstance();
-      String? rawHome = prefs.getString(_diskCacheKeyHome);
-      String? rawCats = prefs.getString(_diskCacheKeyCategories);
+      String? rawHome = await _readCacheFile(_homeCacheFileName);
+      String? rawCats = await _readCacheFile(_catsCacheFileName);
+
+      // One-time migration from legacy SharedPreferences keys if v2 files don't exist yet
+      if (rawHome == null || rawCats == null) {
+        try {
+          final prefs = await SharedPreferences.getInstance();
+          final legacyHome = prefs.getString(_legacyDiskCacheKeyHome);
+          final legacyCats = prefs.getString(_legacyDiskCacheKeyCategories);
+          if (rawHome == null && legacyHome != null && legacyHome.isNotEmpty) {
+            rawHome = legacyHome;
+            unawaited(_writeCacheFileAtomic(_homeCacheFileName, legacyHome));
+          }
+          if (rawCats == null && legacyCats != null && legacyCats.isNotEmpty) {
+            rawCats = legacyCats;
+            unawaited(_writeCacheFileAtomic(_catsCacheFileName, legacyCats));
+          }
+          if (legacyHome != null) unawaited(prefs.remove(_legacyDiskCacheKeyHome));
+          if (legacyCats != null) unawaited(prefs.remove(_legacyDiskCacheKeyCategories));
+        } catch (_) {}
+      }
 
       String? baseAsset;
       if (rawHome == null || rawHome.isEmpty || rawHome == '{}' ||
           rawCats == null || rawCats.isEmpty || rawCats == '{}') {
         try {
-          dev.log('[MovieSiteScraperService] SharedPreferences cache empty — reading bundled assets/base_home.json');
+          dev.log('[MovieSiteScraperService] Disk cache empty — reading bundled assets/base_home.json');
           baseAsset = await rootBundle.loadString('assets/base_home.json');
         } catch (e) {
           dev.log('[MovieSiteScraperService] ⚠️ Error loading bundled base_home.json: $e');
@@ -335,12 +395,12 @@ class MovieSiteScraperService {
         'asset': baseAsset,
       });
 
-      // Persist base data to prefs asynchronously if populated by isolate
+      // Persist base data to app support files asynchronously if populated by isolate
       if (parsed['saveHome'] != null) {
-        prefs.setString(_diskCacheKeyHome, parsed['saveHome'] as String);
+        unawaited(_writeCacheFileAtomic(_homeCacheFileName, parsed['saveHome'] as String));
       }
       if (parsed['saveCats'] != null) {
-        prefs.setString(_diskCacheKeyCategories, parsed['saveCats'] as String);
+        unawaited(_writeCacheFileAtomic(_catsCacheFileName, parsed['saveCats'] as String));
       }
 
       await Future<void>.delayed(Duration.zero); // Yield to UI
@@ -563,16 +623,20 @@ class MovieSiteScraperService {
   }
 
   /// Saves current scraped items to local disk for 0ms startup on next launch.
-  /// Throttled to prevent excessive writes. JSON encoding runs in background isolate.
-  Future<void> saveDiskCache() async {
-    // Throttle: skip if saved too recently (prevents jank from rapid saves)
-    if (_lastDiskSaveTime != null &&
-        DateTime.now().difference(_lastDiskSaveTime!) < _minSaveInterval) {
+  /// Uses a trailing debounce so rapid category updates coalesce without dropping the final state.
+  Future<void> saveDiskCache({bool immediate = false}) async {
+    _saveDebounceTimer?.cancel();
+    if (immediate) {
+      await _performSaveDiskCache();
       return;
     }
-    try {
-      final prefs = await SharedPreferences.getInstance();
+    _saveDebounceTimer = Timer(const Duration(seconds: 3), () {
+      unawaited(_performSaveDiskCache());
+    });
+  }
 
+  Future<void> _performSaveDiskCache() async {
+    try {
       // Prepare data maps for isolate serialization
       final homeItems = <String, List<Map<String, dynamic>>>{};
       if (_cachedTop10Indian != null && _cachedTop10HindiDub != null) {
@@ -597,12 +661,11 @@ class MovieSiteScraperService {
       await Future<void>.delayed(Duration.zero); // Yield to UI
 
       if (encoded['home'] != null) {
-        await prefs.setString(_diskCacheKeyHome, encoded['home']!);
+        await _writeCacheFileAtomic(_homeCacheFileName, encoded['home']!);
       }
       if (encoded['cats'] != null) {
-        await prefs.setString(_diskCacheKeyCategories, encoded['cats']!);
+        await _writeCacheFileAtomic(_catsCacheFileName, encoded['cats']!);
       }
-      _lastDiskSaveTime = DateTime.now();
     } catch (e) {
       dev.log('[MovieSiteScraperService] Error saving disk cache: $e');
     }
@@ -630,6 +693,7 @@ class MovieSiteScraperService {
   }
 
   void clearCache() {
+    _saveDebounceTimer?.cancel();
     _cachedCarousel = null;
     _cachedTop10Indian = null;
     _cachedTop10HindiDub = null;
@@ -643,15 +707,24 @@ class MovieSiteScraperService {
     _resolvedMediaTypes.clear();
     _lastHomeFetchTime = null;
     _lastCategoryFetchTime = null;
-    _lastDiskSaveTime = null;
     _isDiskCacheLoaded = false;
     _titleIndexMap = null;
     _lastIndexedMapLength = 0;
   }
 
   /// Trims unbounded caches to prevent OOM crashes.
-  /// Called periodically after background refreshes.
+  /// Called periodically after background refreshes and deep pagination.
   void _trimCaches() {
+    if (_categoryPageCache.length > _maxCategoryPageCacheSize) {
+      // Evict older non-page-1 entries first so home/tab initial pages remain warm
+      final nonPage1Keys = _categoryPageCache.keys
+          .where((k) => !k.endsWith('_page_1'))
+          .toList();
+      final excess = _categoryPageCache.length - _maxCategoryPageCacheSize;
+      for (final k in nonPage1Keys.take(excess)) {
+        _categoryPageCache.remove(k);
+      }
+    }
     if (_itemMap.length > _maxItemMapSize) {
       final excess = _itemMap.length - _maxItemMapSize;
       final keysToRemove = _itemMap.keys.take(excess).toList();
@@ -689,9 +762,15 @@ class MovieSiteScraperService {
   /// Clears both in-memory AND on-disk caches so next launch fetches fresh.
   Future<void> clearDiskCache() async {
     try {
+      _saveDebounceTimer?.cancel();
+      final dir = await _cacheDir();
+      for (final name in [_homeCacheFileName, _catsCacheFileName]) {
+        final f = File('${dir.path}/$name');
+        if (await f.exists()) await f.delete();
+      }
       final prefs = await SharedPreferences.getInstance();
-      await prefs.remove(_diskCacheKeyHome);
-      await prefs.remove(_diskCacheKeyCategories);
+      await prefs.remove(_legacyDiskCacheKeyHome);
+      await prefs.remove(_legacyDiskCacheKeyCategories);
       _isDiskCacheLoaded = false;
     } catch (e) {
       dev.log('[MovieSiteScraperService] Error clearing disk cache: $e');
@@ -731,7 +810,14 @@ class MovieSiteScraperService {
   /// Extract poster cards from VegaMovies / RogMovies HTML
   static List<ScrapedSiteCard> parseCards(String html, String site) {
     final cards = <ScrapedSiteCard>[];
+    if (html.isEmpty) return cards;
     final seenUrls = <String>{};
+
+    // Strip inline <script>/<style> blocks first so JS template literals like
+    // `<div class="poster-card"><a href="${doc.permalink}">` are never parsed!
+    final cleanedHtml = html
+        .replaceAll(RegExp(r'<script[\s\S]*?<\/script>', caseSensitive: false), '')
+        .replaceAll(RegExp(r'<style[\s\S]*?<\/style>', caseSensitive: false), '');
 
     // Robust card regex: matches each <div class="poster-card" block cleanly
     final cardRegex = RegExp(
@@ -764,11 +850,17 @@ class MovieSiteScraperService {
       caseSensitive: false,
     );
 
-    for (final match in cardRegex.allMatches(html)) {
+    for (final match in cardRegex.allMatches(cleanedHtml)) {
       final block = match.group(1) ?? '';
       final urlM = urlRegex.firstMatch(block);
-      final postUrl = urlM?.group(1) ?? urlM?.group(2);
-      if (postUrl == null || postUrl.isEmpty || seenUrls.contains(postUrl)) continue;
+      final postUrl = (urlM?.group(1) ?? urlM?.group(2))?.trim();
+      if (postUrl == null ||
+          postUrl.isEmpty ||
+          postUrl.contains(r'${') ||
+          postUrl.toLowerCase().startsWith('javascript:') ||
+          seenUrls.contains(postUrl)) {
+        continue;
+      }
 
       final imgM = imgRegex.firstMatch(block);
       final altM = altRegex.firstMatch(block);
@@ -784,11 +876,23 @@ class MovieSiteScraperService {
         rawTitle = altM.group(1)!;
       }
       final title = cleanTitle(rawTitle);
-      if (title.length < 2) continue;
+      if (title.length < 2 || title.contains(r'${')) continue;
 
-      final poster = imgM?.group(1) ?? '';
+      final rawPoster = (imgM?.group(1) ?? '').trim();
+      final poster = (rawPoster.contains(r'${') ||
+              rawPoster.toLowerCase().startsWith('javascript:'))
+          ? ''
+          : rawPoster;
+
       final ratingVal = rateM?.group(1) ?? rateM?.group(2);
-      final rating = ratingVal != null ? double.tryParse(ratingVal) ?? 7.2 : 7.2;
+      final parsedRating =
+          ratingVal != null ? double.tryParse(ratingVal) : null;
+      final rating = (parsedRating != null &&
+              parsedRating.isFinite &&
+              parsedRating >= 0.0 &&
+              parsedRating <= 10.0)
+          ? parsedRating
+          : 0.0;
 
       DateTime? datePublished;
       if (timeM != null) {
@@ -973,7 +1077,7 @@ class MovieSiteScraperService {
       }
     }
 
-    final fastId = (card.postUrl.hashCode.abs() % 9000000) + 1000000;
+    final fastId = ManifestItem.syntheticIdFromKey(card.postUrl);
 
     final langSet = <String>{};
     final countrySet = <String>{};
@@ -1342,7 +1446,9 @@ class MovieSiteScraperService {
       );
       top10IndianItems.add(item);
     }
-    _cachedTop10Indian = top10IndianItems;
+    if (top10IndianItems.isNotEmpty || _cachedTop10Indian == null) {
+      _cachedTop10Indian = top10IndianItems;
+    }
 
     // ─────────────────────────────────────────────────────────────────────────
     // 2. Top 10 Hindi Dub Today (VegaMovies only) — FAST, no TMDB needed
@@ -1384,11 +1490,17 @@ class MovieSiteScraperService {
       );
       top10HindiDubItems.add(item);
     }
-    _cachedTop10HindiDub = top10HindiDubItems;
+    if (top10HindiDubItems.isNotEmpty || _cachedTop10HindiDub == null) {
+      _cachedTop10HindiDub = top10HindiDubItems;
+    }
+
+    final effectiveIndian = _cachedTop10Indian ?? top10IndianItems;
+    final effectiveHindiDub = _cachedTop10HindiDub ?? top10HindiDubItems;
+    final effectiveCarousel = _cachedCarousel ?? effectiveIndian;
 
     dev.log(
-      '[MovieSiteScraperService] FAST RETURN: Top 10 Indian (${top10IndianItems.length}), '
-      'Top 10 Hindi Dub (${top10HindiDubItems.length}) — carousel enriching in background',
+      '[MovieSiteScraperService] FAST RETURN: Top 10 Indian (${effectiveIndian.length}), '
+      'Top 10 Hindi Dub (${effectiveHindiDub.length}) — carousel enriching in background',
     );
 
     // ─────────────────────────────────────────────────────────────────────────
@@ -1403,16 +1515,18 @@ class MovieSiteScraperService {
       if (carouselCards.length >= 5) break;
     }
 
-    // Fire carousel enrichment in background — does NOT block return
-    _enrichCarouselInBackground(carouselCards, localMap: localMap);
+    if (carouselCards.isNotEmpty) {
+      // Fire carousel enrichment in background — does NOT block return
+      _enrichCarouselInBackground(carouselCards, localMap: localMap);
+    }
 
-    // Return immediately with top10Indian as carousel fallback
+    // Return immediately with cached/effective lists
     return {
-      'carousel': top10IndianItems, // Fallback until real carousel loads
-      'top10Indian': top10IndianItems,
-      'top10HindiDub': top10HindiDubItems,
-      'top5': top10IndianItems,
-      'top10': top10HindiDubItems,
+      'carousel': effectiveCarousel,
+      'top10Indian': effectiveIndian,
+      'top10HindiDub': effectiveHindiDub,
+      'top5': effectiveCarousel,
+      'top10': effectiveHindiDub,
     };
   }
 
@@ -1467,7 +1581,7 @@ class MovieSiteScraperService {
             logoUrl = await TmdbClient.instance.fetchTmdbLogo(tmdbId, mediaType);
           }
 
-          final fastId = tmdbId ?? ((card.postUrl.hashCode.abs() % 9000000) + 1000000);
+          final fastId = tmdbId ?? ManifestItem.syntheticIdFromKey(card.postUrl);
           registerResolvedTmdb(fastId, tmdbId ?? fastId, mediaType);
 
           final meta = ManifestItem.parsePostTitle(card.title);
@@ -1490,10 +1604,12 @@ class MovieSiteScraperService {
           carouselItems.add(item);
         }
 
-        _cachedCarousel = carouselItems;
-        await saveDiskCache();
-        onHomeRefreshed?.call(); // Notify UI to update carousel
-        dev.log('[MovieSiteScraperService] ✅ Carousel enrichment done (${carouselItems.length} items)');
+        if (carouselItems.isNotEmpty) {
+          _cachedCarousel = carouselItems;
+          await saveDiskCache();
+          onHomeRefreshed?.call(); // Notify UI to update carousel
+          dev.log('[MovieSiteScraperService] ✅ Carousel enrichment done (${carouselItems.length} items)');
+        }
       } catch (e) {
         dev.log('[MovieSiteScraperService] Carousel enrichment error: $e');
       }
@@ -1797,6 +1913,7 @@ class MovieSiteScraperService {
       // Gentle initial delay (5 seconds) so startup UI rendering has settled completely
       await Future<void>.delayed(const Duration(seconds: 5));
 
+      bool anyCategoryUpdated = false;
       while (_bgCategoryQueue.isNotEmpty) {
         final key = _bgCategoryQueue.removeFirst();
         try {
@@ -1810,9 +1927,8 @@ class MovieSiteScraperService {
             _lastCategoryRefreshTimes[key] = DateTime.now();
             _lastCategoryFetchTime = DateTime.now();
             _trimCaches(); // Prevent OOM from unbounded growth
-            await saveDiskCache();
-            onCategoriesRefreshed?.call();
-            onSingleCategoryRefreshed?.call(key, newItems);
+            anyCategoryUpdated = true;
+            _categoryRefreshedController.add((category: key, items: newItems));
             dev.log('[MovieSiteScraperService] ✅ Category $key slowly updated in background');
           }
         } catch (e) {
@@ -1822,6 +1938,10 @@ class MovieSiteScraperService {
         }
         // Gentle 2.5 second breath between category fetches
         await Future<void>.delayed(const Duration(milliseconds: 2500));
+      }
+      if (anyCategoryUpdated) {
+        await saveDiskCache(immediate: true);
+        onCategoriesRefreshed?.call();
       }
     } finally {
       _isProcessingBgQueue = false;
@@ -2002,6 +2122,7 @@ class MovieSiteScraperService {
     }
 
     _categoryPageCache[cacheKey] = items;
+    _trimCaches();
     dev.log('[MovieSiteScraperService] Section $categoryOrGenre page $page ready with ${items.length} items.');
     return items;
   }

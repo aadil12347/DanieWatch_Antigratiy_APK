@@ -25,10 +25,14 @@ class _WatchlistScreenState extends ConsumerState<WatchlistScreen> {
   final TextEditingController _searchController = TextEditingController();
   final FocusNode _searchFocus = FocusNode();
   final ScrollController _scrollController = ScrollController();
+  late final ScrollControllerManager _scrollManager;
+  late final StateController<bool> _searchFocusNotifier;
 
   @override
   void initState() {
     super.initState();
+    _scrollManager = ref.read(scrollProvider);
+    _searchFocusNotifier = ref.read(searchFocusProvider.notifier);
     final currentQuery = ref.read(searchProvider('watchlist')).query;
     if (currentQuery.isNotEmpty) {
       _searchController.text = currentQuery;
@@ -40,7 +44,9 @@ class _WatchlistScreenState extends ConsumerState<WatchlistScreen> {
 
     // Register the controller for Favorites tab (index 2)
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      ref.read(scrollProvider).register(2, _scrollController);
+      if (mounted) {
+        _scrollManager.register(2, _scrollController);
+      }
     });
   }
 
@@ -54,24 +60,23 @@ class _WatchlistScreenState extends ConsumerState<WatchlistScreen> {
     if (mounted) {
       setState(() {});
       // Sync focus state to global provider
-      ref.read(searchFocusProvider.notifier).state = _searchFocus.hasFocus;
+      _searchFocusNotifier.state = _searchFocus.hasFocus;
     }
   }
 
   @override
   void dispose() {
     _scrollController.removeListener(_onScroll);
-    ref.read(scrollProvider).unregister(2);
+    _scrollManager.unregister(2, _scrollController);
     _scrollController.dispose();
     _searchController.dispose();
     _searchFocus.removeListener(_onFocusChange);
-    ref.read(searchFocusProvider.notifier).state = false;
     _searchFocus.dispose();
     super.dispose();
   }
 
   void _onSearchChanged(String query) {
-    ref.read(searchProvider('watchlist').notifier).search(query);
+    ref.read(searchProvider('watchlist').notifier).setLocalQuery(query);
   }
 
   @override
@@ -256,7 +261,7 @@ class _WatchlistScreenState extends ConsumerState<WatchlistScreen> {
                                 delegate: SliverChildBuilderDelegate(
                                   (context, index) {
                                     return MovieCard(
-                                      key: ValueKey('fav_${filteredItems[index].id}'),
+                                      key: ValueKey('fav_${filteredItems[index].mediaType}_${filteredItems[index].id}'),
                                       item: filteredItems[index],
                                     );
                                   },

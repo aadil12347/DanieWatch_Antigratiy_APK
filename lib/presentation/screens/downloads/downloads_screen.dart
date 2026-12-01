@@ -19,6 +19,7 @@ import '../../providers/confirmation_modal_provider.dart';
 import '../../providers/scroll_provider.dart';
 import '../../widgets/morphing_search.dart';
 import '../../widgets/liquid_tap_effect.dart';
+import '../video_player/video_player_screen.dart';
 
 
 class DownloadsScreen extends ConsumerStatefulWidget {
@@ -30,6 +31,9 @@ class DownloadsScreen extends ConsumerStatefulWidget {
 
 class _DownloadsScreenState extends ConsumerState<DownloadsScreen> {
   StreamSubscription? _updateSub;
+  Timer? _uiRebuildThrottle;
+  int _lastRebuildMs = 0;
+  late final ScrollControllerManager _scrollManager;
   final TextEditingController _searchController = TextEditingController();
   final FocusNode _searchFocus = FocusNode();
   final ScrollController _scrollController = ScrollController();
@@ -37,6 +41,7 @@ class _DownloadsScreenState extends ConsumerState<DownloadsScreen> {
   @override
   void initState() {
     super.initState();
+    _scrollManager = ref.read(scrollProvider);
     _updateSub =
         DownloadManager.instance.updateStream.listen(_onDownloadUpdate);
     _searchFocus.addListener(_onFocusChange);
@@ -44,7 +49,9 @@ class _DownloadsScreenState extends ConsumerState<DownloadsScreen> {
 
     // Register the controller for Downloads tab (index 3)
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      ref.read(scrollProvider).register(3, _scrollController);
+      if (mounted) {
+        _scrollManager.register(3, _scrollController);
+      }
     });
   }
 
@@ -63,19 +70,39 @@ class _DownloadsScreenState extends ConsumerState<DownloadsScreen> {
 
   @override
   void dispose() {
+    _uiRebuildThrottle?.cancel();
     _scrollController.removeListener(_onScroll);
-    ref.read(scrollProvider).unregister(3);
+    _scrollManager.unregister(3);
     _scrollController.dispose();
     _updateSub?.cancel();
     _searchController.dispose();
     _searchFocus.removeListener(_onFocusChange);
-    ref.read(searchFocusProvider.notifier).state = false;
     _searchFocus.dispose();
     super.dispose();
   }
 
   void _onDownloadUpdate(DownloadItem item) {
-    if (mounted) setState(() {});
+    if (!mounted) return;
+    // Apply terminal / discrete state transitions immediately
+    if (item.status != DownloadStatus.downloading) {
+      _uiRebuildThrottle?.cancel();
+      _lastRebuildMs = DateTime.now().millisecondsSinceEpoch;
+      setState(() {});
+      return;
+    }
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final elapsed = now - _lastRebuildMs;
+    if (elapsed >= 250) {
+      _lastRebuildMs = now;
+      setState(() {});
+    } else if (_uiRebuildThrottle == null || !_uiRebuildThrottle!.isActive) {
+      _uiRebuildThrottle = Timer(Duration(milliseconds: 250 - elapsed), () {
+        if (mounted) {
+          _lastRebuildMs = DateTime.now().millisecondsSinceEpoch;
+          setState(() {});
+        }
+      });
+    }
   }
 
   void _onSearchChanged(String query) {
@@ -120,7 +147,6 @@ class _DownloadsScreenState extends ConsumerState<DownloadsScreen> {
               d.status == DownloadStatus.pending ||
               d.status == DownloadStatus.paused ||
               d.status == DownloadStatus.failed ||
-              d.status == DownloadStatus.canceled ||
               d.status == DownloadStatus.converting,
         )
         .toList();
@@ -336,7 +362,7 @@ class _DownloadsScreenState extends ConsumerState<DownloadsScreen> {
               ),
             ),
             if (isSelectionMode && isThisSection) const SizedBox(width: 4),
-            // Thumbnail with Delete Overlay
+            // Thumbnail
             ClipRRect(
               borderRadius: BorderRadius.circular(8),
               child: item.posterUrl != null
@@ -344,6 +370,8 @@ class _DownloadsScreenState extends ConsumerState<DownloadsScreen> {
                       imageUrl: item.posterUrl!,
                       width: 60,
                       height: 80,
+                      memCacheWidth: 180,
+                      memCacheHeight: 240,
                       fit: BoxFit.cover,
                       placeholder: (_, __) => _buildPlaceholder(),
                       errorWidget: (_, __, ___) => _buildPlaceholder(),
@@ -369,12 +397,16 @@ class _DownloadsScreenState extends ConsumerState<DownloadsScreen> {
                   ),
                   const SizedBox(height: 4),
                   Text(
-                    item.formattedSize,
+                    item.qualityTag.isNotEmpty
+                        ? '${item.formattedSize} · ${item.qualityTag}'
+                        : item.formattedSize,
                     style: GoogleFonts.inter(
                       color: AppColors.primary,
                       fontSize: 12,
                       fontWeight: FontWeight.w800,
                     ),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
                   ),
                   const SizedBox(height: 8),
                   ClipRRect(
@@ -419,7 +451,8 @@ class _DownloadsScreenState extends ConsumerState<DownloadsScreen> {
               Column(
                 mainAxisAlignment: MainAxisAlignment.center,
                 children: [
-                  if (!item.is10Gbps) ...[
+                  if (!item.is10Gbps &&
+                      item.status != DownloadStatus.converting) ...[
                     LiquidTapEffect(
                       onTap: () {
                         if (item.status == DownloadStatus.paused ||
@@ -464,21 +497,25 @@ class _DownloadsScreenState extends ConsumerState<DownloadsScreen> {
 
   String _getProgressText(DownloadItem item, double pct) {
     final mb = item.formattedDownloadedBytes;
-    final pctText = pct.toStringAsFixed(2);
+    final pctText = pct.toStringAsFixed(1);
+    if (item.status == DownloadStatus.pending) {
+      return 'Queued · Waiting for slot';
+    }
     if (item.status == DownloadStatus.paused) {
-      // Show error message during re-extraction (e.g. "Refreshing download link...")
       if (item.error != null && item.error!.isNotEmpty) {
         return item.error!;
       }
       return 'Paused · $pctText% · $mb';
     }
     if (item.status == DownloadStatus.failed) {
+      if (item.error != null && item.error!.isNotEmpty) {
+        return '${item.error!} · Tap ▶ to retry';
+      }
       return 'Failed · Tap ▶ to retry';
     }
     if (item.status == DownloadStatus.converting) {
       return item.statusLabel;
     }
-    // Downloading
     final speedStr = item.formattedSpeed;
     if (speedStr.isNotEmpty) {
       return '$pctText% · $mb · $speedStr';
@@ -537,6 +574,8 @@ class _DownloadsScreenState extends ConsumerState<DownloadsScreen> {
                       imageUrl: item.posterUrl!,
                       width: 60,
                       height: 80,
+                      memCacheWidth: 180,
+                      memCacheHeight: 240,
                       fit: BoxFit.cover,
                       placeholder: (_, __) => _buildPlaceholder(),
                       errorWidget: (_, __, ___) => _buildPlaceholder(),
@@ -560,15 +599,20 @@ class _DownloadsScreenState extends ConsumerState<DownloadsScreen> {
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                   ),
-                  if (item.totalBytes > 0) ...[
+                  if (item.totalBytes > 0 || item.qualityTag.isNotEmpty) ...[
                     const SizedBox(height: 4),
                     Text(
-                      item.formattedSize,
+                      [
+                        if (item.totalBytes > 0) item.formattedSize,
+                        if (item.qualityTag.isNotEmpty) item.qualityTag,
+                      ].join(' · '),
                       style: const TextStyle(
                         color: AppColors.primary,
                         fontSize: 12,
                         fontWeight: FontWeight.w600,
                       ),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
                     ),
                   ],
                 ],
@@ -607,19 +651,50 @@ class _DownloadsScreenState extends ConsumerState<DownloadsScreen> {
     );
   }
 
+  static const _playableVideoExts = {
+    '.mp4',
+    '.mkv',
+    '.webm',
+    '.m4v',
+    '.mov',
+    '.ts',
+    '.avi',
+  };
+
   void _playDownload(DownloadItem item) async {
     if (item.localPath != null) {
       final file = File(item.localPath!);
       if (await file.exists()) {
+        if (!mounted) return;
+        final lowerPath = item.localPath!.toLowerCase();
+        final isPlayableVideo =
+            _playableVideoExts.any((ext) => lowerPath.endsWith(ext));
+        if (isPlayableVideo) {
+          Navigator.of(context, rootNavigator: true).push(
+            MaterialPageRoute(
+              builder: (_) => VideoPlayerScreen(
+                url: item.localPath!,
+                title: item.title,
+                tmdbId: item.tmdbId ?? 0,
+                mediaType: item.mediaType ?? (item.season > 0 ? 'tv' : 'movie'),
+                season: item.season > 0 ? item.season : null,
+                episode: item.episode > 0 ? item.episode : null,
+                posterUrl: item.posterUrl,
+                isOffline: true,
+                isDirectLink: true,
+              ),
+            ),
+          );
+          return;
+        }
+
         final result = await OpenFile.open(item.localPath);
-        if (result.type != ResultType.done) {
-          if (mounted) {
-            CustomToast.show(
-              context,
-              'Could not open file: ${result.message}',
-              type: ToastType.error,
-            );
-          }
+        if (result.type != ResultType.done && mounted) {
+          CustomToast.show(
+            context,
+            'Could not open file: ${result.message}',
+            type: ToastType.error,
+          );
         }
       } else {
         if (mounted) {
@@ -651,8 +726,10 @@ class _DownloadsScreenState extends ConsumerState<DownloadsScreen> {
       title: 'Delete Download?',
       message: 'Are you sure you want to delete "${item.displayName}"?',
       showDeviceDeleteToggle: item.status == DownloadStatus.completed,
-      onConfirm: (alsoDeleteFile) {
-        DownloadManager.instance.deleteDownload(item.id, deleteFile: alsoDeleteFile);
+      onConfirm: (alsoDeleteFile) async {
+        await DownloadManager.instance
+            .deleteDownload(item.id, deleteFile: alsoDeleteFile);
+        if (!mounted) return;
         CustomToast.show(
           context,
           'Deleted "${item.displayName}"',
@@ -665,20 +742,22 @@ class _DownloadsScreenState extends ConsumerState<DownloadsScreen> {
   }
 
   void _showBulkDeleteConfirmation(Set<String> ids) {
+    final snapshotIds = Set<String>.from(ids);
     ref.read(confirmationModalProvider.notifier).state =
         ConfirmationModalState(
       isOpen: true,
-      title: 'Delete ${ids.length} Downloads?',
-      message: 'Are you sure you want to delete these ${ids.length} items?',
+      title: 'Delete ${snapshotIds.length} Downloads?',
+      message:
+          'Are you sure you want to delete these ${snapshotIds.length} items?',
       showDeviceDeleteToggle: true,
-      onConfirm: (alsoDeleteFile) {
-        for (final id in ids) {
-          DownloadManager.instance.deleteDownload(id, deleteFile: alsoDeleteFile);
-        }
+      onConfirm: (alsoDeleteFile) async {
+        await DownloadManager.instance
+            .deleteDownloads(snapshotIds, deleteFile: alsoDeleteFile);
+        if (!mounted) return;
         ref.read(downloadsSelectionProvider.notifier).clear();
         CustomToast.show(
           context,
-          'Deleted ${ids.length} items',
+          'Deleted ${snapshotIds.length} items',
           type: ToastType.info,
           icon: Icons.delete_sweep_rounded,
         );
@@ -694,13 +773,10 @@ class _DownloadsScreenState extends ConsumerState<DownloadsScreen> {
       title: 'Clear All Downloads?',
       message: 'This will remove all completed downloads from your list.',
       showDeviceDeleteToggle: true,
-      onConfirm: (alsoDeleteFile) {
-        final completed = DownloadManager.instance.downloads
-            .where((d) => d.status == DownloadStatus.completed)
-            .toList();
-        for (final item in completed) {
-          DownloadManager.instance.deleteDownload(item.id, deleteFile: alsoDeleteFile);
-        }
+      onConfirm: (alsoDeleteFile) async {
+        await DownloadManager.instance
+            .clearCompleted(deleteFile: alsoDeleteFile);
+        if (!mounted) return;
         CustomToast.show(
           context,
           'Cleared all downloads',

@@ -5,6 +5,7 @@ import 'dart:ui';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_background_service/flutter_background_service.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
+import 'package:native_muxer/native_muxer.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'hls_downloader_service.dart';
 import '../core/utils/error_sanitizer.dart';
@@ -127,6 +128,8 @@ void _onStart(ServiceInstance service) async {
   final Map<String, HlsDownloaderService> downloaders = {};
   final Map<String, String> downloadTitles = {}; // id → display title
   final Map<String, bool> downloadPausedState = {}; // id → isPaused
+  final Map<String, int> downloadProgressPct = {}; // id → last 0..100 pct
+  Timer? idleShutdownTimer;
 
   // Shared locks for background stability
   EchoWifiLock? wifiLock;
@@ -305,7 +308,7 @@ void _onStart(ServiceInstance service) async {
   }) async {
     try {
       final prefs = await SharedPreferences.getInstance();
-      // prefs.reload() removed — this isolate is the only writer, no need for disk re-read
+      await prefs.reload();
       final data = prefs.getString(_downloadsKey);
       if (data == null) return;
 
@@ -328,42 +331,51 @@ void _onStart(ServiceInstance service) async {
     }
   }
 
-  // ── Helper: Move temp file to public Downloads (with resilient Scoped Storage fallback) ──
+  // ── Helper: Move temp file to public Downloads (MediaStore + Scoped Storage safe) ──
   Future<String?> moveToPublicDownloads(
       String tempPath, String fileName) async {
     try {
-      final safeFileName = fileName.replaceAll(RegExp(r'[<>:"/\\|?*]'), '_');
       final tempFile = File(tempPath);
       if (!await tempFile.exists()) {
         debugPrint('⚠ Temp file not found: $tempPath');
         return null;
       }
 
-      // Tier 1: Try public /storage/emulated/0/Download
-      try {
-        final finalPath = '/storage/emulated/0/Download/$safeFileName';
-        final publicDir = Directory('/storage/emulated/0/Download');
-        if (!await publicDir.exists()) await publicDir.create(recursive: true);
-        await tempFile.copy(finalPath);
-        final destFile = File(finalPath);
-        if (await destFile.exists()) {
-          try { await tempFile.delete(); } catch (_) {}
-          debugPrint('📂 Moved to public Downloads: $finalPath');
-          return finalPath;
-        }
-      } catch (e) {
-        debugPrint('⚠ Direct public download copy failed (Scoped Storage): $e');
+      // Primary path: Native MediaStore / verified File copy with collision avoidance
+      final mediaStoreSaved = await NativeMuxer.saveToPublicDownloads(
+        sourcePath: tempPath,
+        fileName: fileName,
+      );
+      if (mediaStoreSaved != null && mediaStoreSaved.isNotEmpty) {
+        debugPrint('📂 Saved to Downloads: $mediaStoreSaved');
+        return mediaStoreSaved;
       }
 
-      // Tier 2: Try app-specific external storage (always writable on Android 11–16 without permissions)
+      // Fallback: app-specific external storage with byte-length verification
+      final cleaned = fileName.replaceAll(RegExp(r'[<>:"/\\|?*]'), '_').trim();
+      final dot = cleaned.lastIndexOf('.');
+      final rawBase = dot > 0 ? cleaned.substring(0, dot) : cleaned;
+      final ext = dot > 0 ? cleaned.substring(dot) : '';
+      final safeBase = rawBase.length > 120 ? rawBase.substring(0, 120) : rawBase;
+      final safeFileName = '${safeBase.isEmpty ? 'download' : safeBase}$ext';
+      final expectedLen = await tempFile.length();
+
       try {
-        final appExtDir = Directory('/storage/emulated/0/Android/data/com.daniewatch.app/files/Download');
+        final appExtDir = Directory(
+            '/storage/emulated/0/Android/data/com.daniewatch.app/files/Download');
         if (!await appExtDir.exists()) await appExtDir.create(recursive: true);
-        final appExtPath = '${appExtDir.path}/$safeFileName';
+        var appExtPath = '${appExtDir.path}/$safeFileName';
+        var counter = 1;
+        while (await File(appExtPath).exists() && counter < 1000) {
+          appExtPath = '${appExtDir.path}/$safeBase ($counter)$ext';
+          counter++;
+        }
         await tempFile.copy(appExtPath);
         final destFile = File(appExtPath);
-        if (await destFile.exists()) {
-          try { await tempFile.delete(); } catch (_) {}
+        if (await destFile.exists() && await destFile.length() == expectedLen) {
+          try {
+            await tempFile.delete();
+          } catch (_) {}
           debugPrint('📂 Moved to app external Download: $appExtPath');
           return appExtPath;
         }
@@ -371,7 +383,6 @@ void _onStart(ServiceInstance service) async {
         debugPrint('⚠ App external download copy failed: $e');
       }
 
-      // Tier 3: Return existing tempPath as safe fallback so the file is preserved
       return tempPath;
     } catch (e) {
       debugPrint('❌ File move error: $e');
@@ -387,80 +398,23 @@ void _onStart(ServiceInstance service) async {
     );
   }
 
-  // Signal to the UI isolate that listeners are registered
-  service.invoke('serviceReady', {});
-  debugPrint('🟢 BackgroundService listeners registered, sent serviceReady');
-
-  // ── AUTO-SHUTDOWN: If no downloads start within 10 seconds, kill the service.
-  // This prevents the phantom "DanieWatch Downloading" notification when Android
-  // restarts the service without any pending download commands.
-  Timer(const Duration(seconds: 10), () {
+  void scheduleIdleShutdown({int delaySeconds = 4}) {
+    idleShutdownTimer?.cancel();
     if (downloaders.isEmpty) {
-      debugPrint('🛑 No downloads started within 10s — auto-stopping service');
       wifiLock?.release();
-      service.stopSelf();
-    }
-  });
-
-  // ── Handle notification action events (from the notification callback isolate) ──
-  service.on(_notifActionEvent).listen((data) {
-    if (data == null) return;
-    final action = data['action'] as String?;
-    final id = data['id'] as String?;
-    if (action == null || id == null) return;
-
-    debugPrint('🔔 Processing notification action: $action for $id');
-
-    switch (action) {
-      case 'pause':
-        downloaders[id]?.pause();
-        downloadPausedState[id] = true;
-        // Update the notification to show paused state
-        final title = downloadTitles[id] ?? 'Download';
-        showDownloadNotification(
-          itemId: id,
-          title: title,
-          progressPct: 0, // Will be updated on next progress tick
-          isPaused: true,
-        );
-        // Notify UI isolate
-        service.invoke('notifPause', {'id': id});
-        break;
-
-      case 'resume':
-        downloaders[id]?.resume();
-        downloadPausedState[id] = false;
-        // Notify UI isolate
-        service.invoke('notifResume', {'id': id});
-        break;
-
-      case 'cancel':
-        downloaders[id]?.cancel();
-        downloaders.remove(id);
-        downloadTitles.remove(id);
-        downloadPausedState.remove(id);
-        cancelDownloadNotification(id);
-        updateSummaryNotification();
-        // Notify UI isolate
-        service.invoke('notifCancel', {'id': id});
-        // Stop service if idle
+      idleShutdownTimer = Timer(Duration(seconds: delaySeconds), () {
         if (downloaders.isEmpty) {
-          // WakeLock removed — foreground service handles CPU wakefulness
-          wifiLock?.release();
-          Future.delayed(const Duration(seconds: 1), () {
-            if (downloaders.isEmpty) {
-              debugPrint('🛑 All downloads cancelled — stopping service');
-              service.stopSelf();
-            }
-          });
+          debugPrint('🛑 Background service idle — stopping service');
+          service.stopSelf();
         }
-        break;
+      });
     }
-  });
+  }
 
-  // ── Listen for download commands ───────────────────────────
-  service.on(_commandStart).listen((data) async {
-    if (data == null) return;
+  Future<void> startDownloadInternal(Map<String, dynamic> data) async {
+    idleShutdownTimer?.cancel();
+    idleShutdownTimer = null;
+
     final String id = data['id'];
     final String videoUrl = data['videoUrl'];
     final String? audioUrl = data['audioUrl'];
@@ -473,14 +427,13 @@ void _onStart(ServiceInstance service) async {
         ? Map<String, String>.from(data['headers'])
         : null;
 
-    debugPrint('🟢 Received download command for "$title" (id=$id)');
+    debugPrint('🟢 Starting download for "$title" (id=$id)');
 
     if (downloaders.containsKey(id)) {
       debugPrint('⚠ Download $id already in progress, skipping');
       return;
     }
 
-    // Enable WiFi lock for background stability (normal mode, not high-perf to save battery)
     try {
       await wifiLock?.acquire(EchoWifiMode.wifiModeFull);
     } catch (e) {
@@ -491,21 +444,23 @@ void _onStart(ServiceInstance service) async {
     downloaders[id] = downloader;
     downloadTitles[id] = title;
     downloadPausedState[id] = false;
+    final initialPct = downloadProgressPct[id] ?? 0;
 
-    // Show initial per-download notification
     await showDownloadNotification(
       itemId: id,
       title: title,
-      progressPct: 0,
+      progressPct: initialPct,
       isPaused: false,
     );
     updateSummaryNotification();
 
-    // Throttle notification updates (max once per second)
     int lastNotifUpdate = 0;
+    int lastMuxNotifUpdate = 0;
 
     downloader.onProgress = (progress, completed, total, bytes, speed) {
-      // Always send progress to UI isolate
+      final pct = (progress * 100).toInt().clamp(0, 100);
+      downloadProgressPct[id] = pct;
+
       service.invoke(_eventProgress, {
         'id': id,
         'progress': progress,
@@ -515,11 +470,9 @@ void _onStart(ServiceInstance service) async {
         'speed': speed,
       });
 
-      // Throttle notification updates to max 1/sec
       final now = DateTime.now().millisecondsSinceEpoch;
       if (now - lastNotifUpdate >= 1000) {
         lastNotifUpdate = now;
-        final pct = (progress * 100).toInt().clamp(0, 100);
         final isPaused = downloadPausedState[id] ?? false;
         showDownloadNotification(
           itemId: id,
@@ -528,17 +481,15 @@ void _onStart(ServiceInstance service) async {
           isPaused: isPaused,
           speedText: formatSpeed(speed),
         );
-
-        // Update summary
         updateSummaryNotification();
       }
     };
 
     downloader.onConversionStarted = () {
+      downloadProgressPct[id] = 96;
       service.invoke(_eventConversionStarted, {'id': id});
-      // Show saving notification without pause/resume buttons
       final notifId = notifIdForDownload(id);
-      final androidDetails = AndroidNotificationDetails(
+      const androidDetails = AndroidNotificationDetails(
         _downloadChannelId,
         _downloadChannelName,
         channelDescription: _downloadChannelDesc,
@@ -557,13 +508,12 @@ void _onStart(ServiceInstance service) async {
         notifId,
         title,
         'Saving…',
-        NotificationDetails(android: androidDetails),
+        const NotificationDetails(android: androidDetails),
         payload: id,
       );
     };
 
-    // Mux progress: show remaining time in notification (no pause/resume buttons)
-    int _notifLastShownRemaining = 999999;
+    int notifLastShownRemaining = 999999;
     downloader.onMuxProgress = (phase, progress, method, elapsedMs) {
       service.invoke(_eventMuxProgress, {
         'id': id,
@@ -572,17 +522,26 @@ void _onStart(ServiceInstance service) async {
         'method': method,
         'elapsedMs': elapsedMs,
       });
+
+      final now = DateTime.now().millisecondsSinceEpoch;
+      if (phase != 'complete' && now - lastMuxNotifUpdate < 800) {
+        return;
+      }
+      lastMuxNotifUpdate = now;
+
       final pct = (96 + (progress * 4)).toInt().clamp(96, 100);
-      // Calculate smoothed remaining time
+      downloadProgressPct[id] = pct;
+
       String timeStr;
       if (progress > 0.01 && elapsedMs > 500) {
         final estimatedTotalMs = elapsedMs / progress;
-        final remainingMs = (estimatedTotalMs - elapsedMs).clamp(0, double.infinity);
+        final remainingMs =
+            (estimatedTotalMs - elapsedMs).clamp(0, double.infinity);
         final rawSec = (remainingMs / 1000).round();
-        if (rawSec < _notifLastShownRemaining) {
-          _notifLastShownRemaining = rawSec;
+        if (rawSec < notifLastShownRemaining) {
+          notifLastShownRemaining = rawSec;
         }
-        final d = _notifLastShownRemaining;
+        final d = notifLastShownRemaining;
         if (d >= 60) {
           timeStr = 'Saving · ${d ~/ 60}m ${d % 60}s left';
         } else {
@@ -591,7 +550,7 @@ void _onStart(ServiceInstance service) async {
       } else {
         timeStr = 'Saving…';
       }
-      // Show without action buttons
+
       final notifId = notifIdForDownload(id);
       final androidDetails = AndroidNotificationDetails(
         _downloadChannelId,
@@ -620,11 +579,9 @@ void _onStart(ServiceInstance service) async {
     downloader.onComplete = (path) async {
       debugPrint('✅ Download complete for $id: $path');
 
-      // Move file to public Downloads
       final resolvedFileName = fileName ?? '$title.mp4';
       final publicPath = await moveToPublicDownloads(path, resolvedFileName);
 
-      // Clean up segment directory
       try {
         final segDir = Directory(saveDir);
         if (await segDir.exists()) await segDir.delete(recursive: true);
@@ -632,8 +589,6 @@ void _onStart(ServiceInstance service) async {
         debugPrint('⚠ Segment cleanup: $e');
       }
 
-      // Update SharedPreferences from background isolate
-      // Status index: completed = 3 (matching DownloadStatus.completed)
       await updateDownloadStatusInPrefs(
         id,
         statusIndex: 3, // DownloadStatus.completed
@@ -642,10 +597,8 @@ void _onStart(ServiceInstance service) async {
         completedAt: DateTime.now().toIso8601String(),
       );
 
-      // Show completion notification (replaces progress notification)
       await showCompleteNotification(id, title);
 
-      // Notify UI isolate
       service.invoke(_eventComplete, {
         'id': id,
         'path': publicPath ?? path,
@@ -655,73 +608,48 @@ void _onStart(ServiceInstance service) async {
       downloaders.remove(id);
       downloadTitles.remove(id);
       downloadPausedState.remove(id);
+      downloadProgressPct.remove(id);
       updateSummaryNotification();
-
-      if (downloaders.isEmpty) {
-        // WakeLock removed — foreground service handles CPU wakefulness
-        wifiLock?.release();
-        Future.delayed(const Duration(seconds: 2), () {
-          if (downloaders.isEmpty) {
-            debugPrint('🛑 All downloads done — stopping service');
-            service.stopSelf();
-          }
-        });
-      }
+      scheduleIdleShutdown(delaySeconds: 2);
     };
 
     downloader.onError = (error) async {
       debugPrint('❌ Download error for $id: $error');
       final cleanError = ErrorSanitizer.sanitize(error);
 
-      // Update SharedPreferences from background isolate
-      // Status index: failed = 4 (matching DownloadStatus.failed)
       await updateDownloadStatusInPrefs(
         id,
         statusIndex: 4, // DownloadStatus.failed
         error: cleanError,
       );
 
-      // Show failure notification
       await showFailedNotification(id, title, cleanError);
-
-      // Notify UI isolate
       service.invoke(_eventError, {'id': id, 'error': cleanError});
 
       downloaders.remove(id);
       downloadTitles.remove(id);
       downloadPausedState.remove(id);
+      downloadProgressPct.remove(id);
       updateSummaryNotification();
-
-      if (downloaders.isEmpty) {
-        // WakeLock removed — foreground service handles CPU wakefulness
-        wifiLock?.release();
-        Future.delayed(const Duration(seconds: 2), () {
-          if (downloaders.isEmpty) {
-            debugPrint(
-                '🛑 All downloads done (after error) — stopping service');
-            service.stopSelf();
-          }
-        });
-      }
+      scheduleIdleShutdown(delaySeconds: 2);
     };
 
-    // ── Link Expired: CDN token expired, re-extraction needed ──
     downloader.onLinkExpired = (error) async {
       debugPrint('🔗 Link expired for $id: $error');
 
-      // Don't mark as failed — mark as paused so UI knows it's recoverable
       await updateDownloadStatusInPrefs(
         id,
-        statusIndex: 1, // DownloadStatus.downloading
+        statusIndex: 2, // DownloadStatus.paused (recoverable if UI is dead)
+        error: 'Refreshing download link...',
       );
 
-      // Notify UI isolate with special event
       service.invoke(_eventLinkExpired, {'id': id, 'error': error});
 
-      // Clean up the downloader but keep title/state for restart
       downloaders.remove(id);
+      downloadTitles.remove(id);
       downloadPausedState.remove(id);
       updateSummaryNotification();
+      scheduleIdleShutdown(delaySeconds: 15);
     };
 
     try {
@@ -736,33 +664,97 @@ void _onStart(ServiceInstance service) async {
     } catch (e) {
       debugPrint('❌ Download threw exception for $id: $e');
       final cleanError = ErrorSanitizer.sanitize(e);
+      await updateDownloadStatusInPrefs(
+        id,
+        statusIndex: 4,
+        error: cleanError,
+      );
       service.invoke(_eventError, {'id': id, 'error': cleanError});
       await showFailedNotification(id, title, cleanError);
       downloaders.remove(id);
       downloadTitles.remove(id);
       downloadPausedState.remove(id);
+      downloadProgressPct.remove(id);
+      updateSummaryNotification();
+      scheduleIdleShutdown(delaySeconds: 2);
+    }
+  }
+
+  // ── Handle notification action events (from the notification callback isolate) ──
+  service.on(_notifActionEvent).listen((data) {
+    if (data == null) return;
+    final action = data['action'] as String?;
+    final id = data['id'] as String?;
+    if (action == null || id == null) return;
+
+    debugPrint('🔔 Processing notification action: $action for $id');
+
+    switch (action) {
+      case 'pause':
+        downloaders[id]?.pause();
+        downloadPausedState[id] = true;
+        updateDownloadStatusInPrefs(id, statusIndex: 2);
+        final title = downloadTitles[id] ?? 'Download';
+        showDownloadNotification(
+          itemId: id,
+          title: title,
+          progressPct: downloadProgressPct[id] ?? 0,
+          isPaused: true,
+        );
+        service.invoke('notifPause', {'id': id});
+        break;
+
+      case 'resume':
+        downloaders[id]?.resume();
+        downloadPausedState[id] = false;
+        updateDownloadStatusInPrefs(id, statusIndex: 1);
+        final title = downloadTitles[id] ?? 'Download';
+        showDownloadNotification(
+          itemId: id,
+          title: title,
+          progressPct: downloadProgressPct[id] ?? 0,
+          isPaused: false,
+        );
+        service.invoke('notifResume', {'id': id});
+        break;
+
+      case 'cancel':
+        downloaders[id]?.cancel();
+        downloaders.remove(id);
+        downloadTitles.remove(id);
+        downloadPausedState.remove(id);
+        downloadProgressPct.remove(id);
+        updateDownloadStatusInPrefs(id, statusIndex: 5);
+        cancelDownloadNotification(id);
+        updateSummaryNotification();
+        service.invoke('notifCancel', {'id': id});
+        scheduleIdleShutdown(delaySeconds: 2);
+        break;
     }
   });
 
+  // ── Listen for download commands ───────────────────────────
+  service.on(_commandStart).listen((data) async {
+    if (data == null) return;
+    await startDownloadInternal(Map<String, dynamic>.from(data));
+  });
+
   service.on(_commandPause).listen((data) {
-    final id = data?['id'];
+    final id = data?['id']?.toString();
     if (id == null) return;
     downloaders[id]?.pause();
     downloadPausedState[id] = true;
 
-    // Update per-download notification to show paused state
     final title = downloadTitles[id] ?? 'Download';
     showDownloadNotification(
       itemId: id,
       title: title,
-      progressPct: 0, // approximate — will update on next tick
+      progressPct: downloadProgressPct[id] ?? 0,
       isPaused: true,
     );
 
-    // Update summary
     if (service is AndroidServiceInstance) {
-      final pausedCount =
-          downloadPausedState.values.where((v) => v).length;
+      final pausedCount = downloadPausedState.values.where((v) => v).length;
       final activeCount = downloaders.length;
       if (pausedCount == activeCount) {
         service.setForegroundNotificationInfo(
@@ -779,63 +771,70 @@ void _onStart(ServiceInstance service) async {
     }
   });
 
-  service.on(_commandResume).listen((data) {
-    final id = data?['id'];
+  service.on(_commandResume).listen((data) async {
+    final id = data?['id']?.toString();
     if (id == null) return;
-    downloaders[id]?.resume();
-    downloadPausedState[id] = false;
+    if (downloaders.containsKey(id)) {
+      downloaders[id]?.resume();
+      downloadPausedState[id] = false;
 
-    // Update per-download notification
-    final title = downloadTitles[id] ?? 'Download';
-    showDownloadNotification(
-      itemId: id,
-      title: title,
-      progressPct: 0,
-      isPaused: false,
-    );
-
-    updateSummaryNotification();
+      final title = downloadTitles[id] ?? 'Download';
+      showDownloadNotification(
+        itemId: id,
+        title: title,
+        progressPct: downloadProgressPct[id] ?? 0,
+        isPaused: false,
+      );
+      updateSummaryNotification();
+    } else if (data != null && data['videoUrl'] != null) {
+      await startDownloadInternal(Map<String, dynamic>.from(data));
+    }
   });
 
   service.on(_commandCancel).listen((data) {
-    final id = data?['id'];
+    final id = data?['id']?.toString();
     if (id == null) return;
     downloaders[id]?.cancel();
     downloaders.remove(id);
     downloadTitles.remove(id);
     downloadPausedState.remove(id);
+    downloadProgressPct.remove(id);
     cancelDownloadNotification(id);
     updateSummaryNotification();
-
-    if (downloaders.isEmpty) {
-      // WakeLock removed — foreground service handles CPU wakefulness
-      wifiLock?.release();
-      Future.delayed(const Duration(seconds: 1), () {
-        if (downloaders.isEmpty) {
-          debugPrint('🛑 All downloads cancelled — stopping service');
-          service.stopSelf();
-        }
-      });
-    }
+    scheduleIdleShutdown(delaySeconds: 2);
   });
 
-  // Allow UI isolate to request service stop
+  // Allow UI isolate to query currently active download IDs on app reopen
+  service.on('getActiveIds').listen((_) {
+    service.invoke('activeIds', {'ids': downloaders.keys.toList()});
+  });
+
+  // Allow UI isolate to request service stop when completely idle
   service.on('stopService').listen((_) {
-    // Cancel all active downloads first
-    for (final entry in downloaders.entries.toList()) {
-      entry.value.cancel();
-      cancelDownloadNotification(entry.key);
+    if (downloaders.isNotEmpty) {
+      debugPrint('⚠ Ignoring stopService — ${downloaders.length} download(s) active');
+      return;
     }
-    downloaders.clear();
+    idleShutdownTimer?.cancel();
+    idleShutdownTimer = null;
     downloadTitles.clear();
     downloadPausedState.clear();
-    // WakeLock removed — foreground service handles CPU wakefulness
+    downloadProgressPct.clear();
     wifiLock?.release();
     service.stopSelf();
   });
 
   debugPrint('🟢 BackgroundService setup complete, sending serviceReady');
-  service.invoke('serviceReady');
+  service.invoke('serviceReady', {});
+
+  // Auto-shutdown if no downloads start within 10 seconds
+  Timer(const Duration(seconds: 10), () {
+    if (downloaders.isEmpty) {
+      debugPrint('🛑 No downloads started within 10s — auto-stopping service');
+      wifiLock?.release();
+      service.stopSelf();
+    }
+  });
 }
 
 // ══════════════════════════════════════════════════════════════
@@ -847,6 +846,8 @@ class BackgroundDownloadService {
       BackgroundDownloadService._internal();
   factory BackgroundDownloadService() => _instance;
   BackgroundDownloadService._internal();
+
+  Future<void>? _startingFuture;
 
   Future<void> initialize() async {
     final service = FlutterBackgroundService();
@@ -884,6 +885,45 @@ class BackgroundDownloadService {
     );
   }
 
+  Future<void> _ensureServiceRunning() async {
+    final service = FlutterBackgroundService();
+    if (await service.isRunning()) return;
+    if (_startingFuture != null) {
+      await _startingFuture;
+      return;
+    }
+
+    final completer = Completer<void>();
+    _startingFuture = completer.future;
+
+    StreamSubscription? readySub;
+    try {
+      final readyCompleter = Completer<void>();
+      // Subscribe BEFORE startService() so a fast serviceReady signal is never missed
+      readySub = service.on('serviceReady').listen((_) {
+        if (!readyCompleter.isCompleted) {
+          readyCompleter.complete();
+        }
+      });
+
+      await service.startService();
+      debugPrint('⏳ Waiting for background service to be ready...');
+      await readyCompleter.future.timeout(
+        const Duration(seconds: 6),
+        onTimeout: () {
+          debugPrint('⚠ serviceReady timeout — sending command anyway');
+        },
+      );
+      debugPrint('✅ Background service is ready');
+    } catch (e) {
+      debugPrint('⚠️ Error starting background service: $e');
+    } finally {
+      await readySub?.cancel();
+      if (!completer.isCompleted) completer.complete();
+      _startingFuture = null;
+    }
+  }
+
   // ── UI Isolate Methods ─────────────────────────────────
 
   Future<void> startDownload({
@@ -897,41 +937,10 @@ class BackgroundDownloadService {
     String? fileName,
     Map<String, String>? headers,
   }) async {
-    final service = FlutterBackgroundService();
-    final wasRunning = await service.isRunning();
-
-    if (!wasRunning) {
-      try {
-        await service.startService();
-
-        // Wait for the background isolate to fully spin up and register its
-        // listeners. We listen for 'serviceReady' with a timeout fallback.
-        debugPrint('⏳ Waiting for background service to be ready...');
-        final readyCompleter = Completer<void>();
-        StreamSubscription? readySub;
-        readySub = service.on('serviceReady').listen((_) {
-          if (!readyCompleter.isCompleted) {
-            readyCompleter.complete();
-          }
-          readySub?.cancel();
-        });
-
-        // Wait for ready signal OR timeout after 6 seconds
-        await readyCompleter.future.timeout(
-          const Duration(seconds: 6),
-          onTimeout: () {
-            debugPrint('⚠ serviceReady timeout — sending command anyway');
-            readySub?.cancel();
-          },
-        );
-        debugPrint('✅ Background service is ready');
-      } catch (e) {
-        debugPrint('⚠️ Error starting background service: $e');
-      }
-    }
+    await _ensureServiceRunning();
 
     debugPrint('📤 Invoking startDownload command for $id');
-    service.invoke(_commandStart, {
+    FlutterBackgroundService().invoke(_commandStart, {
       'id': id,
       'title': title,
       'videoUrl': videoUrl,
@@ -948,8 +957,28 @@ class BackgroundDownloadService {
     FlutterBackgroundService().invoke(_commandPause, {'id': id});
   }
 
-  void resumeDownload(String id) {
-    FlutterBackgroundService().invoke(_commandResume, {'id': id});
+  void resumeDownload(
+    String id, {
+    String? title,
+    String? videoUrl,
+    String? audioUrl,
+    String? subtitleUrl,
+    String? saveDir,
+    String? outputMp4Path,
+    String? fileName,
+    Map<String, String>? headers,
+  }) {
+    FlutterBackgroundService().invoke(_commandResume, {
+      'id': id,
+      if (title != null) 'title': title,
+      if (videoUrl != null) 'videoUrl': videoUrl,
+      if (audioUrl != null) 'audioUrl': audioUrl,
+      if (subtitleUrl != null) 'subtitleUrl': subtitleUrl,
+      if (saveDir != null) 'saveDir': saveDir,
+      if (outputMp4Path != null) 'outputMp4Path': outputMp4Path,
+      if (fileName != null) 'fileName': fileName,
+      if (headers != null) 'headers': headers,
+    });
   }
 
   void cancelDownload(String id) {

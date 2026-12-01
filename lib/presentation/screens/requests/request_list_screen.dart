@@ -93,7 +93,7 @@ class _RequestListScreenState extends ConsumerState<RequestListScreen> {
     if (confirmed != true || !mounted) return;
 
     final service = ref.read(supportServiceProvider);
-    await service.deleteTickets(_selectedIds.toList());
+    final ok = await service.deleteTickets(_selectedIds.toList());
 
     // Invalidate both providers to refresh lists everywhere
     // (user request list, admin inbox, AND floating support modal)
@@ -101,11 +101,15 @@ class _RequestListScreenState extends ConsumerState<RequestListScreen> {
     ref.invalidate(allTicketsProvider);
 
     if (mounted) {
-      CustomToast.show(context, 'Deleted $count request${count > 1 ? 's' : ''}', type: ToastType.success);
-      setState(() {
-        _selectedIds.clear();
-        _selectionMode = false;
-      });
+      if (ok) {
+        CustomToast.show(context, 'Deleted $count request${count > 1 ? 's' : ''}', type: ToastType.success);
+        setState(() {
+          _selectedIds.clear();
+          _selectionMode = false;
+        });
+      } else {
+        CustomToast.show(context, 'Failed to delete request(s)', type: ToastType.error);
+      }
     }
   }
 

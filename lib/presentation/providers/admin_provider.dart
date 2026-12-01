@@ -6,15 +6,18 @@ import '../../domain/models/app_notification.dart';
 import '../../domain/models/manifest_item.dart';
 import '../../domain/models/posting_record.dart';
 import '../../core/services/notification_service.dart';
-import '../../data/local/category_storage.dart';
 import '../../data/repositories/posting_record_repository.dart';
+import '../../main.dart' show supabaseReady;
+import 'auth_provider.dart';
 
-final _supabase = Supabase.instance.client;
+SupabaseClient get _supabase => Supabase.instance.client;
 
 // ─── Admin Status Provider ────────────────────────────────────────────────
-/// Checks if current user is an admin (database-backed)
+/// Checks if current user is an admin (database-backed, reacts to auth changes)
 final isAdminProvider = FutureProvider<bool>((ref) async {
-  final user = _supabase.auth.currentUser;
+  final authUser = ref.watch(authStateProvider).valueOrNull;
+  await supabaseReady.future;
+  final user = authUser ?? safeSupabaseClient?.auth.currentUser;
   if (user == null) return false;
 
   try {
@@ -378,78 +381,6 @@ class AdminService {
     await _supabase.from('admins').delete().eq('id', adminId);
   }
 
-  /// Auto-add recently added items by comparing old vs new index files.
-  /// Returns the count of newly added entries.
-  Future<int> autoAddRecentlyAdded() async {
-    try {
-      final oldItems = await CategoryStorage.instance.loadPreviousIndex();
-      final newItems = await CategoryStorage.instance.loadCategory(CategoryStorage.indexFile);
-
-      if (oldItems.isEmpty || newItems.isEmpty) {
-        debugPrint('[AutoAdd] Old or new index is empty (old=${oldItems.length}, new=${newItems.length})');
-        return 0;
-      }
-
-      // Build set of old IDs (tmdbId-mediaType as unique key)
-      final oldIdSet = <String>{};
-      for (final item in oldItems) {
-        oldIdSet.add('${item.id}-${item.mediaType}');
-      }
-
-      // Find items in new but not in old
-      final newlyAddedItems = <ManifestItem>[];
-      for (final item in newItems) {
-        final key = '${item.id}-${item.mediaType}';
-        if (!oldIdSet.contains(key)) {
-          newlyAddedItems.add(item);
-        }
-      }
-
-      if (newlyAddedItems.isEmpty) return 0;
-
-      // Also check which ones are already in DB to avoid duplicates
-      final existingData = await _supabase
-          .from('notification_entries')
-          .select('tmdb_id')
-          .eq('category', 'recently_released');
-      final existingTmdbIds = <int>{};
-      for (final row in existingData) {
-        final id = row['tmdb_id'];
-        if (id is int) existingTmdbIds.add(id);
-      }
-
-      int addedCount = 0;
-      for (final item in newlyAddedItems) {
-        if (existingTmdbIds.contains(item.id)) continue;
-
-        final entry = NotificationEntry(
-          id: '',
-          tmdbId: item.id,
-          mediaType: item.mediaType,
-          title: item.title,
-          posterUrl: item.posterUrl,
-          backdropUrl: item.backdropUrl,
-          releaseYear: item.releaseYear,
-          voteAverage: item.voteAverage,
-          category: 'recently_released',
-          createdAt: DateTime.now(),
-        );
-
-        try {
-          await _supabase.from('notification_entries').insert(entry.toInsertJson());
-          addedCount++;
-        } catch (e) {
-          debugPrint('[AutoAdd] Failed to insert ${item.title}: $e');
-        }
-      }
-
-      return addedCount;
-    } catch (e) {
-      debugPrint('[AutoAdd] Error: $e');
-      return 0;
-    }
-  }
-
   /// Add an entire batch of posts to a notification category.
   /// Looks up each post's full data from the manifest items list.
   /// Returns the count of newly added entries (skips duplicates).
@@ -585,7 +516,7 @@ class AdminService {
               'media_type': entry.mediaType,
               'release_year': (entry.releaseYear ?? '').toString(),
               'tmdb_id': entry.tmdbId.toString(),
-              'vote_average': (entry.voteAverage ?? 0).toString(),
+              'vote_average': entry.voteAverage.toString(),
             },
             'sent_by': _supabase.auth.currentUser?.id,
           });
@@ -616,7 +547,7 @@ class AdminService {
             'media_type': entry.mediaType,
             'release_year': (entry.releaseYear ?? '').toString(),
             'tmdb_id': entry.tmdbId.toString(),
-            'vote_average': (entry.voteAverage ?? 0).toString(),
+            'vote_average': entry.voteAverage.toString(),
             'type': category,
           };
 

@@ -8,7 +8,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../../core/config/env.dart';
 import '../../domain/models/user_profile.dart';
 import '../../data/local/database.dart';
-import '../../main.dart' show supabaseReady;
+import '../../main.dart' show supabaseReady, hasPersistedSession;
 
 /// Safe lazy getter for SupabaseClient.
 SupabaseClient? get safeSupabaseClient {
@@ -73,6 +73,7 @@ class ProfileNotifier extends AsyncNotifier<UserProfile?> {
 
   Future<UserProfile?> _fetchProfile(String userId) async {
     try {
+      await supabaseReady.future;
       final data = await supabaseClient
           .from('profiles')
           .select()
@@ -80,18 +81,20 @@ class ProfileNotifier extends AsyncNotifier<UserProfile?> {
           .single();
       return UserProfile.fromJson(data);
     } catch (e) {
+      debugPrint('Fetch profile error: $e');
       return null;
     }
   }
 
-  /// Check if a username is unique
+  /// Check if a username is unique (case-insensitive)
   Future<bool> isUsernameUnique(String username) async {
+    await supabaseReady.future;
     final res = await supabaseClient
         .from('profiles')
         .select('username')
-        .eq('username', username)
-        .maybeSingle();
-    return res == null;
+        .ilike('username', username.trim())
+        .limit(1);
+    return res.isEmpty;
   }
 
   /// Signup with Email and Password
@@ -141,11 +144,12 @@ class ProfileNotifier extends AsyncNotifier<UserProfile?> {
         password: password,
       );
       // Persist session flag for instant startup next launch
+      hasPersistedSession = true;
       final prefs = await SharedPreferences.getInstance();
       await prefs.setBool('has_session', true);
       ref.invalidateSelf();
     } catch (e) {
-      print('Sign In Error: $e');
+      debugPrint('Sign In Error: $e');
       rethrow;
     }
   }
@@ -177,6 +181,7 @@ class ProfileNotifier extends AsyncNotifier<UserProfile?> {
         accessToken: accessToken,
       );
       // Persist session flag for instant startup next launch
+      hasPersistedSession = true;
       final prefs = await SharedPreferences.getInstance();
       await prefs.setBool('has_session', true);
       ref.invalidateSelf();
@@ -204,40 +209,70 @@ class ProfileNotifier extends AsyncNotifier<UserProfile?> {
     }
   }
 
-  /// Sign Out with full data wipe (Fresh Start)
+  /// Sign Out and clear user-scoped data while preserving device downloads,
+  /// watch history, update APK pointers, and scraper/domain caches.
   Future<void> signOut() async {
     try {
-      // Wipe all data
       await clearAllAppData();
     } catch (e) {
-      print('Sign out error: $e');
+      debugPrint('Sign out error: $e');
+      hasPersistedSession = false;
       ref.invalidateSelf();
+      rethrow;
     }
   }
 
-  /// Full app data wipe (DB, Prefs, Security, Auth)
+  /// Clears user auth/session data without wiping device-wide downloads,
+  /// watch history, FAB coordinates, or pending APK update files.
   Future<void> clearAllAppData() async {
-    try {
-      // 1. Supabase Sign Out
-      await supabaseClient.auth.signOut();
+    hasPersistedSession = false;
 
-      // 2. Google Sign Out
+    // 1. Supabase Sign Out
+    try {
+      await safeSupabaseClient?.auth.signOut();
+    } catch (e) {
+      debugPrint('Supabase signOut error: $e');
+    }
+
+    // 2. Google Sign Out
+    try {
       final googleSignIn = GoogleSignIn();
       if (await googleSignIn.isSignedIn()) {
         await googleSignIn.signOut();
       }
-
-      // 3. SQLite Wipe
-      await AppDatabase.instance.clearAll();
-
-      // 4. Shared Preferences Wipe
-      final prefs = await SharedPreferences.getInstance();
-      await prefs.clear();
-      
-      ref.invalidateSelf();
     } catch (e) {
-      print('Error during clearAllAppData: $e');
+      debugPrint('Google signOut error: $e');
     }
+
+    // 3. Clear user-scoped SQLite tables (watchlist/continue_watching; keeps tmdb_cache)
+    try {
+      final db = await AppDatabase.instance.database;
+      await db.delete('watchlist');
+      await db.delete('continue_watching');
+    } catch (e) {
+      debugPrint('SQLite user data clear error: $e');
+    }
+
+    // 4. Remove only auth/user-specific SharedPreferences keys
+    // (preserves download_items, daniewatch_watch_history, update_apk_path, etc.)
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      const authKeys = <String>[
+        'has_session',
+        'needs_security_setup',
+        'hidden_tickets_user',
+        'hidden_tickets_admin',
+        'local_notifications',
+        'recent_searches_list',
+      ];
+      for (final key in authKeys) {
+        await prefs.remove(key);
+      }
+    } catch (e) {
+      debugPrint('Prefs user data clear error: $e');
+    }
+
+    ref.invalidateSelf();
   }
 
   /// Reset Password
@@ -313,23 +348,26 @@ class ProfileNotifier extends AsyncNotifier<UserProfile?> {
     if (user == null) return;
 
     final profile = state.valueOrNull;
-    if (profile?.avatarUrl == null) return;
+    final avatarUrl = profile?.avatarUrl;
+    if (avatarUrl == null || avatarUrl.isEmpty) return;
 
-    // Extract file path from URL (Supabase Specific)
-    final uri = Uri.parse(profile!.avatarUrl!);
-    final pathSegments = uri.pathSegments;
-    // Expected format: /storage/v1/object/public/avatars/USER_ID/FILENAME
-    final fileName = pathSegments.sublist(pathSegments.indexOf('avatars') + 1).join('/');
+    // Only delete from Supabase Storage if the URL points to our 'avatars' bucket
+    // (external Google OAuth avatar URLs don't have an 'avatars' bucket path).
+    final uri = Uri.tryParse(avatarUrl);
+    if (uri != null) {
+      final idx = uri.pathSegments.indexOf('avatars');
+      if (idx >= 0 && idx + 1 < uri.pathSegments.length) {
+        final fileName = uri.pathSegments.sublist(idx + 1).join('/');
+        await supabaseClient.storage.from('avatars').remove([fileName]);
+      }
+    }
 
-    // 1. Delete from Storage
-    await supabaseClient.storage.from('avatars').remove([fileName]);
-
-    // 2. Update Profile
+    // Update Profile
     await supabaseClient
         .from('profiles')
         .update({'avatar_url': null})
         .eq('id', user.id);
-    
+
     ref.invalidateSelf();
   }
 }

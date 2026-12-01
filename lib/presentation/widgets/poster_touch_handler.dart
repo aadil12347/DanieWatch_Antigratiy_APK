@@ -201,6 +201,7 @@ class PosterTouchHandlerState extends State<PosterTouchHandler>
       _singleTapTimer = Timer(const Duration(milliseconds: 280), () {
         _lastTapTime = null;
         _lastTapPosition = null;
+        if (!mounted || _isScrolling) return;
         widget.onTap?.call();
       });
     }
@@ -208,6 +209,9 @@ class PosterTouchHandlerState extends State<PosterTouchHandler>
 
   void _onPointerCancel(PointerCancelEvent event) {
     _longPressTimer?.cancel();
+    _singleTapTimer?.cancel();
+    _lastTapTime = null;
+    _lastTapPosition = null;
     if (_state == PosterTouchState.longHolding) {
       widget.onLongHold?.call(false);
     }
@@ -218,6 +222,9 @@ class PosterTouchHandlerState extends State<PosterTouchHandler>
   /// Called by parent scroll containers to cancel active touch states.
   void cancelTouch() {
     _longPressTimer?.cancel();
+    _singleTapTimer?.cancel();
+    _lastTapTime = null;
+    _lastTapPosition = null;
     if (_state == PosterTouchState.longHolding) {
       widget.onLongHold?.call(false);
     }

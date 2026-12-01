@@ -1,3 +1,4 @@
+import 'dart:math' as math;
 import 'dart:ui' as ui;
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
@@ -100,7 +101,9 @@ class _PageDrawerScrubberState extends State<PageDrawerScrubber>
           // Padded by 95px above bottom safe area so the scrubber and popped-out pill NEVER
           // intersect, touch, or go behind the bottom navbar or floating support button!
           final bottomSafe = mediaQuery.padding.bottom + 95.0;
-          final clampedTouchY = _currentScrubberY.clamp(topSafe, screenHeight - bottomSafe);
+          final safeTrackBottom = math.max(topSafe, screenHeight - bottomSafe);
+          final clampedTouchY = _currentScrubberY.clamp(topSafe, safeTrackBottom);
+          final safeCapsuleMaxTop = math.max(topSafe, safeTrackBottom - 48.0);
 
           return Stack(
             fit: StackFit.expand,
@@ -119,7 +122,7 @@ class _PageDrawerScrubberState extends State<PageDrawerScrubber>
                       return CustomPaint(
                         painter: _LiquidCurvedRailPainter(
                           trackTop: topSafe,
-                          trackBottom: screenHeight - bottomSafe,
+                          trackBottom: safeTrackBottom,
                           touchY: clampedTouchY,
                           curveProgress: _curveProgress.value,
                           railColor: Colors.white.withValues(alpha: 0.22),
@@ -135,7 +138,7 @@ class _PageDrawerScrubberState extends State<PageDrawerScrubber>
               // Wrapped in Material to eliminate default yellow double underlines
               Positioned(
                 right: 48,
-                top: (clampedTouchY - 24).clamp(topSafe, screenHeight - bottomSafe - 48),
+                top: (clampedTouchY - 24).clamp(topSafe, safeCapsuleMaxTop),
                 child: IgnorePointer(
                   child: AnimatedBuilder(
                     animation: _curveProgress,
@@ -366,7 +369,8 @@ class _PageDrawerScrubberState extends State<PageDrawerScrubber>
       child: LayoutBuilder(
         builder: (context, constraints) {
           final screenHeight = constraints.maxHeight;
-          final trackHeight = (screenHeight - topSafe - bottomSafe).clamp(100.0, screenHeight);
+          final safeTrackBottom = math.max(topSafe, screenHeight - bottomSafe);
+          final trackHeight = math.max(40.0, safeTrackBottom - topSafe);
 
           // Thumb position along the track
           final currentRatio = widget.totalPages > 1
@@ -385,7 +389,7 @@ class _PageDrawerScrubberState extends State<PageDrawerScrubber>
                   size: Size(48, screenHeight),
                   painter: _RestingRailPainter(
                     trackTop: topSafe,
-                    trackBottom: screenHeight - bottomSafe,
+                    trackBottom: safeTrackBottom,
                     touchY: thumbY,
                     railColor: Colors.white.withValues(alpha: 0.22),
                     activeColor: AppColors.primary,

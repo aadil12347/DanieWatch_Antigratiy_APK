@@ -8,19 +8,19 @@ enum ToastType { success, error, info, warning }
 
 class CustomToast {
   static OverlayEntry? _currentEntry;
-  static Timer? _autoDismissTimer;
 
   static void show(
     BuildContext context,
     String message, {
     ToastType type = ToastType.info,
     IconData? icon,
-    Duration duration = const Duration(milliseconds: 1000),
+    Duration duration = const Duration(milliseconds: 2500),
   }) {
     // 1. Instantly dismiss any existing toast
     dismiss();
 
-    final overlay = Overlay.of(context);
+    final overlay = Overlay.maybeOf(context, rootOverlay: true);
+    if (overlay == null) return;
     
     IconData getIcon() {
       if (icon != null) return icon;
@@ -41,7 +41,8 @@ class CustomToast {
       }
     }
 
-    _currentEntry = OverlayEntry(
+    late final OverlayEntry entry;
+    entry = OverlayEntry(
       builder: (context) {
         return _ToastWidget(
           message: message,
@@ -49,14 +50,17 @@ class CustomToast {
           color: getColor(),
           duration: duration,
           onDismiss: () {
-            _currentEntry?.remove();
-            _currentEntry = null;
+            if (_currentEntry == entry) {
+              entry.remove();
+              _currentEntry = null;
+            }
           },
         );
       },
     );
+    _currentEntry = entry;
 
-    overlay.insert(_currentEntry!);
+    overlay.insert(entry);
   }
 
   static void dismiss() {
@@ -64,8 +68,6 @@ class CustomToast {
       _currentEntry!.remove();
       _currentEntry = null;
     }
-    _autoDismissTimer?.cancel();
-    _autoDismissTimer = null;
   }
 }
 

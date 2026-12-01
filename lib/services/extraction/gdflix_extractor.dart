@@ -7,6 +7,7 @@
 /// 3. Route through each backend to get direct URLs
 ///
 /// Reference: CSX/CineStream/src/main/kotlin/com/megix/Extractors.kt
+library;
 
 import 'dart:convert';
 import 'dart:io';
@@ -16,7 +17,6 @@ import 'models.dart';
 import 'extraction_utils.dart';
 import 'dynamic_urls.dart';
 import 'quality_tags.dart';
-import 'dart:math';
 
 class GDFlixExtractor {
   static const String name = 'GDFlix';
@@ -74,11 +74,9 @@ class GDFlixExtractor {
       final anchors = extractAnchorTags(html);
 
       for (final entry in anchors) {
-        final idAndText = entry.key; // "id|innerHtml"
-        final href = entry.value;
-        final parts = idAndText.split('|');
-        final id = parts[0];
-        final innerText = parts.length > 1 ? parts[1] : '';
+        final id = entry.id;
+        final innerText = entry.innerHtml;
+        final href = entry.href;
 
         if (href.isEmpty || href == '#') continue;
         if (isAdUrl(href)) continue;
@@ -172,22 +170,26 @@ class GDFlixExtractor {
 
     try {
       // First, fetch the page and look for pxl or double atob
-      final request = await client.getUrl(Uri.parse(url));
+      final request = await client
+          .getUrl(Uri.parse(url))
+          .timeout(const Duration(seconds: 12));
       request.headers.set('User-Agent', kUserAgent);
-      final response = await request.close();
-      final html = await response.transform(utf8.decoder).join();
+      final response =
+          await request.close().timeout(const Duration(seconds: 12));
+      final html = await response
+          .transform(utf8.decoder)
+          .join()
+          .timeout(const Duration(seconds: 12));
 
       // Try pxl extraction
       final pxlUrl = extractPxlUrl(html);
       if (pxlUrl != null && pxlUrl.isNotEmpty) {
-        client.close();
         return pxlUrl;
       }
 
       // Try double atob
       final atobUrl = extractDoubleAtob(html);
       if (atobUrl != null && atobUrl.isNotEmpty) {
-        client.close();
         return await resolveFinalUrl(atobUrl);
       }
 
@@ -197,14 +199,15 @@ class GDFlixExtractor {
       while (redirectCount < 10) {
         final uri = Uri.parse(currentUrl);
         if (uri.queryParameters.containsKey('link')) {
-          client.close();
           return uri.queryParameters['link'];
         }
 
-        final req = await client.getUrl(uri);
+        final req =
+            await client.getUrl(uri).timeout(const Duration(seconds: 10));
         req.headers.set('User-Agent', kUserAgent);
         req.followRedirects = false;
-        final resp = await req.close();
+        final resp =
+            await req.close().timeout(const Duration(seconds: 10));
         await resp.drain<void>();
 
         final location = resp.headers.value('location');
@@ -221,13 +224,12 @@ class GDFlixExtractor {
       // Check final URL for link parameter
       final finalUri = Uri.parse(currentUrl);
       if (finalUri.queryParameters.containsKey('link')) {
-        client.close();
         return finalUri.queryParameters['link'];
       }
     } catch (e) {
       debugPrint('[GDFlix] HubCloud redirect error: $e');
     } finally {
-      client.close();
+      client.close(force: true);
     }
     return null;
   }
@@ -249,10 +251,10 @@ class GDFlixExtractor {
     final contentId = idMatch.group(1)!;
 
     try {
-      // Generate website token for account creation
+      // Generate SHA-256 website token for account creation
       final timeSlot = DateTime.now().millisecondsSinceEpoch ~/ 1000 ~/ 14400;
       final rawForCreation = '$kUserAgent::$browserLang::::$timeSlot::$secret';
-      final tokenForCreation = _simpleHash(rawForCreation);
+      final tokenForCreation = sha256Hash(rawForCreation);
 
       // Create anonymous account
       final accountResp = await http.post(
@@ -269,9 +271,9 @@ class GDFlixExtractor {
       final token = accountData['data']?['token'] as String?;
       if (token == null) return links;
 
-      // Generate hashed token
+      // Generate SHA-256 hashed token
       final rawForContent = '$kUserAgent::$browserLang::$token::$timeSlot::$secret';
-      final hashedToken = _simpleHash(rawForContent);
+      final hashedToken = sha256Hash(rawForContent);
 
       // Fetch content
       final contentResp = await http.get(
@@ -315,17 +317,5 @@ class GDFlixExtractor {
     }
 
     return links;
-  }
-
-  /// Simple hash function for Gofile token generation.
-  static String _simpleHash(String input) {
-    // SHA-256 equivalent using dart:convert
-    final bytes = utf8.encode(input);
-    var hash = 0x811c9dc5;
-    for (final b in bytes) {
-      hash ^= b;
-      hash = (hash * 0x01000193) & 0xFFFFFFFF;
-    }
-    return hash.toRadixString(16).padLeft(8, '0');
   }
 }

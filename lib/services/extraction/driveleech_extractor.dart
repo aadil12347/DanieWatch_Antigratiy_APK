@@ -7,6 +7,7 @@
 /// 3. ResumeBot: Extract PHPSESSID + token → POST /download → get direct URL
 ///
 /// Reference: CSX/Moviesmod/src/main/kotlin/com/megix/Utils.kt
+library;
 
 import 'dart:convert';
 import 'dart:io';
@@ -215,18 +216,24 @@ class DriveleechExtractor {
       String url, String sourceName) async {
     final links = <ExtractorLink>[];
 
+    final client = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 12)
+      ..badCertificateCallback = (cert, host, port) => true;
+
     try {
       debugPrint('[$sourceName] ResumeBot: $url');
 
       // Step 1: GET the page, capture PHPSESSID cookie
-      final client = HttpClient()
-        ..connectionTimeout = const Duration(seconds: 15)
-        ..badCertificateCallback = (cert, host, port) => true;
-
-      final request = await client.getUrl(Uri.parse(url));
+      final request = await client
+          .getUrl(Uri.parse(url))
+          .timeout(const Duration(seconds: 12));
       request.headers.set('User-Agent', kUserAgent);
-      final response = await request.close();
-      final html = await response.transform(utf8.decoder).join();
+      final response =
+          await request.close().timeout(const Duration(seconds: 12));
+      final html = await response
+          .transform(utf8.decoder)
+          .join()
+          .timeout(const Duration(seconds: 12));
 
       // Extract PHPSESSID from Set-Cookie header
       String? phpSessionId;
@@ -242,7 +249,6 @@ class DriveleechExtractor {
       });
 
       if (phpSessionId == null) {
-        client.close();
         return links;
       }
 
@@ -251,7 +257,6 @@ class DriveleechExtractor {
           RegExp(r"""formData\.append\('token',\s*'([a-f0-9]+)'\)""");
       final tokenMatch = tokenRegex.firstMatch(html);
       if (tokenMatch == null) {
-        client.close();
         return links;
       }
       final token = tokenMatch.group(1)!;
@@ -261,7 +266,6 @@ class DriveleechExtractor {
           RegExp(r"""fetch\('/download\?id=([a-zA-Z0-9/+]+)'""");
       final pathMatch = pathRegex.firstMatch(html);
       if (pathMatch == null) {
-        client.close();
         return links;
       }
       final downloadPath = pathMatch.group(1)!;
@@ -270,7 +274,9 @@ class DriveleechExtractor {
       final resumeBotBaseUrl = url.split('/download')[0];
       final downloadUrl = '$resumeBotBaseUrl/download?id=$downloadPath';
 
-      final postRequest = await client.postUrl(Uri.parse(downloadUrl));
+      final postRequest = await client
+          .postUrl(Uri.parse(downloadUrl))
+          .timeout(const Duration(seconds: 12));
       postRequest.headers.set('User-Agent', kUserAgent);
       postRequest.headers.set('Accept', '*/*');
       postRequest.headers.set('Origin', resumeBotBaseUrl);
@@ -281,9 +287,12 @@ class DriveleechExtractor {
           ContentType('application', 'x-www-form-urlencoded');
       postRequest.write('token=$token');
 
-      final postResponse = await postRequest.close();
-      final responseBody = await postResponse.transform(utf8.decoder).join();
-      client.close();
+      final postResponse =
+          await postRequest.close().timeout(const Duration(seconds: 12));
+      final responseBody = await postResponse
+          .transform(utf8.decoder)
+          .join()
+          .timeout(const Duration(seconds: 12));
 
       // Step 5: Parse JSON response
       try {
@@ -303,6 +312,8 @@ class DriveleechExtractor {
       }
     } catch (e) {
       debugPrint('[$sourceName] ResumeBot error: $e');
+    } finally {
+      client.close(force: true);
     }
 
     return links;

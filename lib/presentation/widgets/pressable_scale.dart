@@ -70,7 +70,7 @@ class _PressableScaleState extends State<PressableScale>
   void _onPointerDown(PointerDownEvent event) {
     _startPosition = event.position;
     _cancelled = false;
-    setState(() => _isPressed = true);
+    _isPressed = true;
     _animateTo(widget.pressedScale, duration: widget.animateDownDuration);
   }
 
@@ -87,7 +87,7 @@ class _PressableScaleState extends State<PressableScale>
 
   void _onPointerUp(PointerUpEvent event) {
     final wasPressedClean = _isPressed && !_cancelled;
-    setState(() => _isPressed = false);
+    _isPressed = false;
     _animateTo(1.0, duration: widget.animateUpDuration);
     if (wasPressedClean) {
       widget.onTap?.call();
@@ -95,7 +95,7 @@ class _PressableScaleState extends State<PressableScale>
   }
 
   void _onPointerCancel(PointerCancelEvent event) {
-    setState(() => _isPressed = false);
+    _isPressed = false;
     _animateTo(1.0, duration: widget.animateUpDuration);
   }
 

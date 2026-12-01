@@ -2,6 +2,7 @@
 ///
 /// Ported from Cloudstream's ExtractorLink architecture and
 /// CSX's quality/metadata system.
+library;
 
 /// The type of streaming link resolved by an extractor.
 enum LinkType {

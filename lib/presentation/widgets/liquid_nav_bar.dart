@@ -2,7 +2,6 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:google_fonts/google_fonts.dart';
-import 'package:daniewatch_app/core/theme/app_theme.dart';
 
 /// Liquid glass navbar — no pill, no ripple lines.
 /// Active tab gets a white glow behind the icon.
@@ -134,77 +133,84 @@ class _LiquidNavBarContentState extends State<LiquidNavBarContent>
         : 1.0;
 
     return Expanded(
-      child: GestureDetector(
-        onTap: () => _handleTap(index),
-        behavior: HitTestBehavior.opaque,
-        child: SizedBox(
-          height: widget.navHeight,
-          child: Transform.scale(
-            scale: bounce,
-            child: Column(
-              mainAxisAlignment: MainAxisAlignment.center,
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                // Icon with glow behind it — glow is painted via
-                // boxShadow on an empty container, positioned so it
-                // doesn't affect layout.
-                SizedBox(
-                  width: widget.iconSize,
-                  height: widget.iconSize,
-                  child: Stack(
-                    clipBehavior: Clip.none,
-                    alignment: Alignment.center,
-                    children: [
-                      if (glowValue > 0)
-                        Positioned.fill(
-                          child: Center(
-                            child: Container(
-                              width: widget.iconSize * 2,
-                              height: widget.iconSize * 2,
-                              decoration: BoxDecoration(
-                                shape: BoxShape.circle,
-                                boxShadow: [
-                                  BoxShadow(
-                                    color: Colors.white.withValues(
-                                        alpha: 0.50 * glowValue),
-                                    blurRadius: 22 * glowValue,
-                                    spreadRadius: 6 * glowValue,
-                                  ),
-                                  BoxShadow(
-                                    color: Colors.white.withValues(
-                                        alpha: 0.18 * glowValue),
-                                    blurRadius: 38 * glowValue,
-                                    spreadRadius: 12 * glowValue,
-                                  ),
-                                ],
+      child: Semantics(
+        button: true,
+        selected: isSelected,
+        label: _labels[index],
+        child: GestureDetector(
+          onTap: () => _handleTap(index),
+          behavior: HitTestBehavior.opaque,
+          child: SizedBox(
+            height: widget.navHeight,
+            child: Transform.scale(
+              scale: bounce,
+              child: Column(
+                mainAxisAlignment: MainAxisAlignment.center,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  // Icon with glow behind it — glow is painted via
+                  // boxShadow on an empty container, positioned so it
+                  // doesn't affect layout.
+                  SizedBox(
+                    width: widget.iconSize,
+                    height: widget.iconSize,
+                    child: Stack(
+                      clipBehavior: Clip.none,
+                      alignment: Alignment.center,
+                      children: [
+                        if (glowValue > 0)
+                          Positioned.fill(
+                            child: Center(
+                              child: Container(
+                                width: widget.iconSize * 2,
+                                height: widget.iconSize * 2,
+                                decoration: BoxDecoration(
+                                  shape: BoxShape.circle,
+                                  boxShadow: [
+                                    BoxShadow(
+                                      color: Colors.white.withValues(
+                                          alpha: 0.50 * glowValue),
+                                      blurRadius: 22 * glowValue,
+                                      spreadRadius: 6 * glowValue,
+                                    ),
+                                    BoxShadow(
+                                      color: Colors.white.withValues(
+                                          alpha: 0.18 * glowValue),
+                                      blurRadius: 38 * glowValue,
+                                      spreadRadius: 12 * glowValue,
+                                    ),
+                                  ],
+                                ),
                               ),
                             ),
                           ),
+                        Icon(
+                          isSelected ? _activeIcons[index] : _icons[index],
+                          color: isSelected
+                              ? Colors.white
+                              : Colors.white.withValues(alpha: 0.45),
+                          size: widget.iconSize,
                         ),
-                      Icon(
-                        isSelected ? _activeIcons[index] : _icons[index],
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 2),
+                  ExcludeSemantics(
+                    child: Text(
+                      _labels[index],
+                      maxLines: 1,
+                      style: GoogleFonts.inter(
                         color: isSelected
                             ? Colors.white
-                            : Colors.white.withValues(alpha: 0.45),
-                        size: widget.iconSize,
+                            : Colors.white.withValues(alpha: 0.40),
+                        fontSize: widget.labelSize,
+                        fontWeight: isSelected ? FontWeight.w600 : FontWeight.w400,
+                        letterSpacing: -0.2,
                       ),
-                    ],
+                    ),
                   ),
-                ),
-                const SizedBox(height: 2),
-                Text(
-                  _labels[index],
-                  maxLines: 1,
-                  style: GoogleFonts.inter(
-                    color: isSelected
-                        ? Colors.white
-                        : Colors.white.withValues(alpha: 0.40),
-                    fontSize: widget.labelSize,
-                    fontWeight: isSelected ? FontWeight.w600 : FontWeight.w400,
-                    letterSpacing: -0.2,
-                  ),
-                ),
-              ],
+                ],
+              ),
             ),
           ),
         ),

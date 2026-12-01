@@ -6,7 +6,6 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import '../../providers/auth_provider.dart';
-import 'package:daniewatch_app/core/theme/app_theme.dart';
 import 'package:daniewatch_app/core/utils/toast_utils.dart';
 
 enum AuthMode { select, login, signup, forgot, checkEmail, resetPassword }
@@ -357,11 +356,11 @@ class _AuthScreenState extends ConsumerState<AuthScreen> with TickerProviderStat
         
         const SizedBox(height: 16),
         
-        Row(
+        const Row(
           children: [
             Expanded(child: Divider(color: Colors.white12)),
             Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 16),
+              padding: EdgeInsets.symmetric(horizontal: 16),
               child: Text('OR', style: TextStyle(color: Colors.white30, fontSize: 10, letterSpacing: 1)),
             ),
             Expanded(child: Divider(color: Colors.white12)),
@@ -487,7 +486,7 @@ class _AuthScreenState extends ConsumerState<AuthScreen> with TickerProviderStat
           color: Colors.white,
         ),
         decoration: InputDecoration(
-          counterText: "",
+          counterText: '',
           filled: true,
           fillColor: Colors.white.withValues(alpha: 0.05),
           contentPadding: EdgeInsets.zero,

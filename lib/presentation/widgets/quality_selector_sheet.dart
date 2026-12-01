@@ -133,19 +133,15 @@ class _QualitySelectorContentState
   SubtitleTrack? _selectedSubtitle;
   bool _downloadSubtitles = false;
 
-  String? _fetchedSizeText;
   int? _fileSizeBytes;
   String? _resolvedExtension;
-  bool _fetchingSize = false;
 
   Future<void> _fetchActualFileSize(String url, {Map<String, String>? headers}) async {
     if (url.isEmpty) return;
     if (url.startsWith('mock_vcloud://')) return;
-    
+
     if (!mounted) return;
     setState(() {
-      _fetchingSize = true;
-      _fetchedSizeText = 'Fetching size...';
       _fileSizeBytes = null;
     });
 
@@ -253,19 +249,10 @@ class _QualitySelectorContentState
         }
 
         if (contentLength > 0) {
-          final double mb = contentLength / (1024 * 1024);
-          String sizeStr;
-          if (mb >= 1024) {
-            sizeStr = '${(mb / 1024).toStringAsFixed(2)} GB';
-          } else {
-            sizeStr = '${mb.toStringAsFixed(1)} MB';
-          }
           if (mounted) {
             setState(() {
               _fileSizeBytes = contentLength;
-              _fetchedSizeText = sizeStr;
               _resolvedExtension = ext;
-              _fetchingSize = false;
             });
           }
           client.close();
@@ -280,8 +267,6 @@ class _QualitySelectorContentState
     if (mounted) {
       setState(() {
         _fileSizeBytes = null;
-        _fetchedSizeText = null;
-        _fetchingSize = false;
       });
     }
   }
@@ -323,19 +308,19 @@ class _QualitySelectorContentState
       final List<StreamVariant> variants = [];
       resMap.forEach((res, streamUrl) {
         int bandwidth = 1500000; // default 720p
-        String resSize = "1280x720";
+        String resSize = '1280x720';
         if (res.contains('1080')) {
           bandwidth = 3000000;
-          resSize = "1920x1080";
+          resSize = '1920x1080';
         } else if (res.contains('480')) {
           bandwidth = 800000;
-          resSize = "854x480";
+          resSize = '854x480';
         } else if (res.contains('360')) {
           bandwidth = 400000;
-          resSize = "640x360";
+          resSize = '640x360';
         } else if (res.contains('2160') || res.contains('4k')) {
           bandwidth = 8000000;
-          resSize = "3840x2160";
+          resSize = '3840x2160';
         }
         variants.add(StreamVariant(
           url: streamUrl.toString(),
@@ -374,11 +359,6 @@ class _QualitySelectorContentState
       _internalLoading = false;
       _resolvedExtension = null;
       _fileSizeBytes = null;
-      if (_selectedVariant != null && !_selectedVariant!.url.contains('.m3u8')) {
-        _fetchedSizeText = 'Fetching size...';
-      } else {
-        _fetchedSizeText = null;
-      }
     });
 
     if (_selectedVariant != null && !_selectedVariant!.url.contains('.m3u8')) {
@@ -1138,7 +1118,6 @@ class _QualitySelectorContentState
                   if (_selectedVariant != v) {
                     setState(() {
                       _selectedVariant = v;
-                      _fetchedSizeText = 'Fetching size...';
                       _fileSizeBytes = null;
                     });
                     if (!v.url.contains('.m3u8')) {

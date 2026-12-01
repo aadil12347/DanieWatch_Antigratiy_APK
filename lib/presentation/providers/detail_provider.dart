@@ -112,10 +112,12 @@ class StreamingSeasonParams {
       identical(this, other) ||
       other is StreamingSeasonParams &&
           runtimeType == other.runtimeType &&
-          tmdbId == other.tmdbId;
+          tmdbId == other.tmdbId &&
+          mediaType == other.mediaType &&
+          title == other.title;
 
   @override
-  int get hashCode => tmdbId.hashCode;
+  int get hashCode => Object.hash(tmdbId, mediaType, title);
 }
 
 /// Fetches available seasons & episodes from the streaming links JSON.
@@ -155,10 +157,12 @@ class NextdriveEpisodeParams {
       other is NextdriveEpisodeParams &&
           runtimeType == other.runtimeType &&
           tmdbId == other.tmdbId &&
-          seasonNumber == other.seasonNumber;
+          seasonNumber == other.seasonNumber &&
+          title == other.title &&
+          postUrl == other.postUrl;
 
   @override
-  int get hashCode => tmdbId.hashCode ^ seasonNumber.hashCode;
+  int get hashCode => Object.hash(tmdbId, seasonNumber, title, postUrl);
 }
 
 /// Fetches post buttons (seasons, Batch/Zip, episode links) for a detail item.
@@ -444,8 +448,12 @@ final heroItemLogoProvider = FutureProvider.family<String?, ManifestItem>(
         }
       }
 
-      // 5. If still no tmdbId, check if item.id is already a real TMDB ID (< 1,000,000)
-      if (tmdbId == null && item.id > 0 && item.id < 1000000) {
+      // 5. If still no tmdbId, check if item.id is already a real TMDB ID
+      final isLegacyScrapedHash = item.postUrl != null &&
+          item.postUrl!.isNotEmpty &&
+          item.id >= 1000000 &&
+          (item.imdbId == null || item.imdbId!.isEmpty);
+      if (tmdbId == null && ManifestItem.isRealTmdbId(item.id) && !isLegacyScrapedHash) {
         tmdbId = item.id;
       }
 

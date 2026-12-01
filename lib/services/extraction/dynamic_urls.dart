@@ -5,6 +5,7 @@
 ///
 /// Whenever domains change, updating the 'provider_domains' JSON in Supabase
 /// automatically propagates the new domains to all user apps on next startup or live via Realtime.
+library;
 
 import 'dart:async';
 import 'dart:convert';

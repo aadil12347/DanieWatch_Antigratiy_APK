@@ -49,7 +49,7 @@ class _GlowPainter extends BoxPainter {
     final double y = rect.bottom - decoration.inset;
     
     // Added a tiny padding so round caps don't bleed too far out of label
-    final double padding = 2.0;
+    const double padding = 2.0;
     final Offset startPoint = Offset(rect.left + padding, y);
     final Offset endPoint = Offset(rect.right - padding, y);
 

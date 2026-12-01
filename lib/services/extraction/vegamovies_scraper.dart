@@ -4,6 +4,7 @@
 /// and extracts VCloud/HubCloud download links grouped by quality.
 ///
 /// Reference: CSX/VegaMovies/src/main/kotlin/com/megix/VegaMoviesProvider.kt
+library;
 
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
@@ -216,7 +217,7 @@ class VegaMoviesScraper {
             'E0?$episode\\b|Episode\\s*0?$episode\\b',
             caseSensitive: false);
         final seasonPackPattern = RegExp(
-            'S0?${season}[^E]|Season\\s*0?$season\\b|Complete|Pack|Zip',
+            'S0?$season[^E]|Season\\s*0?$season\\b|Complete|Pack|Zip',
             caseSensitive: false);
 
         final isEpisodeMatch = episodePattern.hasMatch(groupTitle);

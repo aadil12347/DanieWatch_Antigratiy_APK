@@ -83,11 +83,17 @@ class BetterPlayerPlugin : FlutterPlugin, ActivityAware, MethodCallHandler {
         activity = binding.activity
     }
 
-    override fun onDetachedFromActivityForConfigChanges() {}
+    override fun onDetachedFromActivityForConfigChanges() {
+        activity = null
+    }
 
-    override fun onReattachedToActivityForConfigChanges(binding: ActivityPluginBinding) {}
+    override fun onReattachedToActivityForConfigChanges(binding: ActivityPluginBinding) {
+        activity = binding.activity
+    }
 
-    override fun onDetachedFromActivity() {}
+    override fun onDetachedFromActivity() {
+        activity = null
+    }
 
     @UnstableApi
     private fun disposeAllPlayers() {
@@ -105,7 +111,10 @@ class BetterPlayerPlugin : FlutterPlugin, ActivityAware, MethodCallHandler {
             return
         }
         when (call.method) {
-            INIT_METHOD -> disposeAllPlayers()
+            INIT_METHOD -> {
+                disposeAllPlayers()
+                result.success(null)
+            }
             CREATE_METHOD -> {
                 val handle = flutterState!!.textureRegistry!!.createSurfaceTexture()
                 val eventChannel = EventChannel(
@@ -135,11 +144,11 @@ class BetterPlayerPlugin : FlutterPlugin, ActivityAware, MethodCallHandler {
             CLEAR_CACHE_METHOD -> clearCache(result)
             else -> {
                 if (call.argument<Any>(TEXTURE_ID_PARAMETER) == null) {
-//                    result.error(
-//                        "Unknown textureId",
-//                        "No video player associated with texture id",
-//                        null
-//                    )
+                    result.error(
+                        "Unknown textureId",
+                        "No video player associated with texture id",
+                        null
+                    )
                     return
                 }
                 val textureId = ((call.argument<Any>(TEXTURE_ID_PARAMETER) as Int?) ?: 0).toLong()
@@ -259,6 +268,7 @@ class BetterPlayerPlugin : FlutterPlugin, ActivityAware, MethodCallHandler {
                 if (mixWitOthers != null) {
                     player.setMixWithOthers(mixWitOthers)
                 }
+                result.success(null)
             }
 
             DISPOSE_METHOD -> {
@@ -461,9 +471,10 @@ class BetterPlayerPlugin : FlutterPlugin, ActivityAware, MethodCallHandler {
     }
 
     private fun enablePictureInPicture(player: BetterPlayer) {
+        val act = activity ?: return
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             player.setupMediaSession(flutterState!!.applicationContext)
-            activity!!.enterPictureInPictureMode(PictureInPictureParams.Builder().setAspectRatio(
+            act.enterPictureInPictureMode(PictureInPictureParams.Builder().setAspectRatio(
                 Rational(16, 9)
             ).build())
             startPictureInPictureListenerTimer(player)
@@ -473,7 +484,7 @@ class BetterPlayerPlugin : FlutterPlugin, ActivityAware, MethodCallHandler {
 
     private fun disablePictureInPicture(player: BetterPlayer) {
         stopPipHandler()
-        activity!!.moveTaskToBack(false)
+        activity?.moveTaskToBack(false)
         player.onPictureInPictureStatusChanged(false)
         player.disposeMediaSession()
     }
@@ -481,15 +492,16 @@ class BetterPlayerPlugin : FlutterPlugin, ActivityAware, MethodCallHandler {
     private fun startPictureInPictureListenerTimer(player: BetterPlayer) {
         pipHandler = Handler(Looper.getMainLooper())
         pipRunnable = Runnable {
-            if (activity!!.isInPictureInPictureMode) {
-                pipHandler!!.postDelayed(pipRunnable!!, 100)
+            val act = activity
+            if (act != null && act.isInPictureInPictureMode) {
+                pipHandler?.postDelayed(pipRunnable!!, 100)
             } else {
                 player.onPictureInPictureStatusChanged(false)
                 player.disposeMediaSession()
                 stopPipHandler()
             }
         }
-        pipHandler!!.post(pipRunnable!!)
+        pipHandler?.post(pipRunnable!!)
     }
 
     private fun dispose(player: BetterPlayer, textureId: Long) {

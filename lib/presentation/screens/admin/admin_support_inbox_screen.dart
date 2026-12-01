@@ -34,6 +34,7 @@ class _AdminSupportInboxScreenState
 
   static const _categoryFilters = [
     {'value': 'all', 'label': 'All Categories'},
+    {'value': 'add_movie_series', 'label': 'Movie / Series'},
     {'value': 'add_movie', 'label': 'Movie'},
     {'value': 'add_tv_show', 'label': 'TV Show'},
     {'value': 'bug_report', 'label': 'Bug'},
@@ -44,6 +45,7 @@ class _AdminSupportInboxScreenState
   static const _statusFilters = [
     {'value': 'all', 'label': 'All Status'},
     {'value': 'new', 'label': 'New'},
+    {'value': 'open', 'label': 'Open'},
     {'value': 'pending', 'label': 'Pending'},
     {'value': 'completed', 'label': 'Completed'},
     {'value': 'rejected', 'label': 'Rejected'},
@@ -152,6 +154,7 @@ class _AdminSupportInboxScreenState
         ],
       ),
     );
+    controller.dispose();
 
     if (result != null && result.isNotEmpty) {
       final service = ref.read(supportServiceProvider);
@@ -216,16 +219,13 @@ class _AdminSupportInboxScreenState
 
     if (confirmed != true || !mounted) return;
 
+    final idsToHide = _selectedIds.toList();
     final service = ref.read(supportServiceProvider);
-    await service.deleteTickets(_selectedIds.toList());
-
-    // Invalidate both providers to refresh lists everywhere
-    // (admin inbox, user request list, AND floating support modal)
-    ref.invalidate(allTicketsProvider);
-    ref.invalidate(userTicketsProvider);
+    await service.hideTickets(idsToHide, isAdmin: true);
+    await loadHiddenTicketIds(ref, isAdmin: true);
 
     if (mounted) {
-      CustomToast.show(context, 'Deleted $count request${count > 1 ? 's' : ''}', type: ToastType.success);
+      CustomToast.show(context, 'Removed $count request${count > 1 ? 's' : ''} from admin view', type: ToastType.success);
       setState(() {
         _selectedIds.clear();
         _selectionMode = false;
@@ -561,7 +561,7 @@ class _AdminSupportInboxScreenState
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
-          Icon(Icons.inbox_rounded, size: 48, color: AppColors.textHint),
+          const Icon(Icons.inbox_rounded, size: 48, color: AppColors.textHint),
           const SizedBox(height: 16),
           Text(
             'No requests found',
@@ -679,7 +679,7 @@ class _AdminTicketCard extends StatelessWidget {
                               fit: BoxFit.cover,
                               placeholder: (_, __) => Center(
                                 child: Text(
-                                  (ticket.username ?? '?')[0].toUpperCase(),
+                                  (ticket.username != null && ticket.username!.isNotEmpty ? ticket.username![0] : '?').toUpperCase(),
                                   style: GoogleFonts.plusJakartaSans(
                                     fontSize: 14,
                                     fontWeight: FontWeight.w700,
@@ -689,7 +689,7 @@ class _AdminTicketCard extends StatelessWidget {
                               ),
                               errorWidget: (_, __, ___) => Center(
                                 child: Text(
-                                  (ticket.username ?? '?')[0].toUpperCase(),
+                                  (ticket.username != null && ticket.username!.isNotEmpty ? ticket.username![0] : '?').toUpperCase(),
                                   style: GoogleFonts.plusJakartaSans(
                                     fontSize: 14,
                                     fontWeight: FontWeight.w700,
@@ -701,7 +701,7 @@ class _AdminTicketCard extends StatelessWidget {
                           )
                         : Center(
                             child: Text(
-                              (ticket.username ?? '?')[0].toUpperCase(),
+                              (ticket.username != null && ticket.username!.isNotEmpty ? ticket.username![0] : '?').toUpperCase(),
                               style: GoogleFonts.plusJakartaSans(
                                 fontSize: 14,
                                 fontWeight: FontWeight.w700,

@@ -360,14 +360,12 @@ class VidNestExtractorService {
         request.followRedirects = false;
         
         // Add custom headers if any
-        if (stream.headers != null) {
-          stream.headers!.forEach((key, val) {
-            request.headers.set(key, val);
-          });
-        }
-        
+        stream.headers.forEach((key, val) {
+          request.headers.set(key, val);
+        });
+              
         // Add standard User-Agent to be realistic
-        if (stream.headers == null || !stream.headers!.containsKey('user-agent')) {
+        if (!stream.headers.containsKey('user-agent')) {
           request.headers.set('User-Agent', 'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36');
         }
 

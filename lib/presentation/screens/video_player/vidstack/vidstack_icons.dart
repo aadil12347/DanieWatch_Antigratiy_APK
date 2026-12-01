@@ -679,45 +679,6 @@ class _CaptionsPainter extends CustomPainter {
       oldDelegate.color != color || oldDelegate.isActive != isActive;
 }
 
-class _SettingsGearPainter extends CustomPainter {
-  final Color color;
-  _SettingsGearPainter({required this.color});
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    final center = Offset(size.width / 2, size.height / 2);
-    final r = size.width * 0.40;
-    final innerR = size.width * 0.16;
-
-    final strokePaint = Paint()
-      ..color = color
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = size.width * 0.09
-      ..strokeCap = StrokeCap.round
-      ..isAntiAlias = true;
-
-    // Center circular hub
-    canvas.drawCircle(center, innerR, strokePaint);
-
-    // 6 outer teeth
-    for (int i = 0; i < 6; i++) {
-      final angle = i * (math.pi / 3);
-      final p1 = Offset(
-        center.dx + (innerR + size.width * 0.06) * math.cos(angle),
-        center.dy + (innerR + size.width * 0.06) * math.sin(angle),
-      );
-      final p2 = Offset(
-        center.dx + r * math.cos(angle),
-        center.dy + r * math.sin(angle),
-      );
-      canvas.drawLine(p1, p2, strokePaint);
-    }
-  }
-
-  @override
-  bool shouldRepaint(_SettingsGearPainter oldDelegate) => oldDelegate.color != color;
-}
-
 class _PipPainter extends CustomPainter {
   final Color color;
   _PipPainter({required this.color});

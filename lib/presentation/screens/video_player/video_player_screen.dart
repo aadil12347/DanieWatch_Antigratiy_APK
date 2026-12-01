@@ -15,7 +15,7 @@ import '../../../pip/pip_controller.dart';
 import '../../../services/peachify_extractor.dart';
 import 'player_controller.dart';
 import 'player_gestures.dart';
-import 'player_overlay.dart';
+import 'vidstack/vidstack_player_overlay.dart';
 
 class VideoPlayerScreen extends ConsumerStatefulWidget {
   final String url;
@@ -77,8 +77,28 @@ class _VideoPlayerScreenState extends ConsumerState<VideoPlayerScreen>
   late final PlayerController _controller;
   String? _resolvedLogoUrl;
   Timer? _progressSaveTimer;
+  Timer? _bgPauseTimer;
   bool _hasStartedPlaying = false;
   bool _isInPipMode = false;
+
+  static final TextStyle _subtitleTextStyle = GoogleFonts.inter(
+    color: Colors.white,
+    fontSize: 14.0,
+    fontWeight: FontWeight.bold,
+    height: 1.25,
+    letterSpacing: 0.1,
+    shadows: const [
+      Shadow(
+        color: Colors.black,
+        blurRadius: 4,
+        offset: Offset(0, 1),
+      ),
+      Shadow(
+        color: Colors.black87,
+        blurRadius: 6,
+      ),
+    ],
+  );
 
   @override
   void initState() {
@@ -104,6 +124,24 @@ class _VideoPlayerScreenState extends ConsumerState<VideoPlayerScreen>
       _saveWatchProgress();
     });
 
+    double? effectiveStartPosition = widget.startPosition;
+    if (effectiveStartPosition == null &&
+        widget.tmdbId > 0 &&
+        ref.read(continueWatchingSettingsProvider)) {
+      final history = ref.read(watchHistoryProvider);
+      for (final h in history) {
+        final sameMedia = h.tmdbId == widget.tmdbId &&
+            (widget.season == null || h.season == widget.season) &&
+            (widget.episode == null || h.episode == widget.episode);
+        if (sameMedia) {
+          if (h.currentTime > 5 && (h.duration <= 0 || h.progress < 0.95)) {
+            effectiveStartPosition = h.currentTime;
+          }
+          break;
+        }
+      }
+    }
+
     // Start playback flow with native ExoPlayer
     _controller.initialize(
       title: widget.title,
@@ -113,8 +151,10 @@ class _VideoPlayerScreenState extends ConsumerState<VideoPlayerScreen>
       imdbId: widget.imdbId,
       season: widget.season,
       episode: widget.episode,
-      directUrl: widget.isDirectLink && widget.url.isNotEmpty ? widget.url : null,
-      startPosition: widget.startPosition,
+      directUrl: (widget.isDirectLink || widget.isOffline) && widget.url.isNotEmpty
+          ? widget.url
+          : null,
+      startPosition: effectiveStartPosition,
       seasonNumbers: widget.seasons,
       streamResolver: widget.streamResolver,
       initialResolutionMap: widget.initialResolutionMap,
@@ -175,10 +215,11 @@ class _VideoPlayerScreenState extends ConsumerState<VideoPlayerScreen>
 
     PipController.instance.onUserLeaveHint = () {
       if (!mounted) return;
-      setState(() {
-        _isInPipMode = true;
-      });
-      _controller.setPipMode(true);
+      // Only enter native PiP when actively playing; never hide controls without
+      // actually entering Android PiP (which previously soft-locked the UI).
+      if (_controller.isPlaying && !_controller.isLocked) {
+        _handlePip();
+      }
     };
 
     PipController.instance.onPipAction = (action) {
@@ -201,15 +242,20 @@ class _VideoPlayerScreenState extends ConsumerState<VideoPlayerScreen>
   }
 
   void _saveWatchProgress() {
-    if (_controller.position == Duration.zero || _controller.duration == Duration.zero) return;
+    if (widget.tmdbId <= 0) return;
+    if (_controller.position == Duration.zero || _controller.duration == Duration.zero) {
+      return;
+    }
 
     try {
+      if (!ref.read(continueWatchingSettingsProvider)) return;
       ref.read(watchHistoryProvider.notifier).saveProgress(
             WatchHistoryItem(
               tmdbId: widget.tmdbId,
               mediaType: widget.mediaType,
               title: widget.title,
               posterUrl: widget.posterUrl,
+              backdropUrl: widget.backdropUrl,
               season: widget.season,
               episode: widget.episode,
               currentTime: _controller.position.inSeconds.toDouble(),
@@ -226,12 +272,25 @@ class _VideoPlayerScreenState extends ConsumerState<VideoPlayerScreen>
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.paused) {
       _saveWatchProgress();
+      // Give Android PiP transition 350ms to settle; if not in PiP, pause audio
+      _bgPauseTimer?.cancel();
+      _bgPauseTimer = Timer(const Duration(milliseconds: 350), () {
+        if (!mounted) return;
+        if (!_isInPipMode &&
+            !PipController.instance.isInPipMode &&
+            _controller.isPlaying) {
+          _controller.pause();
+        }
+      });
+    } else if (state == AppLifecycleState.resumed) {
+      _bgPauseTimer?.cancel();
     }
   }
 
   @override
   void dispose() {
     _saveWatchProgress();
+    _bgPauseTimer?.cancel();
     _progressSaveTimer?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     PipController.instance.onPipModeChanged = null;
@@ -245,62 +304,93 @@ class _VideoPlayerScreenState extends ConsumerState<VideoPlayerScreen>
 
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      backgroundColor: Colors.black,
-      body: ListenableBuilder(
-        listenable: _controller,
-        builder: (context, _) {
-          final isReady = _hasStartedPlaying &&
-              _controller.betterPlayerController != null &&
-              _controller.state != PlaybackState.extracting &&
-              _controller.state != PlaybackState.idle;
+    final screenSize = MediaQuery.sizeOf(context);
+    final screenAspect = screenSize.height > 0
+        ? screenSize.width / screenSize.height
+        : 16.0 / 9.0;
 
-          return Stack(
-            fit: StackFit.expand,
-            children: [
-              // 1. Native ExoPlayer Video Layer (Isolated in RepaintBoundary so UI doesn't force texture re-compositing)
-              if (_controller.betterPlayerController != null)
-                Positioned.fill(
-                  child: RepaintBoundary(
-                    child: Center(
-                      child: AnimatedScale(
-                        scale: _controller.resizeMode == VideoResizeMode.fill ? 1.02 : 1.0,
-                        duration: const Duration(milliseconds: 240),
-                        curve: Curves.easeOutBack,
-                        child: BetterPlayer(
-                          controller: _controller.betterPlayerController!,
+    return PopScope(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, _) {
+        if (didPop) return;
+        if (_controller.isLocked) {
+          // Block accidental system back gesture while screen lock is active
+          return;
+        }
+        if (_controller.isModalOpen) {
+          _controller.setModalOpen(false);
+          return;
+        }
+        _handleBack();
+      },
+      child: Scaffold(
+        backgroundColor: Colors.black,
+        body: ListenableBuilder(
+          listenable: _controller,
+          builder: (context, _) {
+            final bp = _controller.betterPlayerController;
+            if (bp != null) {
+              final targetAspect = _controller.resizeMode == VideoResizeMode.fit
+                  ? null
+                  : screenAspect;
+              if (bp.getAspectRatio() != targetAspect) {
+                bp.setOverriddenAspectRatio(targetAspect);
+              }
+            }
+
+            final isReady = _hasStartedPlaying &&
+                bp != null &&
+                _controller.state != PlaybackState.extracting &&
+                _controller.state != PlaybackState.idle;
+
+            return Stack(
+              fit: StackFit.expand,
+              children: [
+                // 1. Native ExoPlayer Video Layer
+                if (bp != null)
+                  Positioned.fill(
+                    child: RepaintBoundary(
+                      child: Center(
+                        child: AnimatedScale(
+                          scale: _controller.resizeMode == VideoResizeMode.fill
+                              ? 1.02
+                              : 1.0,
+                          duration: const Duration(milliseconds: 240),
+                          curve: Curves.easeOutBack,
+                          child: BetterPlayer(
+                            controller: bp,
+                          ),
                         ),
                       ),
                     ),
                   ),
-                ),
 
-              // 2. Gesture Controls (VLC style) + Vidstack Player Overlay
-              // In PiP mode, completely omit gestures and overlay to never interfere with PiP controls
-              if (isReady && !_isInPipMode)
-                Positioned.fill(
-                  child: RepaintBoundary(
-                    child: PlayerGestures(
-                      controller: _controller,
-                      child: PlayerOverlay(
+                // 2. Gesture Controls + Vidstack Player Overlay
+                if (isReady && !_isInPipMode)
+                  Positioned.fill(
+                    child: RepaintBoundary(
+                      child: PlayerGestures(
                         controller: _controller,
-                        onBack: _handleBack,
-                        onPipTap: _handlePip,
+                        child: VidstackPlayerOverlay(
+                          controller: _controller,
+                          onBack: _handleBack,
+                          onPipTap: _handlePip,
+                        ),
                       ),
                     ),
                   ),
-                ),
 
-              // 3. Subtitle Layer (Vidstack styled, subtle grey pill background, small text at center bottom)
-              if (isReady && !_isInPipMode)
-                _buildSubtitleOverlay(context),
+                // 3. Subtitle Layer
+                if (isReady && !_isInPipMode)
+                  _buildSubtitleOverlay(context),
 
-              // 4. Cinematic Landscape Loading Screen
-              if (!isReady && !_isInPipMode)
-                _buildCinematicLoadingScreen(),
-            ],
-          );
-        },
+                // 4. Cinematic Landscape Loading / Pre-play Error Screen
+                if (!isReady && !_isInPipMode)
+                  _buildCinematicLoadingScreen(),
+              ],
+            );
+          },
+        ),
       ),
     );
   }
@@ -322,10 +412,10 @@ class _VideoPlayerScreenState extends ConsumerState<VideoPlayerScreen>
               Positioned.fill(
                 child: Opacity(
                   opacity: 0.38,
-                  child: Image.network(
-                    backdrop,
+                  child: CachedNetworkImage(
+                    imageUrl: backdrop,
                     fit: BoxFit.cover,
-                    errorBuilder: (_, __, ___) => const SizedBox.expand(),
+                    errorWidget: (_, __, ___) => const SizedBox.expand(),
                   ),
                 ),
               ),
@@ -427,21 +517,46 @@ class _VideoPlayerScreenState extends ConsumerState<VideoPlayerScreen>
                         ),
                       ),
 
-                    // Small Red Spinner Loader or Error
+                    // Small Red Spinner Loader or Retryable Error
                     Padding(
                       padding: const EdgeInsets.only(top: 18),
                       child: _controller.errorMessage != null
                           ? Row(
-                              mainAxisSize: MainAxisSize.min,
                               children: [
-                                const Icon(Icons.error_outline_rounded, color: Colors.redAccent, size: 20),
+                                const Icon(
+                                  Icons.error_outline_rounded,
+                                  color: Colors.redAccent,
+                                  size: 20,
+                                ),
                                 const SizedBox(width: 10),
-                                Text(
-                                  _controller.errorMessage!,
-                                  style: GoogleFonts.inter(
-                                    color: Colors.redAccent,
-                                    fontSize: 13,
-                                    fontWeight: FontWeight.w600,
+                                Flexible(
+                                  child: Text(
+                                    _controller.errorMessage!,
+                                    maxLines: 2,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: GoogleFonts.inter(
+                                      color: Colors.redAccent,
+                                      fontSize: 13,
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(width: 14),
+                                ElevatedButton.icon(
+                                  onPressed: _controller.retry,
+                                  icon: const Icon(Icons.refresh_rounded, size: 16),
+                                  label: const Text('Retry'),
+                                  style: ElevatedButton.styleFrom(
+                                    backgroundColor: AppColors.primary,
+                                    foregroundColor: Colors.white,
+                                    minimumSize: const Size(0, 36),
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 14,
+                                      vertical: 8,
+                                    ),
+                                    shape: RoundedRectangleBorder(
+                                      borderRadius: BorderRadius.circular(8),
+                                    ),
                                   ),
                                 ),
                               ],
@@ -507,12 +622,11 @@ class _VideoPlayerScreenState extends ConsumerState<VideoPlayerScreen>
     Navigator.of(context).pop();
   }
 
-  void _handlePip() {
+  Future<void> _handlePip() async {
     try {
-      // Instantly hide controls and set PiP state before entering native PiP
-      setState(() => _isInPipMode = true);
-      _controller.setPipMode(true);
-      PipController.instance.enterPipMode();
+      await PipController.instance.enterPipMode(
+        isPlaying: _controller.isPlaying,
+      );
     } catch (e) {
       debugPrint('[VideoPlayer] PiP error: $e');
     }
@@ -521,29 +635,7 @@ class _VideoPlayerScreenState extends ConsumerState<VideoPlayerScreen>
 
 
   Widget _buildSubtitleOverlay(BuildContext context) {
-    if (_controller.subtitlesExplicitlyDisabled ||
-        _controller.currentSubtitleSource?.name == 'Off' ||
-        _controller.currentSubtitleSource?.type ==
-            BetterPlayerSubtitlesSourceType.none) {
-      return const SizedBox.shrink();
-    }
-
-    final cues = _controller.currentCues.isNotEmpty
-        ? _controller.currentCues
-        : _controller.activeSubtitleTexts;
-    if (cues.isEmpty) {
-      return const SizedBox.shrink();
-    }
-
-    final cleanCues = <String>[];
-    for (final rawCue in cues) {
-      final clean = rawCue.replaceAll(RegExp(r'<[^>]*>'), '').trim();
-      if (clean.isNotEmpty) {
-        cleanCues.add(clean);
-      }
-    }
-
-    if (cleanCues.isEmpty) {
+    if (!_controller.isSubtitleActive) {
       return const SizedBox.shrink();
     }
 
@@ -552,53 +644,55 @@ class _VideoPlayerScreenState extends ConsumerState<VideoPlayerScreen>
         ? safeBottom + 82.0
         : safeBottom + 20.0;
 
-    return AnimatedPositioned(
-      duration: const Duration(milliseconds: 220),
-      curve: Curves.easeOutCubic,
-      left: 24,
-      right: 24,
-      bottom: bottomPadding,
-      child: RepaintBoundary(
-        child: IgnorePointer(
-          child: Center(
-          child: Container(
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3.5),
-            decoration: BoxDecoration(
-              color: const Color(0x6614151F), // Grey background
-              borderRadius: BorderRadius.circular(4),
-            ),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: cleanCues.map((cleanCue) {
-                return Text(
-                  cleanCue,
-                  textAlign: TextAlign.center,
-                  style: GoogleFonts.inter(
-                    color: Colors.white,
-                    fontSize: 14.0, // Small text
-                    fontWeight: FontWeight.bold, // Bold text
-                    height: 1.25,
-                    letterSpacing: 0.1,
-                    shadows: const [
-                      Shadow(
-                        color: Colors.black,
-                        blurRadius: 4,
-                        offset: Offset(0, 1),
-                      ),
-                      Shadow(
-                        color: Colors.black87,
-                        blurRadius: 6,
-                      ),
-                    ],
+    return ValueListenableBuilder<List<String>>(
+      valueListenable: _controller.subtitleCuesNotifier,
+      builder: (context, cues, _) {
+        if (cues.isEmpty) return const SizedBox.shrink();
+
+        final cleanCues = <String>[];
+        for (final rawCue in cues) {
+          final clean = rawCue.replaceAll(RegExp(r'<[^>]*>'), '').trim();
+          if (clean.isNotEmpty) {
+            cleanCues.add(clean);
+          }
+        }
+        if (cleanCues.isEmpty) return const SizedBox.shrink();
+
+        return AnimatedPositioned(
+          duration: const Duration(milliseconds: 220),
+          curve: Curves.easeOutCubic,
+          left: 24,
+          right: 24,
+          bottom: bottomPadding,
+          child: RepaintBoundary(
+            child: IgnorePointer(
+              child: Center(
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 3.5,
                   ),
-                );
-              }).toList(),
+                  decoration: BoxDecoration(
+                    color: const Color(0x6614151F),
+                    borderRadius: BorderRadius.circular(4),
+                  ),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: cleanCues.map((cleanCue) {
+                      return Text(
+                        cleanCue,
+                        textAlign: TextAlign.center,
+                        style: _subtitleTextStyle,
+                      );
+                    }).toList(),
+                  ),
+                ),
+              ),
             ),
           ),
-        ),
-      ),
-    ),
-  );
-}
+        );
+      },
+    );
+  }
 
 }

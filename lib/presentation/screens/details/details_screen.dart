@@ -1,7 +1,7 @@
 import 'dart:async';
 import 'dart:math' as math;
-import 'dart:convert';
 import 'package:flutter/material.dart';
+import 'package:go_router/go_router.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -21,7 +21,6 @@ import '../../../core/utils/responsive.dart';
 import '../../../data/local/download_manager.dart';
 import '../../../domain/models/content_detail.dart';
 import '../../../domain/models/entry.dart';
-import '../../../services/peachify_extractor.dart';
 import '../../../services/vcloud_extractor.dart';
 import '../../../core/services/deep_link_service.dart';
 import '../../providers/detail_provider.dart';
@@ -53,34 +52,45 @@ class DetailsScreen extends ConsumerStatefulWidget {
 }
 
 class _DetailsScreenState extends ConsumerState<DetailsScreen> {
+  final GlobalKey<_HeroSectionState> _heroKey = GlobalKey<_HeroSectionState>();
+  final TextEditingController _episodeSearchController = TextEditingController();
   int _selectedSeason = 1;
   int _tabIndex = 0; // 0 = Episodes (or Reviews for Movie), 1 = Reviews (or Share for Movie), 2 = Share
   String _episodeSearch = '';
-  bool _crawlerInitiated = false;
+  String? _crawledKey;
+  String? _activePostUrl;
   StreamSubscription<String>? _vcloudUpdatesSub;
   Timer? _vcloudDebounceTimer;
 
-  void _triggerSeriesCrawl(ContentDetail content) {
-    if (_crawlerInitiated || !content.isTv) return;
-    _crawlerInitiated = true;
-    final postUrl = content.postUrl ??
-        MovieSiteScraperService.instance.getPostUrl(content.id) ??
-        MovieSiteScraperService.instance.getPostUrl(widget.tmdbId) ??
-        '';
-    if (postUrl.isNotEmpty) {
-      SeriesVcloudRepository.instance.crawlAllSeasonsVcloud(
-        postUrl: postUrl,
-        prioritySeason: _selectedSeason,
-        posterUrl: content.posterUrl,
-      );
-    } else {
-      SitePostExtractor.instance.findPostUrl(
-        title: content.title,
-        tmdbId: widget.tmdbId,
-        year: content.releaseYear,
-        imdbId: content.imdbId,
-      ).then((pUrl) {
-        if (pUrl != null && pUrl.isNotEmpty) {
+  void _scheduleSeriesCrawlIfNeeded(ContentDetail content) {
+    final key = '${content.id}_${content.mediaType}';
+    if (_crawledKey == key || !content.isTv) return;
+    _crawledKey = key;
+
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final postUrl = content.postUrl ??
+          MovieSiteScraperService.instance.getPostUrl(content.id) ??
+          MovieSiteScraperService.instance.getPostUrl(widget.tmdbId) ??
+          '';
+      if (postUrl.isNotEmpty) {
+        _activePostUrl = postUrl;
+        SeriesVcloudRepository.instance.crawlAllSeasonsVcloud(
+          postUrl: postUrl,
+          prioritySeason: _selectedSeason,
+          posterUrl: content.posterUrl,
+        );
+      } else {
+        SitePostExtractor.instance
+            .findPostUrl(
+          title: content.title,
+          tmdbId: widget.tmdbId,
+          year: content.releaseYear,
+          imdbId: content.imdbId,
+        )
+            .then((pUrl) {
+          if (!mounted || pUrl == null || pUrl.isEmpty) return;
+          _activePostUrl = pUrl;
           MovieSiteScraperService.instance.setPostUrl(content.id, pUrl);
           MovieSiteScraperService.instance.setPostUrl(widget.tmdbId, pUrl);
           SeriesVcloudRepository.instance.crawlAllSeasonsVcloud(
@@ -88,28 +98,25 @@ class _DetailsScreenState extends ConsumerState<DetailsScreen> {
             prioritySeason: _selectedSeason,
             posterUrl: content.posterUrl,
           );
-        }
-      });
-    }
+        });
+      }
+    });
   }
 
   DetailParams get _detailParams =>
       DetailParams(tmdbId: widget.tmdbId, mediaType: widget.mediaType);
 
-  EpisodeParams _getEpisodeParams(ContentDetail? content, {List<int>? availableEpisodeNumbers}) =>
-      EpisodeParams(
-        tmdbId: widget.tmdbId,
-        seasonNumber: _selectedSeason,
-        seasonsData: content?.seasonsData,
-        isAdmin: content?.isAdmin ?? false,
-        availableEpisodeNumbers: availableEpisodeNumbers,
-      );
-
   @override
   void initState() {
     super.initState();
-    _vcloudUpdatesSub = SeriesVcloudRepository.instance.updatesStream.listen((_) {
+    _vcloudUpdatesSub =
+        SeriesVcloudRepository.instance.updatesStream.listen((updatedPostUrl) {
       if (!mounted) return;
+      if (_activePostUrl != null &&
+          _activePostUrl!.isNotEmpty &&
+          updatedPostUrl != _activePostUrl) {
+        return;
+      }
       _vcloudDebounceTimer?.cancel();
       _vcloudDebounceTimer = Timer(const Duration(milliseconds: 600), () {
         if (mounted) setState(() {});
@@ -121,30 +128,37 @@ class _DetailsScreenState extends ConsumerState<DetailsScreen> {
   void dispose() {
     _vcloudDebounceTimer?.cancel();
     _vcloudUpdatesSub?.cancel();
+    _episodeSearchController.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
     final detailAsync = ref.watch(detailProvider(_detailParams));
-    final isInWatchlist = ref.watch(watchlistProvider).maybeWhen(
-          data: (items) => items.any((i) =>
-              i.tmdbId == widget.tmdbId && i.mediaType == widget.mediaType),
-          orElse: () => false,
-        );
+    final isInWatchlist = ref.watch(
+      watchlistProvider.select(
+        (asyncVal) =>
+            asyncVal.valueOrNull?.any(
+              (i) =>
+                  i.tmdbId == widget.tmdbId && i.mediaType == widget.mediaType,
+            ) ??
+            false,
+      ),
+    );
 
     return detailAsync.when(
       loading: () => _buildLoadingScreen(),
       error: (e, _) => _buildErrorScreen(e.toString()),
       data: (content) {
         if (content == null) return _buildErrorScreen('Content not found');
+        _scheduleSeriesCrawlIfNeeded(content);
         return _buildDetailPage(content, isInWatchlist);
       },
     );
   }
 
   Widget _buildDetailPage(ContentDetail content, bool isInWatchlist) {
-    _triggerSeriesCrawl(content);
+    final hPad = Responsive(context).w(8);
     return Scaffold(
       backgroundColor: Colors.black,
       body: CustomAppBar(
@@ -152,76 +166,87 @@ class _DetailsScreenState extends ConsumerState<DetailsScreen> {
         child: CustomScrollView(
           physics: const ClampingScrollPhysics(),
           slivers: [
-            // Hero and Content body combined in a Stack to enforce Z-ordering over the WebView
+            // Hero and header metadata combined in a Stack to enforce Z-ordering over the WebView
             SliverToBoxAdapter(
               child: Stack(
                 clipBehavior: Clip.none,
                 children: [
-                  RepaintBoundary(child: _HeroSection(content: content)),
+                  RepaintBoundary(
+                    child: _HeroSection(key: _heroKey, content: content),
+                  ),
                   Container(
-                    margin: EdgeInsets.only(top: Responsive(context).h(420).clamp(320.0, 520.0) - 40.0),
-                    padding: EdgeInsets.symmetric(horizontal: Responsive(context).w(8)),
+                    margin: EdgeInsets.only(
+                        top: Responsive(context).h(420).clamp(320.0, 520.0) -
+                            40.0),
+                    padding: EdgeInsets.symmetric(horizontal: hPad),
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                    // Logo or Title
-                    if (content.hasLogo)
-                      _buildLogo(content.displayLogoUrl!)
-                    else
-                      Text(
-                        content.cleanTitle,
-                        style: GoogleFonts.plusJakartaSans(
-                          color: AppColors.textPrimary,
-                          fontSize: 32,
-                          fontWeight: FontWeight.w800,
-                          letterSpacing: -1.2,
-                        ),
-                      ),
-                    const SizedBox(height: 12),
+                        // Logo or Title
+                        if (content.hasLogo)
+                          _buildLogo(content.displayLogoUrl!)
+                        else
+                          Text(
+                            content.cleanTitle,
+                            style: GoogleFonts.plusJakartaSans(
+                              color: AppColors.textPrimary,
+                              fontSize: 32,
+                              fontWeight: FontWeight.w800,
+                              letterSpacing: -1.2,
+                            ),
+                          ),
+                        const SizedBox(height: 12),
 
-                    // Meta Row
-                    _buildMetaRow(content),
-                    const SizedBox(height: 12),
+                        // Meta Row
+                        _buildMetaRow(content),
+                        const SizedBox(height: 12),
 
-                    // Genre Chips
-                    if (content.genres != null && content.genres!.isNotEmpty)
-                      _buildGenreChips(content.genres!),
-                    const SizedBox(height: 20),
+                        // Genre Chips
+                        if (content.genres != null &&
+                            content.genres!.isNotEmpty)
+                          _buildGenreChips(content.genres!),
+                        const SizedBox(height: 20),
 
-                    // Action Buttons
-                    _buildActionButtons(content, isInWatchlist),
+                        // Action Buttons
+                        _buildActionButtons(content, isInWatchlist),
 
-                    // Overview
-                    if (content.overview != null &&
-                        content.overview!.isNotEmpty) ...[
-                      const SizedBox(height: 20),
-                      Text(
-                        content.overview!,
-                        style: const TextStyle(
-                          color: AppColors.textSecondary,
-                          fontSize: 14,
-                          height: 1.6,
-                        ),
-                        maxLines: 4,
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                    ],
+                        // Overview
+                        if (content.overview != null &&
+                            content.overview!.isNotEmpty) ...[
+                          const SizedBox(height: 20),
+                          Text(
+                            content.overview!,
+                            style: const TextStyle(
+                              color: AppColors.textSecondary,
+                              fontSize: 14,
+                              height: 1.6,
+                            ),
+                            maxLines: 4,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ],
 
-                    // Cast Section
-                    if (content.castMembers.isNotEmpty) ...[
-                      const SizedBox(height: 24),
-                      _buildActorsSection(content.castMembers),
-                    ],
-                    // ─── Unified Tab Section (Episodes/Reviews/Share) ───
-                    const SizedBox(height: 24),
-                    RepaintBoundary(child: _buildTabSection(content)),
-
-                        const SizedBox(height: 120),
+                        // Cast Section
+                        if (content.castMembers.isNotEmpty) ...[
+                          const SizedBox(height: 24),
+                          _buildActorsSection(content.castMembers),
+                        ],
+                        // ─── Tab Header Bar (Episodes/Reviews/Share) ───
+                        const SizedBox(height: 24),
+                        _buildTabHeaderRow(content),
+                        const SizedBox(height: 16),
                       ],
                     ),
                   ),
                 ],
               ),
+            ),
+
+            // ─── Lazy Sliver Tab Body (Episodes / Reviews / Share) ───
+            ..._buildActiveTabSlivers(content, hPad),
+
+            const SliverToBoxAdapter(
+              child: SizedBox(height: 120),
             ),
           ],
         ),
@@ -261,7 +286,7 @@ class _DetailsScreenState extends ConsumerState<DetailsScreen> {
     items.add(Row(
       mainAxisSize: MainAxisSize.min,
       children: [
-        Icon(Icons.star_rounded, size: 16, color: AppColors.ratingMid),
+        const Icon(Icons.star_rounded, size: 16, color: AppColors.ratingMid),
         const SizedBox(width: 3),
         Text(
           content.voteAverage.toStringAsFixed(1),
@@ -359,34 +384,26 @@ class _DetailsScreenState extends ConsumerState<DetailsScreen> {
 
   // ─── Action Buttons ────────────────────────────────────────────────────────
   Widget _buildActionButtons(ContentDetail content, bool isInWatchlist) {
-    final bool hasWatch = true;
     return Row(
       children: [
         LiquidTapEffect(
-          onTap: hasWatch
-              ? () => _handlePlay(
-                  season: content.isTv ? 1 : null,
-                  episode: content.isTv ? 1 : null)
-              : null,
+          onTap: () => _handlePlay(
+              season: content.isTv ? _selectedSeason : null,
+              episode: content.isTv ? 1 : null),
           child: Container(
             padding: const EdgeInsets.symmetric(horizontal: 28, vertical: 14),
             decoration: BoxDecoration(
-              color: hasWatch
-                  ? AppColors.primary
-                  : AppColors.primary.withValues(alpha: 0.4),
+              color: AppColors.primary,
               borderRadius: BorderRadius.circular(28),
             ),
-            child: Row(
+            child: const Row(
               mainAxisSize: MainAxisSize.min,
               children: [
-                Icon(Icons.play_arrow_rounded,
-                    color: Colors.white.withValues(alpha: hasWatch ? 1.0 : 0.6),
-                    size: 24),
-                const SizedBox(width: 6),
+                Icon(Icons.play_arrow_rounded, color: Colors.white, size: 24),
+                SizedBox(width: 6),
                 Text('Play',
                     style: TextStyle(
-                      color:
-                          Colors.white.withValues(alpha: hasWatch ? 1.0 : 0.6),
+                      color: Colors.white,
                       fontSize: 16,
                       fontWeight: FontWeight.w700,
                     )),
@@ -408,185 +425,40 @@ class _DetailsScreenState extends ConsumerState<DetailsScreen> {
 
         // Download Button (movies only)
         if (content.isMovie) ...[
-          StreamBuilder<DownloadItem>(
-            stream: DownloadManager.instance.updateStream,
-            builder: (context, _) {
-              final match = DownloadManager.instance.downloads.cast<DownloadItem?>().firstWhere(
-                (d) => d!.title == content.title && d.season == 0 && d.episode == 0,
-                orElse: () => null,
-              );
-              final isPaused = match != null && match.status == DownloadStatus.paused;
-              final isActiveDownload = match != null &&
-                  (match.status == DownloadStatus.downloading ||
-                   match.status == DownloadStatus.pending ||
-                   match.status == DownloadStatus.converting ||
-                   match.status == DownloadStatus.paused);
-              final isCompleted = match != null && match.status == DownloadStatus.completed;
-              final progress = match?.progress ?? 0.0;
-
-              if (isCompleted) {
-                return GestureDetector(
-                  onTap: () {
-                    HapticFeedback.lightImpact();
-                    CustomToast.show(context, 'Already Downloaded', type: ToastType.success);
-                  },
-                  child: Container(
-                    width: 48,
-                    height: 48,
-                    decoration: BoxDecoration(
-                      color: Colors.greenAccent.withValues(alpha: 0.12),
-                      shape: BoxShape.circle,
-                      border: Border.all(color: Colors.greenAccent.withValues(alpha: 0.4), width: 1.5),
-                    ),
-                    child: const Icon(Icons.check_circle_rounded, color: Colors.greenAccent, size: 22),
-                  ),
-                );
-              }
-
-              if (isActiveDownload) {
-                return GestureDetector(
-                  onTap: () {
-                    HapticFeedback.lightImpact();
-                    if (match!.is10Gbps) {
-                      CustomToast.show(context, 'Pause/resume not supported for this link', type: ToastType.warning);
-                      return;
-                    }
-                    if (isPaused) {
-                      DownloadManager.instance.resumeDownload(match.id);
-                    } else if (match.status == DownloadStatus.downloading) {
-                      DownloadManager.instance.pauseDownload(match.id);
-                    }
-                  },
-                  child: SizedBox(
-                    width: 48,
-                    height: 48,
-                    child: Stack(
-                      alignment: Alignment.center,
-                      children: [
-                        SizedBox(
-                          width: 38,
-                          height: 38,
-                          child: CircularProgressIndicator(
-                            value: (match?.status == DownloadStatus.pending) ? null : progress,
-                            strokeWidth: 2.5,
-                            color: isPaused ? Colors.orangeAccent : AppColors.primary,
-                            backgroundColor: Colors.white.withValues(alpha: 0.08),
-                          ),
-                        ),
-                        Icon(
-                          match?.is10Gbps == true
-                              ? Icons.arrow_downward_rounded
-                              : (isPaused ? Icons.play_arrow_rounded : Icons.pause_rounded),
-                          color: (isPaused ? Colors.orangeAccent : AppColors.primary).withValues(alpha: 0.7),
-                          size: 18,
-                        ),
-                      ],
-                    ),
-                  ),
-                );
-              }
-
-              return _AnimatedActionButton(
-                icon: Icons.download_rounded,
-                onTap: hasWatch ? () => _startDownload(0, content) : null,
-                isActive: false,
-              );
-            },
+          _DownloadStatusAction(
+            matcher: (d) =>
+                d.season == 0 &&
+                d.episode == 0 &&
+                ((d.tmdbId != null &&
+                        d.tmdbId == widget.tmdbId &&
+                        (d.mediaType == null ||
+                            d.mediaType == widget.mediaType)) ||
+                    d.title == content.title ||
+                    d.title.startsWith('${content.title} ')),
+            completedToast: 'Already Downloaded',
+            onStartTap: () => _startDownload(0, content),
           ),
           const SizedBox(width: 12),
         ],
 
         // Download Button for TV Series (Batch/Zip options)
         if (content.isTv) ...[
-          StreamBuilder<DownloadItem>(
-            stream: DownloadManager.instance.updateStream,
-            builder: (context, _) {
-              final match = DownloadManager.instance.downloads.where(
-                (d) => d.tmdbId == widget.tmdbId && d.season == _selectedSeason && d.fileExtension == 'zip',
-              ).firstOrNull;
-              final isPaused = match != null && match.status == DownloadStatus.paused;
-              final isActiveDownload = match != null &&
-                  (match.status == DownloadStatus.downloading ||
-                   match.status == DownloadStatus.pending ||
-                   match.status == DownloadStatus.converting ||
-                   match.status == DownloadStatus.paused);
-              final isCompleted = match != null && match.status == DownloadStatus.completed;
-              final progress = match?.progress ?? 0.0;
-
-              if (isCompleted) {
-                return GestureDetector(
-                  onTap: () {
-                    HapticFeedback.lightImpact();
-                    CustomToast.show(context, 'Season $_selectedSeason Batch Zip Downloaded', type: ToastType.success);
-                  },
-                  child: Container(
-                    width: 48,
-                    height: 48,
-                    decoration: BoxDecoration(
-                      color: Colors.greenAccent.withValues(alpha: 0.12),
-                      shape: BoxShape.circle,
-                      border: Border.all(color: Colors.greenAccent.withValues(alpha: 0.4), width: 1.5),
-                    ),
-                    child: const Icon(Icons.check_circle_rounded, color: Colors.greenAccent, size: 22),
-                  ),
-                );
-              }
-
-              if (isActiveDownload) {
-                return GestureDetector(
-                  onTap: () {
-                    HapticFeedback.lightImpact();
-                    if (match.is10Gbps) {
-                      CustomToast.show(context, 'Pause/resume not supported for this link', type: ToastType.warning);
-                      return;
-                    }
-                    if (isPaused) {
-                      DownloadManager.instance.resumeDownload(match.id);
-                    } else if (match.status == DownloadStatus.downloading) {
-                      DownloadManager.instance.pauseDownload(match.id);
-                    }
-                  },
-                  child: SizedBox(
-                    width: 48,
-                    height: 48,
-                    child: Stack(
-                      alignment: Alignment.center,
-                      children: [
-                        SizedBox(
-                          width: 38,
-                          height: 38,
-                          child: CircularProgressIndicator(
-                            value: (match.status == DownloadStatus.pending) ? null : progress,
-                            strokeWidth: 2.5,
-                            color: isPaused ? Colors.orangeAccent : AppColors.primary,
-                            backgroundColor: Colors.white.withValues(alpha: 0.08),
-                          ),
-                        ),
-                        Icon(
-                          match.is10Gbps
-                              ? Icons.arrow_downward_rounded
-                              : (isPaused ? Icons.play_arrow_rounded : Icons.pause_rounded),
-                          color: (isPaused ? Colors.orangeAccent : AppColors.primary).withValues(alpha: 0.7),
-                          size: 18,
-                        ),
-                      ],
-                    ),
-                  ),
-                );
-              }
-
-              return _AnimatedActionButton(
-                icon: Icons.download_rounded,
-                onTap: () {
-                  final postUrl = MovieSiteScraperService.instance.getPostUrl(widget.tmdbId);
-                  ref.read(batchZipModalProvider.notifier).state = BatchZipModalState(
-                    isOpen: true,
-                    content: content,
-                    seasonNumber: _selectedSeason,
-                    postUrl: postUrl,
-                  );
-                },
-                isActive: false,
+          _DownloadStatusAction(
+            matcher: (d) =>
+                d.tmdbId == widget.tmdbId &&
+                d.season == _selectedSeason &&
+                (d.fileExtension == '.zip' || d.fileExtension == 'zip'),
+            completedToast:
+                'Season $_selectedSeason Batch Zip Downloaded',
+            onStartTap: () {
+              final postUrl =
+                  MovieSiteScraperService.instance.getPostUrl(widget.tmdbId);
+              ref.read(batchZipModalProvider.notifier).state =
+                  BatchZipModalState(
+                isOpen: true,
+                content: content,
+                seasonNumber: _selectedSeason,
+                postUrl: postUrl,
               );
             },
           ),
@@ -704,6 +576,8 @@ class _DetailsScreenState extends ConsumerState<DetailsScreen> {
                                 ? CachedNetworkImage(
                                     imageUrl: imageUrl,
                                     fit: BoxFit.cover,
+                                    memCacheWidth: 160,
+                                    memCacheHeight: 200,
                                     placeholder: (_, __) => Container(
                                       color: AppColors.surfaceElevated,
                                       child: const Icon(Icons.person_rounded,
@@ -761,33 +635,34 @@ class _DetailsScreenState extends ConsumerState<DetailsScreen> {
     );
   }
 
-  // ─── Unified Tab Section ──────────────────────────────────────────────────
-  Widget _buildTabSection(ContentDetail content) {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
+  // ─── Unified Tab Header & Lazy Slivers ────────────────────────────────────
+  Widget _buildTabHeaderRow(ContentDetail content) {
+    return Row(
       children: [
-        // Tab selector
-        Row(
-          children: [
-            if (content.isTv) ...[
-              _buildTabChip('Episodes', 0),
-              const SizedBox(width: 16),
-            ],
-            _buildTabChip('Reviews', content.isTv ? 1 : 0),
-            const SizedBox(width: 16),
-            _buildTabChip('Share', content.isTv ? 2 : 1),
-          ],
-        ),
-        const SizedBox(height: 16),
-
-        if (content.isTv && _tabIndex == 0)
-          _buildEpisodesTab(content)
-        else if ((content.isTv && _tabIndex == 1) || (!content.isTv && _tabIndex <= 0))
-          _buildReviewsTab()
-        else
-          _buildShareTab(content),
+        if (content.isTv) ...[
+          _buildTabChip('Episodes', 0),
+          const SizedBox(width: 16),
+        ],
+        _buildTabChip('Reviews', content.isTv ? 1 : 0),
+        const SizedBox(width: 16),
+        _buildTabChip('Share', content.isTv ? 2 : 1),
       ],
     );
+  }
+
+  List<Widget> _buildActiveTabSlivers(ContentDetail content, double hPad) {
+    if (content.isTv && _tabIndex == 0) {
+      return _buildEpisodesSlivers(content, hPad);
+    }
+    if ((content.isTv && _tabIndex == 1) || (!content.isTv && _tabIndex <= 0)) {
+      return _buildReviewsSlivers(hPad);
+    }
+    return [
+      SliverPadding(
+        padding: EdgeInsets.symmetric(horizontal: hPad),
+        sliver: SliverToBoxAdapter(child: _buildShareTab(content)),
+      ),
+    ];
   }
 
   Widget _buildTabChip(String label, int index) {
@@ -819,137 +694,227 @@ class _DetailsScreenState extends ConsumerState<DetailsScreen> {
 
 
 
-  // ─── Episodes Tab ─────────────────────────────────────────────────────────
-  Widget _buildEpisodesTab(ContentDetail content) {
-    return Consumer(builder: (context, ref, _) {
-      // 1. Fetch episodes directly from Nextdrive selector page
-      final postUrl = content.postUrl ??
-          MovieSiteScraperService.instance.getPostUrl(content.id) ??
-          MovieSiteScraperService.instance.getPostUrl(widget.tmdbId) ??
-          '';
+  // ─── Episodes Slivers (Lazy SliverList.builder) ───────────────────────────
+  List<Widget> _buildEpisodesSlivers(ContentDetail content, double hPad) {
+    final postUrl = content.postUrl ??
+        MovieSiteScraperService.instance.getPostUrl(content.id) ??
+        MovieSiteScraperService.instance.getPostUrl(widget.tmdbId) ??
+        '';
+    final epParams = NextdriveEpisodeParams(
+      tmdbId: content.id,
+      title: content.title,
+      seasonNumber: _selectedSeason,
+      postUrl: postUrl,
+      posterUrl: content.posterUrl,
+    );
+    final nextdriveAsync = ref.watch(nextdriveEpisodesProvider(epParams));
 
-      final nextdriveAsync = ref.watch(nextdriveEpisodesProvider(
-        NextdriveEpisodeParams(
-          tmdbId: content.id,
-          title: content.title,
-          seasonNumber: _selectedSeason,
-          postUrl: postUrl,
-          posterUrl: content.posterUrl,
+    final slivers = <Widget>[
+      SliverPadding(
+        padding: EdgeInsets.symmetric(horizontal: hPad),
+        sliver: SliverToBoxAdapter(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              _buildSeasonSearchRow(content),
+              const SizedBox(height: 16),
+            ],
+          ),
         ),
-      ));
+      ),
+    ];
 
-      return Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          _buildSeasonSearchRow(content),
-          const SizedBox(height: 16),
-          nextdriveAsync.when(
-            data: (nextdriveEps) {
-              if (nextdriveEps.isNotEmpty) {
-                final filtered = _filterNextdriveEpisodes(nextdriveEps);
-                if (filtered.isEmpty) {
-                  return _buildEmptyTab(Icons.tv_off_rounded, 'No matching episodes');
-                }
-                return Column(
-                  children: filtered
-                      .map((ep) => _buildNextdriveEpisodeCard(ep, content))
-                      .toList(),
-                );
-              }
-              return _buildEmptyTab(Icons.tv_off_rounded,
-                  'No episodes available on Nextdrive for Season $_selectedSeason');
-            },
-            loading: () => const Center(
+    nextdriveAsync.when(
+      data: (nextdriveEps) {
+        if (nextdriveEps.isEmpty) {
+          slivers.add(
+            SliverPadding(
+              padding: EdgeInsets.symmetric(horizontal: hPad),
+              sliver: SliverToBoxAdapter(
+                child: _buildEmptyTab(
+                  Icons.tv_off_rounded,
+                  'No episodes available for Season $_selectedSeason',
+                  onRetry: () =>
+                      ref.invalidate(nextdriveEpisodesProvider(epParams)),
+                ),
+              ),
+            ),
+          );
+          return;
+        }
+        final filtered = _filterNextdriveEpisodes(nextdriveEps);
+        if (filtered.isEmpty) {
+          slivers.add(
+            SliverPadding(
+              padding: EdgeInsets.symmetric(horizontal: hPad),
+              sliver: SliverToBoxAdapter(
+                child: _buildEmptyTab(
+                  Icons.tv_off_rounded,
+                  'No matching episodes',
+                ),
+              ),
+            ),
+          );
+          return;
+        }
+        slivers.add(
+          SliverPadding(
+            padding: EdgeInsets.symmetric(horizontal: hPad),
+            sliver: SliverList.builder(
+              itemCount: filtered.length,
+              itemBuilder: (context, index) =>
+                  _buildNextdriveEpisodeCard(filtered[index], content),
+            ),
+          ),
+        );
+      },
+      loading: () {
+        slivers.add(
+          const SliverToBoxAdapter(
+            child: Center(
               child: Padding(
                 padding: EdgeInsets.all(32),
                 child: CircularProgressIndicator(
                     color: AppColors.primary, strokeWidth: 2),
               ),
             ),
-            error: (err, _) => _buildEmptyTab(Icons.error_outline,
-                'Could not load episodes for Season $_selectedSeason'),
           ),
-        ],
-      );
-    });
+        );
+      },
+      error: (err, _) {
+        slivers.add(
+          SliverPadding(
+            padding: EdgeInsets.symmetric(horizontal: hPad),
+            sliver: SliverToBoxAdapter(
+              child: _buildEmptyTab(
+                Icons.error_outline,
+                'Could not load episodes for Season $_selectedSeason',
+                onRetry: () =>
+                    ref.invalidate(nextdriveEpisodesProvider(epParams)),
+              ),
+            ),
+          ),
+        );
+      },
+    );
+
+    return slivers;
   }
 
-
-
-  // ─── Reviews Tab ──────────────────────────────────────────────────────────
-  Widget _buildReviewsTab() {
+  // ─── Reviews Slivers (Lazy SliverList.builder) ────────────────────────────
+  List<Widget> _buildReviewsSlivers(double hPad) {
     final reviewsAsync = ref.watch(reviewsProvider(_detailParams));
     return reviewsAsync.when(
-      loading: () => const Center(
-        child: Padding(
-          padding: EdgeInsets.all(32),
-          child: CircularProgressIndicator(color: AppColors.primary, strokeWidth: 2),
+      loading: () => [
+        const SliverToBoxAdapter(
+          child: Center(
+            child: Padding(
+              padding: EdgeInsets.all(32),
+              child: CircularProgressIndicator(
+                  color: AppColors.primary, strokeWidth: 2),
+            ),
+          ),
         ),
-      ),
-      error: (e, _) => _buildEmptyTab(Icons.error_outline, 'Could not load reviews'),
+      ],
+      error: (e, _) => [
+        SliverPadding(
+          padding: EdgeInsets.symmetric(horizontal: hPad),
+          sliver: SliverToBoxAdapter(
+            child: _buildEmptyTab(
+              Icons.error_outline,
+              'Could not load reviews',
+              onRetry: () => ref.invalidate(reviewsProvider(_detailParams)),
+            ),
+          ),
+        ),
+      ],
       data: (reviews) {
         if (reviews.isEmpty) {
-          return _buildEmptyTab(Icons.rate_review_outlined, 'No reviews yet');
-        }
-        return Column(
-          children: reviews.map((review) {
-            return Container(
-              margin: const EdgeInsets.only(bottom: 16),
-              padding: const EdgeInsets.all(16),
-              decoration: BoxDecoration(
-                color: Colors.white.withValues(alpha: 0.04),
-                borderRadius: BorderRadius.circular(16),
-                border: Border.all(color: Colors.white.withValues(alpha: 0.06)),
+          return [
+            SliverPadding(
+              padding: EdgeInsets.symmetric(horizontal: hPad),
+              sliver: SliverToBoxAdapter(
+                child: _buildEmptyTab(
+                    Icons.rate_review_outlined, 'No reviews yet'),
               ),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Row(
+            ),
+          ];
+        }
+        return [
+          SliverPadding(
+            padding: EdgeInsets.symmetric(horizontal: hPad),
+            sliver: SliverList.builder(
+              itemCount: reviews.length,
+              itemBuilder: (context, index) {
+                final review = reviews[index];
+                return Container(
+                  margin: const EdgeInsets.only(bottom: 16),
+                  padding: const EdgeInsets.all(16),
+                  decoration: BoxDecoration(
+                    color: Colors.white.withValues(alpha: 0.04),
+                    borderRadius: BorderRadius.circular(16),
+                    border:
+                        Border.all(color: Colors.white.withValues(alpha: 0.06)),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      CircleAvatar(
-                        radius: 18,
-                        backgroundColor: AppColors.primary.withValues(alpha: 0.15),
-                        child: Text(
-                          review.author.isNotEmpty ? review.author[0].toUpperCase() : '?',
-                          style: const TextStyle(color: AppColors.primary, fontWeight: FontWeight.bold),
-                        ),
-                      ),
-                      const SizedBox(width: 12),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              review.author,
+                      Row(
+                        children: [
+                          CircleAvatar(
+                            radius: 18,
+                            backgroundColor:
+                                AppColors.primary.withValues(alpha: 0.15),
+                            child: Text(
+                              review.author.isNotEmpty
+                                  ? review.author[0].toUpperCase()
+                                  : '?',
                               style: const TextStyle(
-                                color: AppColors.textPrimary,
-                                fontWeight: FontWeight.w600,
-                                fontSize: 14,
-                              ),
+                                  color: AppColors.primary,
+                                  fontWeight: FontWeight.bold),
                             ),
-                            if (review.rating != null)
-                              Row(
-                                children: [
-                                  const Icon(Icons.star_rounded, color: AppColors.ratingMid, size: 14),
-                                  const SizedBox(width: 4),
-                                  Text(
-                                    '${review.rating!.toStringAsFixed(0)}/10',
-                                    style: const TextStyle(color: AppColors.textSecondary, fontSize: 12),
+                          ),
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  review.author,
+                                  style: const TextStyle(
+                                    color: AppColors.textPrimary,
+                                    fontWeight: FontWeight.w600,
+                                    fontSize: 14,
                                   ),
-                                ],
-                              ),
-                          ],
-                        ),
+                                ),
+                                if (review.rating != null)
+                                  Row(
+                                    children: [
+                                      const Icon(Icons.star_rounded,
+                                          color: AppColors.ratingMid, size: 14),
+                                      const SizedBox(width: 4),
+                                      Text(
+                                        '${review.rating!.toStringAsFixed(0)}/10',
+                                        style: const TextStyle(
+                                            color: AppColors.textSecondary,
+                                            fontSize: 12),
+                                      ),
+                                    ],
+                                  ),
+                              ],
+                            ),
+                          ),
+                        ],
                       ),
+                      const SizedBox(height: 12),
+                      _ExpandableReviewContent(content: review.content),
                     ],
                   ),
-                  const SizedBox(height: 12),
-                  _ExpandableReviewContent(content: review.content),
-                ],
-              ),
-            );
-          }).toList(),
-        );
+                );
+              },
+            ),
+          ),
+        ];
       },
     );
   }
@@ -988,6 +953,8 @@ class _DetailsScreenState extends ConsumerState<DetailsScreen> {
                             : 'https://image.tmdb.org/t/p/w200${content.posterUrl}',
                         width: 56,
                         height: 80,
+                        memCacheWidth: 120,
+                        memCacheHeight: 170,
                         fit: BoxFit.cover,
                         errorWidget: (_, __, ___) => Container(
                           width: 56, height: 80,
@@ -1086,39 +1053,12 @@ class _DetailsScreenState extends ConsumerState<DetailsScreen> {
     );
   }
 
-  Widget _buildShareAction(IconData icon, String label, VoidCallback onTap) {
-    return Column(
-      children: [
-        GestureDetector(
-          onTap: () {
-            HapticFeedback.lightImpact();
-            onTap();
-          },
-          child: Container(
-            width: 56,
-            height: 56,
-            decoration: BoxDecoration(
-              color: AppColors.primary,
-              shape: BoxShape.circle,
-              boxShadow: [
-                BoxShadow(
-                  color: AppColors.primary.withValues(alpha: 0.3),
-                  blurRadius: 12,
-                  offset: const Offset(0, 4),
-                ),
-              ],
-            ),
-            child: Icon(icon, color: Colors.white, size: 24),
-          ),
-        ),
-        const SizedBox(height: 8),
-        Text(label, style: const TextStyle(color: AppColors.textSecondary, fontSize: 12)),
-      ],
-    );
-  }
-
   // ─── Empty State Helper ───────────────────────────────────────────────────
-  Widget _buildEmptyTab(IconData icon, String message) {
+  Widget _buildEmptyTab(
+    IconData icon,
+    String message, {
+    VoidCallback? onRetry,
+  }) {
     return Center(
       child: Padding(
         padding: const EdgeInsets.symmetric(vertical: 40),
@@ -1128,8 +1068,20 @@ class _DetailsScreenState extends ConsumerState<DetailsScreen> {
             const SizedBox(height: 12),
             Text(
               message,
+              textAlign: TextAlign.center,
               style: TextStyle(color: AppColors.textMuted.withValues(alpha: 0.6), fontSize: 15),
             ),
+            if (onRetry != null) ...[
+              const SizedBox(height: 14),
+              TextButton.icon(
+                onPressed: onRetry,
+                icon: const Icon(Icons.refresh_rounded, color: AppColors.primary, size: 18),
+                label: const Text(
+                  'Retry',
+                  style: TextStyle(color: AppColors.primary, fontWeight: FontWeight.w600),
+                ),
+              ),
+            ],
           ],
         ),
       ),
@@ -1204,6 +1156,7 @@ class _DetailsScreenState extends ConsumerState<DetailsScreen> {
             child: Material(
               color: Colors.transparent,
               child: TextField(
+                controller: _episodeSearchController,
                 onChanged: (v) => setState(() => _episodeSearch = v),
                 style: const TextStyle(color: Colors.white, fontSize: 14),
                 decoration: InputDecoration(
@@ -1213,6 +1166,16 @@ class _DetailsScreenState extends ConsumerState<DetailsScreen> {
                       fontSize: 14),
                   prefixIcon: const Icon(Icons.search_rounded,
                       color: AppColors.textMuted, size: 18),
+                  suffixIcon: _episodeSearch.isNotEmpty
+                      ? IconButton(
+                          icon: const Icon(Icons.close_rounded,
+                              color: AppColors.textMuted, size: 16),
+                          onPressed: () {
+                            _episodeSearchController.clear();
+                            setState(() => _episodeSearch = '');
+                          },
+                        )
+                      : null,
                   border: InputBorder.none,
                   contentPadding: const EdgeInsets.symmetric(vertical: 12),
                   isDense: true,
@@ -1222,271 +1185,6 @@ class _DetailsScreenState extends ConsumerState<DetailsScreen> {
           ),
         ),
       ],
-    );
-  }
-
-  List<EpisodeData> _filterEpisodes(List<EpisodeData> episodes) {
-    if (_episodeSearch.isEmpty) return episodes;
-    final q = _episodeSearch.toLowerCase();
-    return episodes.where((ep) {
-      final title = ep.title?.toLowerCase() ?? '';
-      final desc = ep.description?.toLowerCase() ?? '';
-      return title.contains(q) || desc.contains(q);
-    }).toList();
-  }
-
-  Widget _buildEpisodeCard(EpisodeData episode, ContentDetail content) {
-    final hasPlayLink = true;
-    final epNum = episode.episodeNumber ?? 0;
-
-    return PressableScale(
-      child: Container(
-        margin: const EdgeInsets.only(bottom: 12),
-        padding: const EdgeInsets.all(8),
-        decoration: BoxDecoration(
-          color: Colors.white.withValues(alpha: 0.04),
-          borderRadius: BorderRadius.circular(12),
-          border: Border.all(color: Colors.white.withValues(alpha: 0.06)),
-        ),
-        child: Row(
-          crossAxisAlignment: CrossAxisAlignment.center,
-          children: [
-            // ── Play area: thumbnail + episode info ──
-            Expanded(
-              child: GestureDetector(
-                behavior: HitTestBehavior.opaque,
-                onTap: hasPlayLink
-                    ? () => _handlePlay(
-                        season: _selectedSeason, episode: epNum)
-                    : () => _showToastError(
-                        'No play link available for ${episode.title}'),
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.center,
-                  children: [
-                    // Thumbnail with episode number
-                    Stack(
-                      children: [
-                        ClipRRect(
-                          borderRadius: BorderRadius.circular(8),
-                          child: SizedBox(
-                            width: 140,
-                            height: 85,
-                            child: episode.thumbnailUrl != null &&
-                                    episode.thumbnailUrl!.isNotEmpty
-                                ? CachedNetworkImage(
-                                    imageUrl: episode.thumbnailUrl!,
-                                    fit: BoxFit.cover,
-                                    placeholder: (_, __) =>
-                                        Container(color: AppColors.surfaceElevated),
-                                    errorWidget: (_, __, ___) => Container(
-                                      color: AppColors.surfaceElevated,
-                                      child: const Icon(Icons.play_circle_outline,
-                                          color: AppColors.textMuted),
-                                    ),
-                                  )
-                                : (content.posterUrl != null && content.posterUrl!.isNotEmpty
-                                    ? CachedNetworkImage(
-                                        imageUrl: content.posterUrl!,
-                                        fit: BoxFit.cover,
-                                        placeholder: (_, __) =>
-                                            Container(color: AppColors.surfaceElevated),
-                                        errorWidget: (_, __, ___) => Container(
-                                          color: AppColors.surfaceElevated,
-                                          child: const Icon(Icons.play_circle_fill,
-                                              color: AppColors.textMuted, size: 32),
-                                        ),
-                                      )
-                                    : Container(
-                                        color: AppColors.surfaceElevated,
-                                        child: const Icon(Icons.play_circle_fill,
-                                            color: AppColors.textMuted, size: 32),
-                                      )),
-                          ),
-                        ),
-                        Positioned(
-                          left: 6,
-                          top: 6,
-                          child: Container(
-                            padding:
-                                const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                            decoration: BoxDecoration(
-                              color: Colors.black.withValues(alpha: 0.8),
-                              borderRadius: BorderRadius.circular(4),
-                            ),
-                            child: Text('E$epNum',
-                                style: const TextStyle(
-                                    color: Colors.white,
-                                    fontSize: 12,
-                                    fontWeight: FontWeight.w700)),
-                          ),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(width: 16),
-
-                    // Episode info
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        children: [
-                          Text(
-                            episode.title ?? 'Episode $epNum',
-                            style: TextStyle(
-                              color: hasPlayLink ? Colors.white : AppColors.textMuted,
-                              fontSize: 15,
-                              fontWeight: FontWeight.w600,
-                            ),
-                            maxLines: 2,
-                            overflow: TextOverflow.ellipsis,
-                          ),
-                          if (episode.runtime != null) ...[
-                            const SizedBox(height: 6),
-                            Text('${episode.runtime}m',
-                                style: TextStyle(
-                                    color: AppColors.textMuted.withValues(alpha: 0.6),
-                                    fontSize: 12)),
-                          ],
-                        ],
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-
-            // Vertical Divider
-            Container(
-              height: 40,
-              width: 1,
-              color: Colors.white10,
-              margin: const EdgeInsets.symmetric(horizontal: 12),
-            ),
-
-            // Download button — state-aware (idle / downloading / done)
-            StreamBuilder<DownloadItem>(
-              stream: DownloadManager.instance.updateStream,
-              builder: (context, _) {
-                final match = DownloadManager.instance.downloads.cast<DownloadItem?>().firstWhere(
-                  (d) => d!.title == content.title && d.season == _selectedSeason && d.episode == epNum,
-                  orElse: () => null,
-                );
-                final isPaused = match != null && match.status == DownloadStatus.paused;
-                final isActiveDownload = match != null &&
-                    (match.status == DownloadStatus.downloading ||
-                     match.status == DownloadStatus.pending ||
-                     match.status == DownloadStatus.converting ||
-                     match.status == DownloadStatus.paused);
-                final isCompleted = match != null && match.status == DownloadStatus.completed;
-                final progress = match?.progress ?? 0.0;
-
-                if (isCompleted) {
-                  // ── Green checkmark ──
-                  return GestureDetector(
-                    onTap: () {
-                      HapticFeedback.lightImpact();
-                      CustomToast.show(context, 'Already Downloaded', type: ToastType.success);
-                    },
-                    child: Container(
-                      width: 44,
-                      height: 44,
-                      decoration: BoxDecoration(
-                        color: Colors.greenAccent.withValues(alpha: 0.12),
-                        borderRadius: BorderRadius.circular(12),
-                        border: Border.all(color: Colors.greenAccent.withValues(alpha: 0.4), width: 1.2),
-                      ),
-                      child: const Icon(Icons.check_circle_rounded, color: Colors.greenAccent, size: 22),
-                    ),
-                  );
-                }
-
-                if (isActiveDownload) {
-                  // ── Animated progress ring with pause/resume + percentage ──
-                  final pctText = (progress * 100).toStringAsFixed(2);
-                  return GestureDetector(
-                    onTap: () {
-                      HapticFeedback.lightImpact();
-                      if (match!.is10Gbps) {
-                        CustomToast.show(context, 'Pause/resume not supported for this link', type: ToastType.warning);
-                        return;
-                      }
-                      if (isPaused) {
-                        DownloadManager.instance.resumeDownload(match.id);
-                      } else if (match.status == DownloadStatus.downloading) {
-                        DownloadManager.instance.pauseDownload(match.id);
-                      }
-                    },
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        SizedBox(
-                          width: 44,
-                          height: 44,
-                          child: Stack(
-                            alignment: Alignment.center,
-                            children: [
-                              SizedBox(
-                                width: 36,
-                                height: 36,
-                                child: CircularProgressIndicator(
-                                  value: (match?.status == DownloadStatus.pending) ? null : progress,
-                                  strokeWidth: 2.5,
-                                  color: isPaused ? Colors.orangeAccent : AppColors.primary,
-                                  backgroundColor: Colors.white.withValues(alpha: 0.08),
-                                ),
-                              ),
-                              Icon(
-                                match?.is10Gbps == true
-                                    ? Icons.arrow_downward_rounded
-                                    : (isPaused ? Icons.play_arrow_rounded : Icons.pause_rounded),
-                                color: (isPaused ? Colors.orangeAccent : AppColors.primary).withValues(alpha: 0.7),
-                                size: 18,
-                              ),
-                            ],
-                          ),
-                        ),
-                        const SizedBox(height: 2),
-                        Text(
-                          '$pctText%',
-                          style: TextStyle(
-                            color: isPaused ? Colors.orangeAccent : AppColors.primary,
-                            fontSize: 9,
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                      ],
-                    ),
-                  );
-                }
-
-                // ── Default download button ──
-                return GestureDetector(
-                  onTap: hasPlayLink
-                      ? () => _startDownload(epNum, content, episodeRuntime: episode.runtime)
-                      : () => _showToastError('No play/download link available'),
-                  child: Container(
-                    width: 44,
-                    height: 44,
-                    decoration: BoxDecoration(
-                      color: hasPlayLink ? AppColors.surfaceElevated : Colors.transparent,
-                      borderRadius: BorderRadius.circular(12),
-                      border: Border.all(
-                        color: hasPlayLink ? AppColors.primary.withValues(alpha: 0.5) : Colors.transparent,
-                        width: 1.2,
-                      ),
-                    ),
-                    child: Icon(
-                      Icons.download_rounded,
-                      color: hasPlayLink ? AppColors.primary : AppColors.textMuted.withValues(alpha: 0.3),
-                      size: 22,
-                    ),
-                  ),
-                );
-              },
-            ),
-          ],
-        ),
-      ),
     );
   }
 
@@ -1540,6 +1238,8 @@ class _DetailsScreenState extends ConsumerState<DetailsScreen> {
                                 ? CachedNetworkImage(
                                     imageUrl: episode.thumbnailUrl!,
                                     fit: BoxFit.cover,
+                                    memCacheWidth: 280,
+                                    memCacheHeight: 170,
                                     placeholder: (_, __) =>
                                         Container(color: AppColors.surfaceElevated),
                                     errorWidget: (_, __, ___) => Container(
@@ -1553,6 +1253,8 @@ class _DetailsScreenState extends ConsumerState<DetailsScreen> {
                                     ? CachedNetworkImage(
                                         imageUrl: content.posterUrl!,
                                         fit: BoxFit.cover,
+                                        memCacheWidth: 280,
+                                        memCacheHeight: 170,
                                         placeholder: (_, __) => Container(
                                             color: AppColors.surfaceElevated),
                                         errorWidget: (_, __, ___) => Container(
@@ -1625,151 +1327,25 @@ class _DetailsScreenState extends ConsumerState<DetailsScreen> {
               margin: const EdgeInsets.symmetric(horizontal: 12),
             ),
 
-            // Download button — state-aware
-            StreamBuilder<DownloadItem>(
-              stream: DownloadManager.instance.updateStream,
-              builder: (context, _) {
-                final match = DownloadManager.instance.downloads
-                    .cast<DownloadItem?>()
-                    .firstWhere(
-                      (d) =>
-                          d!.title.contains(content.title) &&
-                          d.season == _selectedSeason &&
-                          d.episode == epNum,
-                      orElse: () => null,
-                    );
-                final isPaused =
-                    match != null && match.status == DownloadStatus.paused;
-                final isActiveDownload = match != null &&
-                    (match.status == DownloadStatus.downloading ||
-                        match.status == DownloadStatus.pending ||
-                        match.status == DownloadStatus.converting ||
-                        match.status == DownloadStatus.paused);
-                final isCompleted =
-                    match != null && match.status == DownloadStatus.completed;
-                final progress = match?.progress ?? 0.0;
-
-                if (isCompleted) {
-                  return GestureDetector(
-                    onTap: () {
-                      HapticFeedback.lightImpact();
-                      CustomToast.show(context, 'Already Downloaded',
-                          type: ToastType.success);
-                    },
-                    child: Container(
-                      width: 44,
-                      height: 44,
-                      decoration: BoxDecoration(
-                        color: Colors.greenAccent.withValues(alpha: 0.12),
-                        borderRadius: BorderRadius.circular(12),
-                        border: Border.all(
-                            color: Colors.greenAccent.withValues(alpha: 0.4),
-                            width: 1.2),
-                      ),
-                      child: const Icon(Icons.check_circle_rounded,
-                          color: Colors.greenAccent, size: 22),
-                    ),
-                  );
-                }
-
-                if (isActiveDownload) {
-                  final pctText = (progress * 100).toStringAsFixed(2);
-                  return GestureDetector(
-                    onTap: () {
-                      HapticFeedback.lightImpact();
-                      if (match!.is10Gbps) {
-                        CustomToast.show(context, 'Pause/resume not supported for this link', type: ToastType.warning);
-                        return;
-                      }
-                      if (isPaused) {
-                        DownloadManager.instance.resumeDownload(match.id);
-                      } else if (match.status == DownloadStatus.downloading) {
-                        DownloadManager.instance.pauseDownload(match.id);
-                      }
-                    },
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        SizedBox(
-                          width: 44,
-                          height: 44,
-                          child: Stack(
-                            alignment: Alignment.center,
-                            children: [
-                              SizedBox(
-                                width: 36,
-                                height: 36,
-                                child: CircularProgressIndicator(
-                                  value: (match?.status == DownloadStatus.pending)
-                                      ? null
-                                      : progress,
-                                  strokeWidth: 2.5,
-                                  color: isPaused
-                                      ? Colors.orangeAccent
-                                      : AppColors.primary,
-                                  backgroundColor:
-                                      Colors.white.withValues(alpha: 0.08),
-                                ),
-                              ),
-                              Icon(
-                                match?.is10Gbps == true
-                                    ? Icons.arrow_downward_rounded
-                                    : (isPaused
-                                        ? Icons.play_arrow_rounded
-                                        : Icons.pause_rounded),
-                                color: (isPaused
-                                        ? Colors.orangeAccent
-                                        : AppColors.primary)
-                                    .withValues(alpha: 0.7),
-                                size: 18,
-                              ),
-                            ],
-                          ),
-                        ),
-                        const SizedBox(height: 2),
-                        Text(
-                          '$pctText%',
-                          style: TextStyle(
-                            color: isPaused
-                                ? Colors.orangeAccent
-                                : AppColors.primary,
-                            fontSize: 9,
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                      ],
-                    ),
-                  );
-                }
-
-                return GestureDetector(
-                  onTap: () => _startDownload(
-                    episode.episodeNumber ?? episode.index,
-                    content,
-                    episodeRuntime: content.runtime,
-                    nextdriveVcloudUrl: episode.vcloudUrl,
-                    nextdriveAltUrls: episode.alternativeUrls,
-                    episode: episode,
-                  ),
-                  child: Container(
-                    width: 44,
-                    height: 44,
-                    decoration: BoxDecoration(
-                      color: AppColors.surfaceElevated,
-                      borderRadius: BorderRadius.circular(12),
-                      border: Border.all(
-                        color: AppColors.primary.withValues(alpha: 0.5),
-                        width: 1.2,
-                      ),
-                    ),
-                    child: const Icon(
-                      Icons.download_rounded,
-                      color: AppColors.primary,
-                      size: 22,
-                    ),
-                  ),
-                );
-              },
+            // Download button — state-aware (scoped stream so only matching episode rebuilds)
+            _DownloadStatusAction(
+              isEpisodeStyle: true,
+              matcher: (d) =>
+                  d.season == _selectedSeason &&
+                  d.episode == epNum &&
+                  d.fileExtension != '.zip' &&
+                  d.fileExtension != 'zip' &&
+                  ((d.tmdbId != null && d.tmdbId == widget.tmdbId) ||
+                      d.title.contains(content.title)),
+              completedToast: 'Already Downloaded',
+              onStartTap: () => _startDownload(
+                epNum,
+                content,
+                episodeRuntime: content.runtime,
+                nextdriveVcloudUrl: episode.vcloudUrl,
+                nextdriveAltUrls: episode.alternativeUrls,
+                episode: episode,
+              ),
             ),
           ],
         ),
@@ -1785,6 +1361,7 @@ class _DetailsScreenState extends ConsumerState<DetailsScreen> {
   Future<void> _handleNextdrivePlay(
       NextdriveEpisode episode, ContentDetail content) async {
     HapticFeedback.lightImpact();
+    _heroKey.currentState?.pauseTrailer();
 
     // Build display title: "Content Title - Episode X" or "Content Title"
     final displayTitle = '${content.title} — ${episode.title}';
@@ -1965,125 +1542,6 @@ class _DetailsScreenState extends ConsumerState<DetailsScreen> {
     );
   }
 
-  /// Handles download for Nextdrive episode.
-  Future<void> _handleNextdriveDownload(
-      NextdriveEpisode episode, ContentDetail content) async {
-    HapticFeedback.mediumImpact();
-    CustomToast.show(context, 'Resolving download link...',
-        type: ToastType.info);
-
-    try {
-      final res =
-          await SitePostExtractor.instance.resolveVcloudStream(
-        episode.vcloudUrl,
-        alternativeUrls: episode.alternativeUrls,
-      );
-      String? downloadUrl = res.bestDownloadUrl;
-      String providerName = 'V-Cloud';
-
-      if (downloadUrl == null || !_isDirectMediaUrl(downloadUrl)) {
-        final servers = await VcloudExtractorService().extractVcloud(episode.vcloudUrl);
-        if (servers.containsKey('Server 2') && _isDirectMediaUrl(servers['Server 2']!)) {
-          downloadUrl = servers['Server 2'];
-          providerName = 'FSLv2 Server';
-        } else if (servers.containsKey('Server 1') && _isDirectMediaUrl(servers['Server 1']!)) {
-          downloadUrl = servers['Server 1'];
-          providerName = 'FSL Server';
-        } else if (servers.containsKey('PixelServer') && _isDirectMediaUrl(servers['PixelServer']!)) {
-          downloadUrl = servers['PixelServer'];
-          providerName = 'PixelDrain Server';
-        }
-      }
-
-      if (!mounted) return;
-
-      if (downloadUrl != null && downloadUrl.isNotEmpty && _isDirectMediaUrl(downloadUrl)) {
-        final item = await DownloadManager.instance.startDownload(
-          url: downloadUrl,
-          title: '${content.title} ${episode.title}',
-          season: _selectedSeason,
-          episode: episode.episodeNumber ?? episode.index,
-          posterUrl: episode.thumbnailUrl ?? content.posterUrl,
-          context: context,
-          fileExtension: downloadUrl.contains('.zip') ? 'zip' : 'mkv',
-          tmdbId: widget.tmdbId,
-          mediaType: widget.mediaType,
-          providerName: providerName,
-          originalEmbedUrl: episode.vcloudUrl,
-        );
-        if (item != null && mounted) {
-          _showDownloadStartedToast(item);
-        }
-      } else {
-        _showToastError('Could not resolve direct download link.');
-      }
-    } catch (e) {
-      if (mounted) {
-        _showToastError('Download error: $e');
-      }
-    }
-  }
-
-  /// Displays dialog when online streaming is unavailable (no FSLv2 or FSL).
-  void _showOnlinePlaybackUnavailableDialog({
-    required ContentDetail content,
-    required String episodeTitle,
-    required VoidCallback onDownload,
-  }) {
-    showDialog(
-      context: context,
-      builder: (dialogContext) {
-        return AlertDialog(
-          backgroundColor: const Color(0xFF16161E),
-          shape:
-              RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-          title: const Row(
-            children: [
-              Icon(Icons.info_outline_rounded,
-                  color: Colors.orangeAccent, size: 24),
-              SizedBox(width: 8),
-              Expanded(
-                child: Text(
-                  'Online Streaming Unavailable',
-                  style: TextStyle(
-                      color: Colors.white,
-                      fontSize: 17,
-                      fontWeight: FontWeight.bold),
-                ),
-              ),
-            ],
-          ),
-          content: Text(
-            'Online fast streaming (FSLv2 / FSL) is currently unavailable for $episodeTitle.\n\nDirect download is available for this title. Would you like to download it now?',
-            style: const TextStyle(
-                color: AppColors.textSecondary, fontSize: 14, height: 1.5),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(dialogContext).pop(),
-              child: const Text('Cancel',
-                  style: TextStyle(color: AppColors.textMuted)),
-            ),
-            ElevatedButton(
-              style: ElevatedButton.styleFrom(
-                backgroundColor: AppColors.primary,
-                shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(10)),
-              ),
-              onPressed: () {
-                Navigator.of(dialogContext).pop();
-                onDownload();
-              },
-              child: const Text('Download Now',
-                  style: TextStyle(
-                      color: Colors.white, fontWeight: FontWeight.bold)),
-            ),
-          ],
-        );
-      },
-    );
-  }
-
   void _toggleWatchlist(ContentDetail content, bool currentIsInWatchlist) {
     HapticFeedback.lightImpact();
 
@@ -2173,7 +1631,7 @@ class _DetailsScreenState extends ConsumerState<DetailsScreen> {
       title: content.title,
       isLoading: !hasDirectSeed,
       season: content.isMovie ? null : _selectedSeason,
-      episode: content.isMovie ? null : episodeNumber,
+      episode: content.isMovie ? null : targetEpNum,
       isMovie: content.isMovie,
       fallbackQuality: content.result,
       fallbackLanguage: content.language,
@@ -2316,7 +1774,7 @@ class _DetailsScreenState extends ConsumerState<DetailsScreen> {
       onSelectResolution: (chosenRes) => _executeDownloadResolution(
         chosenRes: chosenRes,
         content: content,
-        episodeNumber: episodeNumber,
+        episodeNumber: targetEpNum,
         actualRuntime: actualRuntime,
         nextdriveVcloudUrl: nextdriveVcloudUrl,
         nextdriveAltUrls: nextdriveAltUrls,
@@ -2429,15 +1887,19 @@ class _DetailsScreenState extends ConsumerState<DetailsScreen> {
   }
 
   bool _isDirectMediaUrl(String url) {
-    if (url.isEmpty) return false;
+    if (url.isEmpty || !url.startsWith('http')) return false;
     final l = url.toLowerCase();
-    if (l.contains('vcloud.fit') ||
-        l.contains('vcloud.zip') ||
+    if (l.contains('vcloud.') ||
+        l.contains('v-cloud.') ||
         (l.contains('hubcloud') && l.contains('/drive/')) ||
         (l.contains('download.php') && !l.contains('token=')) ||
         l.contains('nexdrive') ||
+        l.contains('nextdrive') ||
         l.contains('vgmlink') ||
         l.contains('gdflix') ||
+        l.contains('gdlink') ||
+        l.contains('driveleech') ||
+        l.contains('driveseed') ||
         l.contains('vegadrive') ||
         l.contains('filebee') ||
         (l.endsWith('.php') && !l.contains('token=')) ||
@@ -2448,17 +1910,18 @@ class _DetailsScreenState extends ConsumerState<DetailsScreen> {
         l.contains('r2.dev') ||
         l.contains('fsl') ||
         l.contains('fslv2') ||
+        l.contains('fastdl') ||
+        l.contains('gpdl') ||
+        l.contains('workers.dev') ||
         l.contains('googleusercontent.com') ||
         l.contains('pixeldrain.com/api/file/') ||
         l.contains('pixeldrain.dev/api/file/') ||
+        l.contains('token=') ||
         l.contains('.mp4') ||
         l.contains('.mkv') ||
         l.contains('.zip') ||
         l.contains('.m3u8') ||
-        l.contains('video') ||
-        l.contains('stream') ||
-        l.contains('download') ||
-        l.startsWith('http');
+        l.contains('.webm');
   }
 
   Future<void> _executeDownloadResolution({
@@ -2481,7 +1944,7 @@ class _DetailsScreenState extends ConsumerState<DetailsScreen> {
     if (targetUrl == null || targetUrl.isEmpty) {
       if (mounted) {
         ref.read(downloadModalProvider.notifier).update(
-          (s) => s.copyWith(extractingResolution: null),
+          (s) => s.copyWith(clearExtractingResolution: true),
         );
         _showToastError('No link available for $chosenRes');
       }
@@ -2576,7 +2039,7 @@ class _DetailsScreenState extends ConsumerState<DetailsScreen> {
 
     if (downloadUrl == null || !_isDirectMediaUrl(downloadUrl)) {
       ref.read(downloadModalProvider.notifier).update(
-        (s) => s.copyWith(extractingResolution: null),
+        (s) => s.copyWith(clearExtractingResolution: true),
       );
       _showToastError('Could not extract download link for $chosenRes.');
       return;
@@ -2591,7 +2054,7 @@ class _DetailsScreenState extends ConsumerState<DetailsScreen> {
     final downloadTitle = '${content.title} $chosenRes DanieWatch';
 
     try {
-      final item = await DownloadManager.instance.startDownload(
+      await DownloadManager.instance.startDownload(
         url: downloadUrl,
         title: downloadTitle,
         season: content.isMovie ? 0 : _selectedSeason,
@@ -2607,7 +2070,7 @@ class _DetailsScreenState extends ConsumerState<DetailsScreen> {
         originalEmbedUrl: targetUrl,
         fileSizeBytes: fileSizeBytes,
       );
-      if (item != null && mounted) {
+      if (mounted) {
         CustomToast.show(
           context,
           'Download started',
@@ -2622,20 +2085,10 @@ class _DetailsScreenState extends ConsumerState<DetailsScreen> {
     }
   }
 
-  void _showDownloadStartedToast(DownloadItem item) {
-    if (!mounted) return;
-
-    CustomToast.show(
-      context,
-      'Download started',
-      type: ToastType.info,
-      icon: Icons.download_done_rounded,
-    );
-  }
-
   // ─── Playback ──────────────────────────────────────────────────────────────
   Future<void> _handlePlay({int? season, int? episode}) async {
     HapticFeedback.lightImpact();
+    _heroKey.currentState?.pauseTrailer();
 
     final content = ref.read(detailProvider(_detailParams)).valueOrNull;
     if (content == null) return;
@@ -3090,14 +2543,6 @@ class _DetailsScreenState extends ConsumerState<DetailsScreen> {
   }
 
 
-  Future<void> _handleDownload(String url) async {
-    HapticFeedback.mediumImpact();
-    final content = ref.read(detailProvider(_detailParams)).valueOrNull;
-    if (content != null) {
-      _startDownload(0, content);
-    }
-  }
-
   void _showToastError(String message) {
     if (mounted) {
       CustomToast.show(
@@ -3127,7 +2572,13 @@ class _DetailsScreenState extends ConsumerState<DetailsScreen> {
               top: 16,
               left: 16,
               child: IconButton(
-                onPressed: () => Navigator.of(context).maybePop(),
+                onPressed: () {
+                  if (context.canPop()) {
+                    context.pop();
+                  } else {
+                    context.go('/home');
+                  }
+                },
                 style: IconButton.styleFrom(
                   backgroundColor: Colors.white.withValues(alpha: 0.06),
                   padding: const EdgeInsets.all(12),
@@ -3235,7 +2686,13 @@ class _DetailsScreenState extends ConsumerState<DetailsScreen> {
                             height: 50,
                             constraints: const BoxConstraints(maxWidth: 160),
                             child: OutlinedButton(
-                              onPressed: () => Navigator.of(context).maybePop(),
+                              onPressed: () {
+                                if (context.canPop()) {
+                                  context.pop();
+                                } else {
+                                  context.go('/home');
+                                }
+                              },
                               style: OutlinedButton.styleFrom(
                                 side: BorderSide(
                                   color: Colors.white.withValues(alpha: 0.15),
@@ -3588,7 +3045,7 @@ class _ExpandableReviewContentState extends State<_ExpandableReviewContent> {
 class _HeroSection extends StatefulWidget {
   final ContentDetail content;
 
-  const _HeroSection({required this.content});
+  const _HeroSection({super.key, required this.content});
 
   @override
   State<_HeroSection> createState() => _HeroSectionState();
@@ -3608,7 +3065,7 @@ class _HeroSectionState extends State<_HeroSection> {
   @override
   void initState() {
     super.initState();
-    _extractVideoId();
+    _extractVideoId(notify: false);
     // PERF: Delay heavy Chromium WebView creation until after the screen entrance transition finishes (700ms)
     // Guarantees 120 FPS buttery smooth opening of the detail page
     _trailerInitTimer = Timer(const Duration(milliseconds: 700), () {
@@ -3622,8 +3079,40 @@ class _HeroSectionState extends State<_HeroSection> {
   void didUpdateWidget(covariant _HeroSection oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.content.trailerUrl != widget.content.trailerUrl) {
-      _extractVideoId();
+      final prevId = _videoId;
+      _extractVideoId(notify: true);
+      if (_videoId != prevId && _videoId != null && _webViewController != null) {
+        _webViewController!.loadUrl(
+          urlRequest: URLRequest(
+            url: WebUri('https://m.youtube.com/watch?v=$_videoId'),
+          ),
+        );
+      }
     }
+  }
+
+  /// Pause and mute the trailer WebView before opening the full-screen video player.
+  void pauseTrailer() {
+    if (_webViewController == null) return;
+    try {
+      if (!_isMuted && mounted) {
+        setState(() => _isMuted = true);
+      }
+      _webViewController!.evaluateJavascript(source: '''
+        (function() {
+          var videos = document.querySelectorAll('video');
+          videos.forEach(function(v) {
+            v.muted = true;
+            v.volume = 0;
+            v.pause();
+          });
+          var player = document.getElementById('movie_player');
+          if (player && typeof player.pauseVideo === 'function') {
+            player.pauseVideo();
+          }
+        })();
+      ''');
+    } catch (_) {}
   }
 
   @override
@@ -3637,12 +3126,12 @@ class _HeroSectionState extends State<_HeroSection> {
     super.dispose();
   }
 
-  void _extractVideoId() {
+  void _extractVideoId({bool notify = true}) {
     final url = widget.content.trailerUrl;
+    String? id;
     if (url != null && url.isNotEmpty) {
       // Extract video ID from various YouTube URL formats
       final uri = Uri.tryParse(url);
-      String? id;
       if (uri != null) {
         if (uri.host.contains('youtu.be')) {
           id = uri.pathSegments.isNotEmpty ? uri.pathSegments.first : null;
@@ -3658,17 +3147,17 @@ class _HeroSectionState extends State<_HeroSection> {
         final match = regex.firstMatch(url);
         id = match?.group(1);
       }
-      setState(() {
-        _videoId = id;
-        _hasTrailer = id != null && id.isNotEmpty;
-        _trailerReady = false;
-      });
+    }
+    void apply() {
+      _videoId = id;
+      _hasTrailer = id != null && id.isNotEmpty;
+      _trailerReady = false;
+    }
+
+    if (notify && mounted) {
+      setState(apply);
     } else {
-      setState(() {
-        _videoId = null;
-        _hasTrailer = false;
-        _trailerReady = false;
-      });
+      apply();
     }
   }
 
@@ -3782,15 +3271,15 @@ class _HeroSectionState extends State<_HeroSection> {
       (function() {
         var videos = document.querySelectorAll('video');
         videos.forEach(function(v) {
-          v.muted = ${_isMuted};
+          v.muted = $_isMuted;
           v.volume = ${_isMuted ? 0 : 1};
           // Explicitly call play case it paused during mute/unmute
-          if (!${_isMuted}) v.play().catch(function(){});
+          if (!$_isMuted) v.play().catch(function(){});
         });
         
         var player = document.getElementById('movie_player');
         if (player) {
-          if (${_isMuted}) {
+          if ($_isMuted) {
             if (typeof player.mute === 'function') player.mute();
             if (typeof player.setVolume === 'function') player.setVolume(0);
           } else {
@@ -3972,6 +3461,187 @@ class _HeroSectionState extends State<_HeroSection> {
       child: Center(
         child: Icon(Icons.movie_outlined, color: AppColors.textMuted.withValues(alpha: 0.3), size: 80),
       ),
+    );
+  }
+}
+
+/// Reusable state-aware download button that scopes stream updates to ONLY
+/// the matching [DownloadItem], eliminating 50-episode rebuild storms on progress ticks.
+class _DownloadStatusAction extends StatelessWidget {
+  final bool Function(DownloadItem) matcher;
+  final VoidCallback onStartTap;
+  final String completedToast;
+  final bool isEpisodeStyle;
+
+  const _DownloadStatusAction({
+    required this.matcher,
+    required this.onStartTap,
+    required this.completedToast,
+    this.isEpisodeStyle = false,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return StreamBuilder<DownloadItem>(
+      stream: DownloadManager.instance.updateStream.where(matcher),
+      builder: (context, _) {
+        final match =
+            DownloadManager.instance.downloads.where(matcher).firstOrNull;
+        final isPaused =
+            match != null && match.status == DownloadStatus.paused;
+        final isActiveDownload = match != null &&
+            (match.status == DownloadStatus.downloading ||
+                match.status == DownloadStatus.pending ||
+                match.status == DownloadStatus.converting ||
+                match.status == DownloadStatus.paused);
+        final isCompleted =
+            match != null && match.status == DownloadStatus.completed;
+        final progress = match?.progress ?? 0.0;
+        final size = isEpisodeStyle ? 44.0 : 48.0;
+        final ringSize = isEpisodeStyle ? 36.0 : 38.0;
+
+        if (isCompleted) {
+          return Semantics(
+            button: true,
+            label: completedToast,
+            child: GestureDetector(
+              onTap: () {
+                HapticFeedback.lightImpact();
+                CustomToast.show(context, completedToast,
+                    type: ToastType.success);
+              },
+              child: Container(
+                width: size,
+                height: size,
+                decoration: BoxDecoration(
+                  color: Colors.greenAccent.withValues(alpha: 0.12),
+                  shape: isEpisodeStyle ? BoxShape.rectangle : BoxShape.circle,
+                  borderRadius:
+                      isEpisodeStyle ? BorderRadius.circular(12) : null,
+                  border: Border.all(
+                    color: Colors.greenAccent.withValues(alpha: 0.4),
+                    width: isEpisodeStyle ? 1.2 : 1.5,
+                  ),
+                ),
+                child: const Icon(Icons.check_circle_rounded,
+                    color: Colors.greenAccent, size: 22),
+              ),
+            ),
+          );
+        }
+
+        if (isActiveDownload) {
+          final isConverting = match.status == DownloadStatus.converting;
+          final pctText = (progress * 100).toStringAsFixed(0);
+          final indicator = SizedBox(
+            width: size,
+            height: size,
+            child: Stack(
+              alignment: Alignment.center,
+              children: [
+                SizedBox(
+                  width: ringSize,
+                  height: ringSize,
+                  child: CircularProgressIndicator(
+                    value: (match.status == DownloadStatus.pending)
+                        ? null
+                        : progress,
+                    strokeWidth: 2.5,
+                    color: isPaused ? Colors.orangeAccent : AppColors.primary,
+                    backgroundColor: Colors.white.withValues(alpha: 0.08),
+                  ),
+                ),
+                Icon(
+                  (match.is10Gbps || isConverting)
+                      ? Icons.arrow_downward_rounded
+                      : (isPaused
+                          ? Icons.play_arrow_rounded
+                          : Icons.pause_rounded),
+                  color: (isPaused ? Colors.orangeAccent : AppColors.primary)
+                      .withValues(alpha: 0.7),
+                  size: 18,
+                ),
+              ],
+            ),
+          );
+
+          return Semantics(
+            button: true,
+            label: isPaused ? 'Resume download' : 'Pause download',
+            child: GestureDetector(
+              onTap: () {
+                HapticFeedback.lightImpact();
+                if (isConverting) return;
+                if (match.is10Gbps) {
+                  CustomToast.show(
+                    context,
+                    'Pause/resume not supported for this link',
+                    type: ToastType.warning,
+                  );
+                  return;
+                }
+                if (isPaused) {
+                  DownloadManager.instance.resumeDownload(match.id);
+                } else if (match.status == DownloadStatus.downloading) {
+                  DownloadManager.instance.pauseDownload(match.id);
+                }
+              },
+              child: isEpisodeStyle
+                  ? Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        indicator,
+                        const SizedBox(height: 2),
+                        Text(
+                          isConverting ? 'Mux' : '$pctText%',
+                          style: TextStyle(
+                            color: isPaused
+                                ? Colors.orangeAccent
+                                : AppColors.primary,
+                            fontSize: 9,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ],
+                    )
+                  : indicator,
+            ),
+          );
+        }
+
+        if (isEpisodeStyle) {
+          return Semantics(
+            button: true,
+            label: 'Download episode',
+            child: GestureDetector(
+              onTap: onStartTap,
+              child: Container(
+                width: 44,
+                height: 44,
+                decoration: BoxDecoration(
+                  color: AppColors.surfaceElevated,
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(
+                    color: AppColors.primary.withValues(alpha: 0.5),
+                    width: 1.2,
+                  ),
+                ),
+                child: const Icon(
+                  Icons.download_rounded,
+                  color: AppColors.primary,
+                  size: 22,
+                ),
+              ),
+            ),
+          );
+        }
+
+        return _AnimatedActionButton(
+          icon: Icons.download_rounded,
+          onTap: onStartTap,
+          isActive: false,
+        );
+      },
     );
   }
 }

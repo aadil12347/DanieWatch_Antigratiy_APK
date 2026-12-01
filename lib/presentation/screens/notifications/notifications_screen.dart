@@ -161,13 +161,13 @@ class _NotificationsScreenState extends ConsumerState<NotificationsScreen> {
       child: Column(
         mainAxisAlignment: MainAxisAlignment.center,
         children: [
-          LiquidGlass(
+          const LiquidGlass(
             isCircular: true,
             intensity: GlassIntensity.medium,
             enableAnimatedBorder: false,
             enableTouchRipple: false,
-            padding: const EdgeInsets.all(24),
-            child: const Icon(
+            padding: EdgeInsets.all(24),
+            child: Icon(
               Icons.notifications_off_outlined,
               color: AppColors.textMuted,
               size: 48,
@@ -388,22 +388,23 @@ class _GroupedNotificationCardState extends ConsumerState<_GroupedNotificationCa
   }
 
   String _timeAgo(DateTime dt) {
-    final diff = DateTime.now().difference(dt);
+    final local = dt.toLocal();
+    final diff = DateTime.now().difference(local);
     if (diff.inMinutes < 1) return 'Just now';
     if (diff.inMinutes < 60) return '${diff.inMinutes}m ago';
     if (diff.inHours < 24) return '${diff.inHours}h ago';
     if (diff.inDays < 7) return '${diff.inDays}d ago';
-    return '${dt.day}/${dt.month}/${dt.year}';
+    return '${local.day}/${local.month}/${local.year}';
   }
 }
 
 /// Single entry tile inside a grouped card — shows poster + title + year + type
-class _GroupedEntryTile extends StatelessWidget {
+class _GroupedEntryTile extends ConsumerWidget {
   final LocalNotification notification;
   const _GroupedEntryTile({required this.notification});
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
     var title = notification.title.replaceAll(RegExp(r'^🎬\s*'), '');
     title = title.replaceAll(RegExp(r'^Recently Added\s*', caseSensitive: false), '');
     title = title.replaceAll(RegExp(r'\s*\(\d{4}\)\s*$'), '');
@@ -412,6 +413,9 @@ class _GroupedEntryTile extends StatelessWidget {
     final year = notification.releaseYear;
     return PressableScale(
       onTap: () {
+        if (!notification.isRead) {
+          ref.read(notificationInboxProvider.notifier).markAsRead(notification.id);
+        }
         if (notification.tmdbId != null && notification.mediaType != null) {
           context.push('/notification-details/${notification.mediaType}/${notification.tmdbId}');
         }
@@ -429,6 +433,8 @@ class _GroupedEntryTile extends StatelessWidget {
                   imageUrl: notification.posterUrl ?? notification.backdropUrl!,
                   width: 40,
                   height: 60,
+                  memCacheWidth: 120,
+                  memCacheHeight: 180,
                   fit: BoxFit.cover,
                   placeholder: (_, __) => Container(width: 40, height: 60, color: AppColors.surface),
                   errorWidget: (_, __, ___) => Container(
@@ -564,6 +570,8 @@ class _NotificationCard extends ConsumerWidget {
                   imageUrl: notification.posterUrl ?? notification.backdropUrl!,
                   width: 50,
                   height: 75,
+                  memCacheWidth: 150,
+                  memCacheHeight: 225,
                   fit: BoxFit.cover,
                   placeholder: (_, __) => Container(
                     width: 50,
@@ -742,11 +750,12 @@ class _NotificationCard extends ConsumerWidget {
   }
 
   String _timeAgo(DateTime dt) {
-    final diff = DateTime.now().difference(dt);
+    final local = dt.toLocal();
+    final diff = DateTime.now().difference(local);
     if (diff.inMinutes < 1) return 'Just now';
     if (diff.inMinutes < 60) return '${diff.inMinutes}m ago';
     if (diff.inHours < 24) return '${diff.inHours}h ago';
     if (diff.inDays < 7) return '${diff.inDays}d ago';
-    return '${dt.day}/${dt.month}/${dt.year}';
+    return '${local.day}/${local.month}/${local.year}';
   }
 }

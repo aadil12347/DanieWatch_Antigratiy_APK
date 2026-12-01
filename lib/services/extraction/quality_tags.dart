@@ -3,6 +3,7 @@
 /// Ported from CSX's CineStreamUtils.kt SpecOption system.
 /// Parses: source quality, codec, bit depth, audio format, HDR, language
 /// and generates display strings with emoji indicators.
+library;
 
 /// A specification option that matches terms in a title string.
 class SpecOption {
@@ -32,9 +33,12 @@ class SpecOption {
 /// Ported from CSX's SPEC_OPTIONS map.
 final Map<String, List<SpecOption>> specOptions = {
   'quality': [
-    SpecOption.single('UHD BluRay', '4K UHD BluRay 💿'),
+    SpecOption(['UHD BluRay', 'UHD.BluRay', 'UHD-BluRay'], '4K UHD BluRay 💿'),
+    SpecOption(
+      ['BluRay REMUX', 'BluRay.REMUX', 'BluRay-REMUX', 'BDREMUX'],
+      'BluRay REMUX 💾',
+    ),
     SpecOption.single('BluRay', 'BluRay 💿'),
-    SpecOption.single('BluRay REMUX', 'BluRay REMUX 💾'),
     SpecOption.single('BDRip', 'BDRip 💿'),
     SpecOption.single('BRRip', 'BRRip 💿'),
     SpecOption.single('DVDRip', 'DVDRip 📀'),

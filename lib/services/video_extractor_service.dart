@@ -19,6 +19,29 @@ class VideoExtractorService {
   /// Cache TTL: 30 minutes (CDN tokens typically expire after ~1-2 hours)
   static const Duration _cacheTtl = Duration(minutes: 30);
 
+  /// Cap simultaneous headless WebViews so low-RAM phones never OOM.
+  static const int _maxConcurrentWebViews = 2;
+  int _activeWebViews = 0;
+  final List<Completer<void>> _webViewWaiters = [];
+
+  Future<void> _acquireWebViewSlot() async {
+    if (_activeWebViews < _maxConcurrentWebViews) {
+      _activeWebViews++;
+      return;
+    }
+    final waiter = Completer<void>();
+    _webViewWaiters.add(waiter);
+    await waiter.future;
+  }
+
+  void _releaseWebViewSlot() {
+    if (_webViewWaiters.isNotEmpty) {
+      _webViewWaiters.removeAt(0).complete();
+    } else if (_activeWebViews > 0) {
+      _activeWebViews--;
+    }
+  }
+
   /// Extracts the best m3u8/mp4 URL from an embed page using a
   /// HeadlessInAppWebView that auto-clicks and intercepts resources.
   ///
@@ -48,18 +71,19 @@ class VideoExtractorService {
     developer.log('[Extractor] Starting WebView extraction for: $embedUrl',
         name: 'Extractor');
 
+    await _acquireWebViewSlot();
+
     final completer = Completer<String?>();
     final Set<String> discoveredLinks = {};
     Timer? masterWaitTimer;
-    Timer? autoClickTimer;
     Timer? absoluteTimer;
     bool discoveryComplete = false;
+    bool clickLoopStarted = false;
     HeadlessInAppWebView? headlessWebView;
 
     void completeDiscovery() {
       if (discoveryComplete) return;
       discoveryComplete = true;
-      autoClickTimer?.cancel();
       absoluteTimer?.cancel();
       masterWaitTimer?.cancel();
 
@@ -153,8 +177,10 @@ class VideoExtractorService {
       },
       onLoadStop: (controller, url) async {
         developer.log('[Extractor] Page loaded: $url', name: 'Extractor');
+        if (clickLoopStarted || discoveryComplete) return;
+        clickLoopStarted = true;
 
-        // Start the 5-click sequence after load
+        // Start a single 5-click sequence after initial main page load
         for (int i = 1; i <= 5; i++) {
           if (discoveryComplete) break;
 
@@ -241,6 +267,15 @@ class VideoExtractorService {
 
         return NavigationActionPolicy.ALLOW;
       },
+      onReceivedError: (controller, request, error) {
+        if (request.isForMainFrame == true && !discoveryComplete) {
+          developer.log(
+            '[Extractor] Main frame error (${error.type}): ${error.description}',
+            name: 'Extractor',
+          );
+          completeDiscovery();
+        }
+      },
       onConsoleMessage: (controller, consoleMessage) {
         developer.log(
           '[Extractor] Console: ${consoleMessage.message}',
@@ -270,10 +305,12 @@ class VideoExtractorService {
       }
       return result;
     } finally {
-      autoClickTimer?.cancel();
-      absoluteTimer?.cancel();
+      absoluteTimer.cancel();
       masterWaitTimer?.cancel();
-      headlessWebView.dispose();
+      try {
+        await headlessWebView.dispose();
+      } catch (_) {}
+      _releaseWebViewSlot();
     }
   }
 

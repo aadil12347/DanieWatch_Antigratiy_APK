@@ -56,11 +56,27 @@ class AppDatabase {
         },
       );
       completer.complete();
+      unawaited(_pruneExpiredCache());
     } catch (e, st) {
       _initCompleter = null;
       completer.completeError(e, st);
       rethrow;
     }
+  }
+
+  Future<void> _pruneExpiredCache() async {
+    try {
+      final d = _db;
+      if (d == null || !d.isOpen) return;
+      final cutoff = DateTime.now()
+          .subtract(const Duration(days: 7))
+          .millisecondsSinceEpoch;
+      await d.delete(
+        'tmdb_cache',
+        where: 'updated_at < ?',
+        whereArgs: [cutoff],
+      );
+    } catch (_) {}
   }
 
   Future<void> _onCreate(Database db, int version) async {
@@ -121,21 +137,21 @@ class AppDatabase {
   }
 
   Future<String?> getCachedTmdbResponse(String key, {Duration maxAge = const Duration(days: 1)}) async {
-    if (_db == null) return null; // DB not yet initialized — skip cache
     try {
-      final List<Map<String, dynamic>> maps = await db.query(
+      final d = await ensureInitialized();
+      final List<Map<String, dynamic>> maps = await d.query(
         'tmdb_cache',
         where: 'cache_key = ?',
         whereArgs: [key],
       );
       if (maps.isEmpty) return null;
-      
+
       final updatedAt = maps.first['updated_at'] as int;
       final age = DateTime.now().millisecondsSinceEpoch - updatedAt;
       if (age > maxAge.inMilliseconds) {
         return null; // Cache expired
       }
-      
+
       return maps.first['response_json'] as String?;
     } catch (_) {
       return null;
@@ -143,9 +159,9 @@ class AppDatabase {
   }
 
   Future<void> cacheTmdbResponse(String key, String jsonStr) async {
-    if (_db == null) return; // DB not yet initialized — skip caching
     try {
-      await db.insert(
+      final d = await ensureInitialized();
+      await d.insert(
         'tmdb_cache',
         {
           'cache_key': key,
@@ -160,6 +176,7 @@ class AppDatabase {
   Future<void> close() async {
     await _db?.close();
     _db = null;
+    _initCompleter = null;
   }
 
   /// Full data wipe for a Fresh Start (called on logout)

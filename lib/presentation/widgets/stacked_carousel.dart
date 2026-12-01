@@ -22,19 +22,26 @@ class StackedCarousel extends ConsumerStatefulWidget {
   ConsumerState<StackedCarousel> createState() => _StackedCarouselState();
 }
 
-class _StackedCarouselState extends ConsumerState<StackedCarousel> {
+class _StackedCarouselState extends ConsumerState<StackedCarousel>
+    with WidgetsBindingObserver {
   late List<int> _positions;
   late List<ManifestItem> _displayItems;
   int _activeIndex = 0;
   Timer? _autoPlayTimer;
+  bool _isAppForeground = true;
+
+  List<int> _buildInitialPositions(int count) {
+    if (count == 0) return [];
+    final minPos = -(count ~/ 2);
+    return List.generate(count, (index) => minPos + index);
+  }
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _displayItems = widget.items.take(5).toList();
-    // Center items around 0 based on count
-    final maxDist = _displayItems.length ~/ 2;
-    _positions = List.generate(_displayItems.length, (index) => index - maxDist);
+    _positions = _buildInitialPositions(_displayItems.length);
     _updateActiveIndex();
     _startAutoPlay();
     // Set initial gradient
@@ -51,6 +58,19 @@ class _StackedCarouselState extends ConsumerState<StackedCarousel> {
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    final active = state == AppLifecycleState.resumed;
+    if (active != _isAppForeground) {
+      _isAppForeground = active;
+      if (active) {
+        _resetAutoPlay();
+      } else {
+        _stopAutoPlay();
+      }
+    }
+  }
+
+  @override
   void didUpdateWidget(StackedCarousel oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (widget.items != oldWidget.items) {
@@ -61,8 +81,7 @@ class _StackedCarouselState extends ConsumerState<StackedCarousel> {
       if (oldIds != newIds) {
         setState(() {
           _displayItems = newItems;
-          final maxDist = _displayItems.length ~/ 2;
-          _positions = List.generate(_displayItems.length, (index) => index - maxDist);
+          _positions = _buildInitialPositions(_displayItems.length);
           _updateActiveIndex();
           _preWarmColors();
           _preWarmLogos();
@@ -73,12 +92,16 @@ class _StackedCarouselState extends ConsumerState<StackedCarousel> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _stopAutoPlay();
     super.dispose();
   }
 
   void _startAutoPlay() {
+    _autoPlayTimer?.cancel();
+    if (_displayItems.length <= 1 || !_isAppForeground) return;
     _autoPlayTimer = Timer.periodic(const Duration(seconds: 3), (timer) {
+      if (!mounted || !_isAppForeground || !TickerMode.of(context)) return;
       _step(-1); // Shift to next (active 1 becomes active 0)
     });
   }
@@ -136,38 +159,17 @@ class _StackedCarouselState extends ConsumerState<StackedCarousel> {
     }).catchError((_) {});
   }
 
-  /// Implements JS: getPos = (current, active) => { diff = current - active; if (abs(diff) > maxDist) return -current; return diff; }
-  void _rotate(int activePos) {
-    if (_displayItems.isEmpty) return;
-    
-    setState(() {
-      final maxDist = _displayItems.length ~/ 2;
-      for (int i = 0; i < _positions.length; i++) {
-        final current = _positions[i];
-        final diff = current - activePos;
-        
-        if (diff.abs() > maxDist) {
-          _positions[i] = -current;
-        } else {
-          _positions[i] = diff;
-        }
-      }
-      _updateActiveIndex();
-    });
-  }
-
   void _step(int direction) {
-    // direction -1 = next, 1 = previous
-    // To move to "next", we act as if we clicked the item at pos 1
+    final count = _positions.length;
+    if (count <= 1) return;
+    final minPos = -(count ~/ 2);
+    final maxPos = minPos + count - 1;
+
     setState(() {
-      for (int i = 0; i < _positions.length; i++) {
-        int current = _positions[i];
-        int nextPos = current + direction;
-        
-        // Handle wrapping logic from JS: if nextPos > 2 return -2
-        if (nextPos > 2) nextPos = -2;
-        if (nextPos < -2) nextPos = 2;
-        
+      for (int i = 0; i < count; i++) {
+        int nextPos = _positions[i] + direction;
+        if (nextPos > maxPos) nextPos = minPos;
+        if (nextPos < minPos) nextPos = maxPos;
         _positions[i] = nextPos;
       }
       _updateActiveIndex();
@@ -451,18 +453,20 @@ class _TmdbLogoInfo extends ConsumerWidget {
           Row(
             mainAxisAlignment: MainAxisAlignment.center,
             children: [
-              Text(
-                item.releaseYear?.toString() ?? '2026',
-                style: const TextStyle(
-                  color: AppColors.textSecondary,
-                  fontSize: 11,
-                  fontWeight: FontWeight.w600,
+              if ((item.displayYear ?? item.releaseYear) != null) ...[
+                Text(
+                  '${item.displayYear ?? item.releaseYear}',
+                  style: const TextStyle(
+                    color: AppColors.textSecondary,
+                    fontSize: 11,
+                    fontWeight: FontWeight.w600,
+                  ),
                 ),
-              ),
-              const Padding(
-                padding: EdgeInsets.symmetric(horizontal: 6),
-                child: Text('•', style: TextStyle(color: AppColors.textMuted, fontSize: 10)),
-              ),
+                const Padding(
+                  padding: EdgeInsets.symmetric(horizontal: 6),
+                  child: Text('•', style: TextStyle(color: AppColors.textMuted, fontSize: 10)),
+                ),
+              ],
               Text(
                 item.mediaType == 'tv' ? 'Series' : 'Movie',
                 style: const TextStyle(

@@ -41,7 +41,7 @@ class TransformerMuxer(private val context: Context) {
         private const val TAG = "TransformerMuxer"
         private const val TIMEOUT = 1800L // 30 min
         private const val IO_BUF = 4 * 1024 * 1024
-        private const val MUX_BUF = 2 * 1024 * 1024
+        private const val MUX_BUF = 8 * 1024 * 1024
     }
 
     var onProgress: ((String, Double, String, Long) -> Unit)? = null
@@ -58,7 +58,8 @@ class TransformerMuxer(private val context: Context) {
         if (!dir.exists() || !dir.isDirectory) throw Exception("Segment dir not found")
 
         val names = (dir.listFiles() ?: throw Exception("Cannot list dir"))
-            .filter { it.isFile && it.length() > 0 }.map { it.name }.sorted()
+            .filter { it.isFile && it.length() > 0 && !it.name.endsWith(".part") }
+            .map { it.name }.sorted()
 
         val vInit = mutableListOf<String>(); val vSeg = mutableListOf<String>()
         val aInit = mutableListOf<String>(); val aSeg = mutableListOf<String>()
@@ -72,70 +73,78 @@ class TransformerMuxer(private val context: Context) {
         val hasAudio = aSeg.isNotEmpty()
         Log.d(TAG, "Muxing: ${vSeg.size} video + ${aSeg.size} audio segments")
 
-        // ── Phase 1: Parallel binary concat ──
-        rpt("concat", 0.0, "preparing")
-        val vFile = File(segmentDir, "_video_combined.ts").absolutePath
-        var aFile: String? = null
-        if (hasAudio) {
-            aFile = File(segmentDir, "_audio_combined.ts").absolutePath
-            val ex = Executors.newFixedThreadPool(2)
-            val vf = ex.submit { binaryConcat(vInit + vSeg, vFile) }
-            val af = ex.submit { binaryConcat(aInit + aSeg, aFile!!) }
-            vf.get(); af.get(); ex.shutdown()
-        } else {
-            binaryConcat(vInit + vSeg, vFile)
-        }
-        rpt("concat", 1.0, "done")
-        Log.d(TAG, "Concat: ${ms()}ms | V:${File(vFile).length()/(1024*1024)}MB" +
-            if (aFile!=null) " A:${File(aFile).length()/(1024*1024)}MB" else "")
+        val vExt = if (vInit.isNotEmpty()) "mp4" else "ts"
+        val aExt = if (aInit.isNotEmpty()) "mp4" else "ts"
+        val vFile = File(segmentDir, "_video_combined.$vExt").absolutePath
+        val aFile: String? = if (hasAudio) File(segmentDir, "_audio_combined.$aExt").absolutePath else null
 
-        File(outputPath).let { if (it.exists()) it.delete() }
-
-        // ── Phase 2: 3-tier muxing ──
         var method = "direct_remux"
         var directError = ""
 
-        // Tier 1: Direct remux (fastest, ~30-60s)
         try {
-            rpt("muxing", 0.0, "direct_remux")
-            Log.d(TAG, "⚡ Tier 1: Direct remux...")
-            if (hasAudio && aFile != null) directRemuxSeparate(vFile, aFile, outputPath)
-            else directRemuxSingle(vFile, outputPath)
-            rpt("muxing", 1.0, "direct_remux")
-            Log.d(TAG, "✅ Direct remux OK in ${ms()}ms")
-        } catch (e: Exception) {
-            directError = "${e.javaClass.simpleName}: ${e.message}"
-            Log.w(TAG, "Tier 1 FAILED: $directError", e)
+            // ── Phase 1: Parallel binary concat ──
+            rpt("concat", 0.0, "preparing")
+            if (hasAudio && aFile != null) {
+                val ex = Executors.newFixedThreadPool(2)
+                try {
+                    val vf = ex.submit { binaryConcat(vInit + vSeg, vFile) }
+                    val af = ex.submit { binaryConcat(aInit + aSeg, aFile) }
+                    vf.get(); af.get()
+                } finally {
+                    ex.shutdownNow()
+                }
+            } else {
+                binaryConcat(vInit + vSeg, vFile)
+            }
+            rpt("concat", 1.0, "done")
+            Log.d(TAG, "Concat: ${ms()}ms | V:${File(vFile).length()/(1024*1024)}MB" +
+                if (aFile != null) " A:${File(aFile).length()/(1024*1024)}MB" else "")
+
             File(outputPath).let { if (it.exists()) it.delete() }
 
-            // Tier 2: Transformer with stream-copy audio (fast, ~1-2min)
-            method = "transformer_copy"
+            // ── Phase 2: 3-tier muxing ──
+            // Tier 1: Direct remux (fastest, ~30-60s)
             try {
-                rpt("muxing", 0.0, "transformer_copy")
-                Log.d(TAG, "⚡ Tier 2: Transformer stream-copy...")
-                transformerMux(vFile, aFile, outputPath, mainHandler, hasAudio, transmuxAudio = true)
-                rpt("muxing", 1.0, "transformer_copy")
-                Log.d(TAG, "✅ Transformer copy OK in ${ms()}ms")
-            } catch (e2: Exception) {
-                Log.w(TAG, "Tier 2 FAILED: ${e2.message}", e2)
+                rpt("muxing", 0.0, "direct_remux")
+                Log.d(TAG, "⚡ Tier 1: Direct remux...")
+                if (hasAudio && aFile != null) directRemuxSeparate(vFile, aFile, outputPath)
+                else directRemuxSingle(vFile, outputPath)
+                rpt("muxing", 1.0, "direct_remux")
+                Log.d(TAG, "✅ Direct remux OK in ${ms()}ms")
+            } catch (e: Exception) {
+                directError = "${e.javaClass.simpleName}: ${e.message}"
+                Log.w(TAG, "Tier 1 FAILED: $directError", e)
                 File(outputPath).let { if (it.exists()) it.delete() }
 
-                // Tier 3: Transformer with audio re-encode (slow but proven, ~10-20min)
-                method = "transformer_reencode"
-                rpt("muxing", 0.0, "transformer_reencode")
-                Log.d(TAG, "🔄 Tier 3: Transformer re-encode...")
-                transformerMux(vFile, aFile, outputPath, mainHandler, hasAudio, transmuxAudio = false)
-                rpt("muxing", 1.0, "transformer_reencode")
-                Log.d(TAG, "✅ Transformer re-encode OK in ${ms()}ms")
+                // Tier 2: Transformer with stream-copy audio (fast, ~1-2min)
+                method = "transformer_copy"
+                try {
+                    rpt("muxing", 0.0, "transformer_copy")
+                    Log.d(TAG, "⚡ Tier 2: Transformer stream-copy...")
+                    transformerMux(vFile, aFile, outputPath, mainHandler, hasAudio, transmuxAudio = true)
+                    rpt("muxing", 1.0, "transformer_copy")
+                    Log.d(TAG, "✅ Transformer copy OK in ${ms()}ms")
+                } catch (e2: Exception) {
+                    Log.w(TAG, "Tier 2 FAILED: ${e2.message}", e2)
+                    File(outputPath).let { if (it.exists()) it.delete() }
+
+                    // Tier 3: Transformer with audio re-encode (slow but proven, ~10-20min)
+                    method = "transformer_reencode"
+                    rpt("muxing", 0.0, "transformer_reencode")
+                    Log.d(TAG, "🔄 Tier 3: Transformer re-encode...")
+                    transformerMux(vFile, aFile, outputPath, mainHandler, hasAudio, transmuxAudio = false)
+                    rpt("muxing", 1.0, "transformer_reencode")
+                    Log.d(TAG, "✅ Transformer re-encode OK in ${ms()}ms")
+                }
             }
+        } finally {
+            // Guaranteed cleanup of multi-GB intermediate concat files even on failure
+            try { File(vFile).let { if (it.exists()) it.delete() } } catch (_: Exception) {}
+            try { aFile?.let { File(it).let { f -> if (f.exists()) f.delete() } } } catch (_: Exception) {}
         }
 
-        // Cleanup
-        File(vFile).let { if (it.exists()) it.delete() }
-        aFile?.let { File(it).let { f -> if (f.exists()) f.delete() } }
-
         val out = File(outputPath)
-        if (!out.exists() || out.length() < 100*1024) {
+        if (!out.exists() || out.length() < 1024) {
             mainHandler.post { result.error("MUX_ERROR", "Output too small (${out.length()} bytes)", null) }
             return
         }
@@ -146,6 +155,24 @@ class TransformerMuxer(private val context: Context) {
         // Send method + error info to Dart for diagnostics
         rpt("complete", 1.0, "$method|$directError")
         mainHandler.post { result.success(outputPath) }
+    }
+
+    private fun allocateMuxBuffer(vFmt: MediaFormat, aFmt: MediaFormat?): ByteBuffer {
+        val vMax = if (vFmt.containsKey(MediaFormat.KEY_MAX_INPUT_SIZE))
+            vFmt.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE) else MUX_BUF
+        val aMax = if (aFmt != null && aFmt.containsKey(MediaFormat.KEY_MAX_INPUT_SIZE))
+            aFmt.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE) else MUX_BUF
+        return ByteBuffer.allocate(maxOf(MUX_BUF, vMax, aMax))
+    }
+
+    private fun defaultAudioFrameSamples(aFmt: MediaFormat): Long {
+        val mime = aFmt.getString(MediaFormat.KEY_MIME)?.lowercase() ?: ""
+        return when {
+            mime.contains("eac3") || mime.contains("ac3") -> 1536L
+            mime.contains("mpeg") -> 1152L
+            mime.contains("opus") -> 960L
+            else -> 1024L
+        }
     }
 
     // ── Direct Remux: separate video + audio ──
@@ -159,34 +186,64 @@ class TransformerMuxer(private val context: Context) {
             vEx.selectTrack(vi); aEx.selectTrack(ai)
             val vFmt = vEx.getTrackFormat(vi); val aFmt = aEx.getTrackFormat(ai)
             val rate = if (aFmt.containsKey(MediaFormat.KEY_SAMPLE_RATE))
-                aFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE) else 48000
+                aFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE).coerceAtLeast(8000) else 48000
+            val frameSamples = defaultAudioFrameSamples(aFmt)
+            val frameDurUs = (frameSamples * 1_000_000L / rate).coerceAtLeast(1000L)
             Log.d(TAG, "V:${vFmt.getString(MediaFormat.KEY_MIME)} A:${aFmt.getString(MediaFormat.KEY_MIME)} rate=$rate")
+
+            val initialVPts = vEx.sampleTime
+            val initialAPts = aEx.sampleTime
+            val sharedTimeline = initialVPts >= 0L && initialAPts >= 0L &&
+                kotlin.math.abs(initialVPts - initialAPts) < 10_000_000L
+            val vBase = if (sharedTimeline) minOf(initialVPts, initialAPts) else initialVPts.coerceAtLeast(0L)
+            val aBase = if (sharedTimeline) minOf(initialVPts, initialAPts) else initialAPts.coerceAtLeast(0L)
 
             val muxer = MediaMuxer(outputPath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
             try {
                 val mv = muxer.addTrack(vFmt); val ma = muxer.addTrack(aFmt)
                 muxer.start()
-                val buf = ByteBuffer.allocate(MUX_BUF); val info = MediaCodec.BufferInfo()
+                val buf = allocateMuxBuffer(vFmt, aFmt); val info = MediaCodec.BufferInfo()
 
-                // Video (PTS preserved)
+                // Video (PTS normalized to timeline start)
                 var vc = 0L
+                var lastVPts = 0L
                 while (true) {
                     val sz = vEx.readSampleData(buf, 0); if (sz < 0) break
-                    info.set(0, sz, vEx.sampleTime, vEx.sampleFlags)
+                    val rawPts = vEx.sampleTime
+                    val pts = if (rawPts >= 0L) (rawPts - vBase).coerceAtLeast(0L) else lastVPts + 33_333L
+                    lastVPts = maxOf(lastVPts, pts)
+                    info.set(0, sz, pts, vEx.sampleFlags)
                     muxer.writeSampleData(mv, buf, info); vEx.advance(); vc++
                     if (vc % 1000 == 0L) rpt("muxing", 0.1 + 0.4 * (vc.toDouble() / (vc + 1000)), "direct_remux")
                 }
                 rpt("muxing", 0.5, "direct_remux")
 
-                // Audio (PTS corrected from frame count)
-                var ac = 0L; val fs = 1024L
+                // Audio (preserve monotonic PTS when valid; fallback seamlessly on ADTS resets)
+                var ac = 0L
+                var lastAPts = -1L
+                var useSyntheticAudioPts = initialAPts < 0L
                 while (true) {
                     val sz = aEx.readSampleData(buf, 0); if (sz < 0) break
-                    info.set(0, sz, ac * fs * 1_000_000L / rate, aEx.sampleFlags)
+                    val rawPts = aEx.sampleTime
+                    var pts: Long
+                    if (!useSyntheticAudioPts && rawPts >= 0L) {
+                        val candidate = (rawPts - aBase).coerceAtLeast(0L)
+                        if (lastAPts >= 0L && (candidate <= lastAPts || candidate - lastAPts > 5_000_000L)) {
+                            useSyntheticAudioPts = true
+                            pts = lastAPts + frameDurUs
+                        } else {
+                            pts = candidate
+                        }
+                    } else {
+                        useSyntheticAudioPts = true
+                        pts = if (lastAPts < 0L) 0L else lastAPts + frameDurUs
+                    }
+                    lastAPts = pts
+                    info.set(0, sz, pts, aEx.sampleFlags)
                     muxer.writeSampleData(ma, buf, info); aEx.advance(); ac++
                     if (ac % 1000 == 0L) rpt("muxing", 0.5 + 0.4 * (ac.toDouble() / (ac + 1000)), "direct_remux")
                 }
-                Log.d(TAG, "Remuxed: $vc video + $ac audio samples")
+                Log.d(TAG, "Remuxed: $vc video + $ac audio samples (syntheticAudioPts=$useSyntheticAudioPts)")
                 muxer.stop()
             } finally { muxer.release() }
         } finally { vEx.release(); aEx.release() }
@@ -202,29 +259,75 @@ class TransformerMuxer(private val context: Context) {
             val vFmt = ex.getTrackFormat(vi)
             val aFmt = if (hasA) ex.getTrackFormat(ai) else null
             val rate = if (hasA && aFmt!!.containsKey(MediaFormat.KEY_SAMPLE_RATE))
-                aFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE) else 48000
+                aFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE).coerceAtLeast(8000) else 48000
+            val frameSamples = if (hasA) defaultAudioFrameSamples(aFmt!!) else 1024L
+            val frameDurUs = (frameSamples * 1_000_000L / rate).coerceAtLeast(1000L)
+
+            ex.selectTrack(vi)
+            val initialVPts = ex.sampleTime
+            var initialAPts = -1L
+            if (hasA) {
+                ex.unselectTrack(vi)
+                ex.selectTrack(ai)
+                ex.seekTo(0, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+                initialAPts = ex.sampleTime
+                ex.unselectTrack(ai)
+                ex.selectTrack(vi)
+                ex.seekTo(0, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+            }
+            val sharedTimeline = initialVPts >= 0L && initialAPts >= 0L &&
+                kotlin.math.abs(initialVPts - initialAPts) < 10_000_000L
+            val vBase = if (sharedTimeline) minOf(initialVPts, initialAPts) else initialVPts.coerceAtLeast(0L)
+            val aBase = if (sharedTimeline) minOf(initialVPts, initialAPts) else initialAPts.coerceAtLeast(0L)
 
             val muxer = MediaMuxer(outputPath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
             try {
                 val mv = muxer.addTrack(vFmt)
                 val ma = if (hasA) muxer.addTrack(aFmt!!) else -1
                 muxer.start()
-                val buf = ByteBuffer.allocate(MUX_BUF); val info = MediaCodec.BufferInfo()
+                val buf = allocateMuxBuffer(vFmt, aFmt); val info = MediaCodec.BufferInfo()
 
-                ex.selectTrack(vi)
+                var vc = 0L
+                var lastVPts = 0L
                 while (true) {
                     val sz = ex.readSampleData(buf, 0); if (sz < 0) break
-                    info.set(0, sz, ex.sampleTime, ex.sampleFlags)
-                    muxer.writeSampleData(mv, buf, info); ex.advance()
+                    val rawPts = ex.sampleTime
+                    val pts = if (rawPts >= 0L) (rawPts - vBase).coerceAtLeast(0L) else lastVPts + 33_333L
+                    lastVPts = maxOf(lastVPts, pts)
+                    info.set(0, sz, pts, ex.sampleFlags)
+                    muxer.writeSampleData(mv, buf, info); ex.advance(); vc++
+                    if (vc % 1000 == 0L) {
+                        val span = if (hasA) 0.4 else 0.8
+                        rpt("muxing", 0.1 + span * (vc.toDouble() / (vc + 1000)), "direct_remux")
+                    }
                 }
                 if (hasA) {
+                    rpt("muxing", 0.5, "direct_remux")
                     ex.unselectTrack(vi); ex.selectTrack(ai)
                     ex.seekTo(0, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
-                    var ac = 0L; val fs = 1024L
+                    var ac = 0L
+                    var lastAPts = -1L
+                    var useSyntheticAudioPts = initialAPts < 0L
                     while (true) {
                         val sz = ex.readSampleData(buf, 0); if (sz < 0) break
-                        info.set(0, sz, ac * fs * 1_000_000L / rate, ex.sampleFlags)
+                        val rawPts = ex.sampleTime
+                        var pts: Long
+                        if (!useSyntheticAudioPts && rawPts >= 0L) {
+                            val candidate = (rawPts - aBase).coerceAtLeast(0L)
+                            if (lastAPts >= 0L && (candidate <= lastAPts || candidate - lastAPts > 5_000_000L)) {
+                                useSyntheticAudioPts = true
+                                pts = lastAPts + frameDurUs
+                            } else {
+                                pts = candidate
+                            }
+                        } else {
+                            useSyntheticAudioPts = true
+                            pts = if (lastAPts < 0L) 0L else lastAPts + frameDurUs
+                        }
+                        lastAPts = pts
+                        info.set(0, sz, pts, ex.sampleFlags)
                         muxer.writeSampleData(ma, buf, info); ac++; ex.advance()
+                        if (ac % 1000 == 0L) rpt("muxing", 0.5 + 0.4 * (ac.toDouble() / (ac + 1000)), "direct_remux")
                     }
                 }
                 muxer.stop()
@@ -232,7 +335,7 @@ class TransformerMuxer(private val context: Context) {
         } finally { ex.release() }
     }
 
-    // ── Transformer Mux (with progress polling) ──
+    // ── Transformer Mux (with progress polling & timeout enforcement) ──
     private fun transformerMux(
         vPath: String, aPath: String?, outPath: String, handler: Handler,
         hasAudio: Boolean, transmuxAudio: Boolean
@@ -240,6 +343,7 @@ class TransformerMuxer(private val context: Context) {
         val latch = CountDownLatch(1); var err: Exception? = null
         var transformer: Transformer? = null
         val methodName = if (transmuxAudio) "transformer_copy" else "transformer_reencode"
+        val deadline = System.currentTimeMillis() + TIMEOUT * 1000L
 
         handler.post {
             try {
@@ -278,9 +382,18 @@ class TransformerMuxer(private val context: Context) {
             } catch (e: Exception) { err = e; latch.countDown() }
         }
 
-        // Poll progress every 2 seconds
+        // Poll progress every 2 seconds up to TIMEOUT
         val progressHolder = ProgressHolder()
         while (!latch.await(2, TimeUnit.SECONDS)) {
+            if (System.currentTimeMillis() > deadline) {
+                val t = transformer
+                if (t != null) {
+                    handler.post {
+                        try { t.cancel() } catch (_: Exception) {}
+                    }
+                }
+                throw Exception("$methodName timed out after ${TIMEOUT}s")
+            }
             try {
                 val t = transformer
                 if (t != null) {

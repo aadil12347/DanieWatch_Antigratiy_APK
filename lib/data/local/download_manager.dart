@@ -1,40 +1,26 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
-import 'dart:isolate';
-import 'dart:ui';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import '../../core/router/app_router.dart';
 import 'package:daniewatch_app/core/theme/app_theme.dart';
-import 'package:flutter_downloader/flutter_downloader.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:path/path.dart' as p;
-import 'dart:convert';
-import '../../services/hls_downloader_service.dart';
 import '../../services/m3u8_parser.dart';
 import '../../services/download_notification_service.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:device_info_plus/device_info_plus.dart';
 import 'package:flutter_background_service/flutter_background_service.dart';
+import 'package:native_muxer/native_muxer.dart';
 
+import '../../core/utils/toast_utils.dart';
 import '../../services/background_download_service.dart';
 import '../../services/video_extractor_service.dart';
-import '../../services/vidnest_extractor.dart';
-import '../../services/peachify_extractor.dart';
 import '../../services/vcloud_extractor.dart';
 import '../../services/extraction/site_post_extractor.dart';
-
-
-/// Port name for isolate communication
-const String _downloadPortName = 'downloader_send_port';
-
-@pragma('vm:entry-point')
-void downloadCallback(String id, int status, int progress) {
-  final SendPort? send = IsolateNameServer.lookupPortByName(_downloadPortName);
-  send?.send([id, status, progress]);
-}
 
 @pragma('vm:entry-point')
 void notificationTapBackground(NotificationResponse response) {
@@ -88,9 +74,9 @@ class DownloadItem {
   Map<String, String>? headers;
 
   // ── Quality/audio/subtitle fields ──
-  final String? videoStreamUrl;
-  final String? audioStreamUrl;
-  final String? subtitleStreamUrl;
+  String? videoStreamUrl;
+  String? audioStreamUrl;
+  String? subtitleStreamUrl;
   final String? qualityLabel;
   final String? audioLabel;
   final String? subtitleLabel;
@@ -228,8 +214,9 @@ class DownloadItem {
     if (qualityLabel != null) {
       final q = qualityLabel!.toLowerCase();
       int? bandwidth; // bits per second
-      if (q.contains('1080')) bandwidth = 5000000;
-      else if (q.contains('720')) bandwidth = 2500000;
+      if (q.contains('1080')) {
+        bandwidth = 5000000;
+      } else if (q.contains('720')) bandwidth = 2500000;
       else if (q.contains('480')) bandwidth = 1500000;
       else if (q.contains('360')) bandwidth = 800000;
       
@@ -394,12 +381,17 @@ class DownloadManager {
   static final DownloadManager instance = DownloadManager._();
 
   static const String _downloadsKey = 'download_items';
+  static const int _maxConcurrentDownloads = 2;
 
   final List<DownloadItem> _downloads = [];
-  final ReceivePort _port = ReceivePort();
-  final Map<String, HlsDownloaderService> _activeHlsDownloads = {};
   final DownloadNotificationService _notifService =
       DownloadNotificationService();
+
+  int get _activeRunningCount => _downloads
+      .where((d) =>
+          d.status == DownloadStatus.downloading ||
+          d.status == DownloadStatus.converting)
+      .length;
 
 
   List<DownloadItem> get downloads => List.unmodifiable(_downloads);
@@ -443,11 +435,6 @@ class DownloadManager {
 
   Future<void> _doInitialize() async {
     try {
-      await FlutterDownloader.initialize();
-    } catch (e) {
-      debugPrint('⚠️ FlutterDownloader.initialize error (non-fatal): $e');
-    }
-    try {
       await _notifService.init(
         onDidReceiveBackgroundNotificationResponse: notificationTapBackground,
       );
@@ -466,15 +453,47 @@ class DownloadManager {
     try {
       await _loadDownloads();
 
-      // Reset interrupted downloads to paused (so user can resume)
+      // Query running background service so we don't mistakenly mark active
+      // background downloads as paused when the UI isolate restarts!
+      final activeIds = <String>{};
+      try {
+        final service = FlutterBackgroundService();
+        if (await service.isRunning()) {
+          final completer = Completer<void>();
+          final sub = service.on('activeIds').listen((data) {
+            final ids = data?['ids'];
+            if (ids is List) {
+              activeIds.addAll(ids.map((e) => e.toString()));
+            }
+            if (!completer.isCompleted) completer.complete();
+          });
+          service.invoke('getActiveIds');
+          await completer.future.timeout(
+            const Duration(milliseconds: 800),
+            onTimeout: () {},
+          );
+          await sub.cancel();
+        }
+      } catch (_) {}
+
+      // Reset interrupted downloads to paused (only if NOT actively running in background)
+      var changed = false;
       for (var d in _downloads) {
-        if (d.status == DownloadStatus.downloading ||
-            d.status == DownloadStatus.converting) {
+        if ((d.status == DownloadStatus.downloading ||
+                d.status == DownloadStatus.converting ||
+                d.status == DownloadStatus.pending) &&
+            !activeIds.contains(d.id)) {
           d.status = DownloadStatus.paused;
           d.error = null;
+          changed = true;
         }
       }
-      await _saveDownloads();
+      if (changed) {
+        await _saveDownloads();
+      }
+      for (final d in _downloads) {
+        _updateController.add(d);
+      }
     } catch (e) {
       debugPrint('⚠️ _loadDownloads error: $e');
     }
@@ -504,23 +523,6 @@ class DownloadManager {
           break;
       }
     };
-
-    try {
-      // Register the port for isolate communication (legacy flutter_downloader)
-      _unbindPort();
-      IsolateNameServer.registerPortWithName(_port.sendPort, _downloadPortName);
-
-      _port.listen((dynamic data) {
-        final taskId = data[0] as String;
-        final status = data[1] as int;
-        final progress = data[2] as int;
-        _handleDownloadProgress(taskId, status, progress);
-      });
-
-      await FlutterDownloader.registerCallback(downloadCallback);
-    } catch (e) {
-      debugPrint('⚠️ Legacy FlutterDownloader port setup error: $e');
-    }
 
     _isInitialized = true;
   }
@@ -612,16 +614,19 @@ class DownloadManager {
         _updateController.add(item);
         onDownloadComplete?.call(item);
         _completeController.add(item);
-        _saveDownloads();
+        await _saveDownloads();
+        await _processQueue();
         _stopBackgroundServiceIfIdle();
       } else {
         // Fallback: finalize from UI isolate (shouldn't happen normally)
         await _finalizeDownload(item, path);
+        await _processQueue();
+        _stopBackgroundServiceIfIdle();
       }
     });
 
     // ── Download error ──
-    service.on('error').listen((data) {
+    service.on('error').listen((data) async {
       if (data == null) return;
       final item = _findById(data['id']);
       if (item == null) return;
@@ -629,11 +634,10 @@ class DownloadManager {
       item.status = DownloadStatus.failed;
       item.error = data['error'];
 
-      // Background isolate handles the failure notification
-
       _updateController.add(item);
       onDownloadUpdate?.call(item);
-      _saveDownloads();
+      await _saveDownloads();
+      await _processQueue();
       _stopBackgroundServiceIfIdle();
     });
 
@@ -645,7 +649,7 @@ class DownloadManager {
       final item = _findById(id);
       if (item == null) return;
 
-      debugPrint('\ud83d\udd17 Link expired for ${item.title} \u2014 attempting re-extraction');
+      debugPrint('🔗 Link expired for ${item.title} — attempting re-extraction');
       item.status = DownloadStatus.downloading;
       item.error = null;
       _updateController.add(item);
@@ -657,7 +661,7 @@ class DownloadManager {
     });
 
     // ── Notification action: Pause (from background notification button) ──
-    service.on('notifPause').listen((data) {
+    service.on('notifPause').listen((data) async {
       if (data == null) return;
       final item = _findById(data['id']);
       if (item == null) return;
@@ -665,7 +669,9 @@ class DownloadManager {
       item.status = DownloadStatus.paused;
       _updateController.add(item);
       onDownloadUpdate?.call(item);
-      _saveDownloads();
+      await _saveDownloads();
+      await _processQueue();
+      _stopBackgroundServiceIfIdle();
     });
 
     // ── Notification action: Resume (from background notification button) ──
@@ -682,75 +688,43 @@ class DownloadManager {
     });
 
     // ── Notification action: Cancel (from background notification button) ──
-    service.on('notifCancel').listen((data) {
+    service.on('notifCancel').listen((data) async {
       if (data == null) return;
       final item = _findById(data['id']);
       if (item == null) return;
 
       item.status = DownloadStatus.canceled;
-
-      // Clean up segment directory
-      if (item.segmentDirectory != null) {
-        try {
-          final segDir = Directory(item.segmentDirectory!);
-          segDir.exists().then((exists) {
-            if (exists) segDir.delete(recursive: true);
-          });
-        } catch (_) {}
-      }
+      await _cleanupWorkingFiles(item);
 
       _updateController.add(item);
       onDownloadUpdate?.call(item);
-      _saveDownloads();
+      await _saveDownloads();
+      await _processQueue();
       _stopBackgroundServiceIfIdle();
     });
   }
 
   Future<void> _finalizeDownload(DownloadItem item, String tempPath) async {
     try {
-      final String safeFileName = item.fileName.replaceAll(RegExp(r'[<>:"/\\|?*]'), '_');
-      
-      // Destination: root Download folder (no subfolder)
-      final String finalPath = '/storage/emulated/0/Download/$safeFileName';
-      
       final tempFile = File(tempPath);
       if (!await tempFile.exists()) {
         throw Exception('Muxed file not found at $tempPath');
       }
 
-      // Copy to public Downloads, then delete the temp file
-      await tempFile.copy(finalPath);
-
-      // Verify the copy landed
-      final destFile = File(finalPath);
-      if (!await destFile.exists()) {
+      final savedPath = await NativeMuxer.saveToPublicDownloads(
+        sourcePath: tempPath,
+        fileName: item.fileName,
+      );
+      if (savedPath == null || savedPath.isEmpty) {
         throw Exception('File copy to Downloads failed');
       }
 
       item.status = DownloadStatus.completed;
       item.progress = 1.0;
       item.completedAt = DateTime.now();
-      item.localPath = finalPath;
+      item.localPath = savedPath;
 
-      // Cleanup: Remove temp muxed file
-      try {
-        if (await tempFile.exists()) await tempFile.delete();
-      } catch (e) {
-        debugPrint('Cleanup error (temp file): $e');
-      }
-
-      // Cleanup: Remove segment directory
-      if (item.segmentDirectory != null) {
-        try {
-          final segDir = Directory(item.segmentDirectory!);
-          if (await segDir.exists()) await segDir.delete(recursive: true);
-        } catch (e) {
-          debugPrint('Cleanup error (segments): $e');
-        }
-      }
-      
-      // Background isolate handles completion notification
-      // No need to show notification from UI isolate
+      await _cleanupWorkingFiles(item);
     } catch (e) {
       debugPrint('Finalization error: $e');
       item.status = DownloadStatus.failed;
@@ -759,52 +733,7 @@ class DownloadManager {
 
     _updateController.add(item);
     onDownloadComplete?.call(item);
-    _saveDownloads();
-  }
-
-  void _unbindPort() {
-    IsolateNameServer.removePortNameMapping(_downloadPortName);
-  }
-
-  void _handleDownloadProgress(String taskId, int status, int progress) {
-    final item = _findByTaskId(taskId);
-    if (item == null) {
-      debugPrint('Download item not found for taskId: $taskId');
-      return;
-    }
-
-    item.progress = progress / 100.0;
-    item.downloadedBytes = (item.totalBytes * item.progress).toInt();
-
-    if (status == DownloadTaskStatus.complete.index) {
-      item.status = DownloadStatus.completed;
-      item.completedAt = DateTime.now();
-      _notifService.showComplete(
-          id: _notificationId(item.id), title: 'Download complete', body: item.displayName, payload: item.id);
-      onDownloadComplete?.call(item);
-    } else if (status == DownloadTaskStatus.failed.index) {
-      item.status = DownloadStatus.failed;
-      item.error = 'Download failed';
-      _notifService.showFailed(
-          id: _notificationId(item.id), title: 'Download Failed', error: item.displayName, payload: item.id);
-    } else if (status == DownloadTaskStatus.canceled.index) {
-      item.status = DownloadStatus.canceled;
-    } else if (status == DownloadTaskStatus.running.index) {
-      item.status = DownloadStatus.downloading;
-    } else if (status == DownloadTaskStatus.paused.index) {
-      item.status = DownloadStatus.paused;
-    }
-
-    _updateController.add(item);
-    onDownloadUpdate?.call(item);
-    _saveDownloads();
-  }
-
-  DownloadItem? _findByTaskId(String taskId) {
-    for (final d in _downloads) {
-      if (d.taskId == taskId) return d;
-    }
-    return null;
+    await _saveDownloads();
   }
 
   static String extractExtension(String url) {
@@ -852,54 +781,21 @@ class DownloadManager {
       if (sdkInt < 33) {
         try {
           final status = await Permission.storage.request();
-          if (status.isPermanentlyDenied) {
-            _showPermissionSettingsDialog(context);
+          if (!status.isGranted) {
+            if (status.isPermanentlyDenied) {
+              _showPermissionSettingsDialog(context);
+            }
             return false;
           }
-        } catch (_) {}
+        } catch (_) {
+          return false;
+        }
       }
 
       // On Android 13+ (API 33-36), app-specific downloads & Scoped Storage do not require gallery/media permissions.
       return true;
     }
     return true;
-  }
-
-  Future<void> requestManageStorage([BuildContext? context]) async {
-    if (Platform.isAndroid) {
-      final deviceInfo = DeviceInfoPlugin();
-      final androidInfo = await deviceInfo.androidInfo;
-      if (androidInfo.version.sdkInt >= 30) {
-        if (await Permission.manageExternalStorage.isGranted) return;
-        
-        final ctx = context ?? AppRouter.rootNavKey.currentContext;
-        if (ctx != null) {
-          final proceed = await showDialog<bool>(
-            context: ctx,
-            builder: (context) => AlertDialog(
-              backgroundColor: AppColors.surfaceElevated,
-              title: const Text('Full Storage Access', style: TextStyle(color: Colors.white)),
-              content: const Text(
-                'For 100% reliable background downloads on your Android version, DanieWatch needs "All Files Access". This prevents downloads from failing during video processing.',
-                style: TextStyle(color: Colors.white70),
-              ),
-              actions: [
-                TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Skip')),
-                ElevatedButton(
-                  onPressed: () => Navigator.pop(context, true),
-                  style: ElevatedButton.styleFrom(backgroundColor: Colors.red),
-                  child: const Text('Enable'),
-                ),
-              ],
-            ),
-          );
-          
-          if (proceed == true) {
-            await Permission.manageExternalStorage.request();
-          }
-        }
-      }
-    }
   }
 
   void _showPermissionSettingsDialog(BuildContext? providedContext) {
@@ -966,6 +862,135 @@ class DownloadManager {
     return await getApplicationDocumentsDirectory();
   }
 
+  Future<bool> _ensureEnoughFreeSpace(
+    String dirPath, {
+    required int estimatedBytes,
+    required bool isHls,
+    BuildContext? context,
+  }) async {
+    if (kIsWeb || !Platform.isAndroid) return true;
+    final availBytes = await NativeMuxer.getAvailableBytes(dirPath);
+    if (availBytes < 0) return true; // Unknown — do not block
+
+    final int minFloor = isHls ? 200 * 1024 * 1024 : 100 * 1024 * 1024;
+    final int estimatedRequired = estimatedBytes > 0
+        ? (estimatedBytes * (isHls ? 1.5 : 1.1)).toInt()
+        : (isHls ? 250 * 1024 * 1024 : 150 * 1024 * 1024);
+    final int requiredBytes =
+        estimatedRequired > minFloor ? estimatedRequired : minFloor;
+
+    if (availBytes < requiredBytes) {
+      final availMb = (availBytes / (1024 * 1024)).round();
+      final reqMb = (requiredBytes / (1024 * 1024)).round();
+      final ctx = context ?? AppRouter.rootNavKey.currentContext;
+      if (ctx != null && ctx.mounted) {
+        CustomToast.show(
+          ctx,
+          'Not enough free storage ($availMb MB free, ~$reqMb MB needed)',
+          type: ToastType.error,
+        );
+      }
+      return false;
+    }
+    return true;
+  }
+
+  Future<String> _deriveTempOutputPath(DownloadItem item) async {
+    final normExt = item.fileExtension.startsWith('.')
+        ? item.fileExtension
+        : '.${item.fileExtension}';
+    if (item.segmentDirectory != null && item.segmentDirectory!.isNotEmpty) {
+      final segDirName = p.basename(item.segmentDirectory!);
+      final parentDir = p.dirname(item.segmentDirectory!);
+      if (segDirName.startsWith('.segments_')) {
+        final baseName = segDirName.replaceFirst('.segments_', '');
+        return p.join(parentDir, '$baseName.mp4');
+      } else if (segDirName.startsWith('.direct_')) {
+        final baseName = segDirName.replaceFirst('.direct_', '');
+        return p.join(parentDir, '$baseName$normExt');
+      }
+      return p.join(parentDir, '$segDirName$normExt');
+    }
+    final supportDir = await getApplicationSupportDirectory();
+    final safeTitle =
+        _buildSafeTitle(item.title, item.season, item.episode, item.qualityLabel);
+    return p.join(supportDir.path, '${safeTitle}_${item.id}$normExt');
+  }
+
+  Future<void> _cleanupWorkingFiles(DownloadItem item) async {
+    if (kIsWeb) return;
+    if (item.segmentDirectory != null) {
+      try {
+        final segDir = Directory(item.segmentDirectory!);
+        if (await segDir.exists()) await segDir.delete(recursive: true);
+      } catch (_) {}
+    }
+    try {
+      final tempOut = await _deriveTempOutputPath(item);
+      for (final suffix in ['', '.part', '.vtt', '.srt']) {
+        final target = suffix == '.vtt' || suffix == '.srt'
+            ? '${p.withoutExtension(tempOut)}$suffix'
+            : '$tempOut$suffix';
+        final f = File(target);
+        if (await f.exists()) await f.delete();
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _launchItem(DownloadItem item) async {
+    final supportDir = await getApplicationSupportDirectory();
+    final safeTitle =
+        _buildSafeTitle(item.title, item.season, item.episode, item.qualityLabel);
+    final saveDir = item.segmentDirectory ??
+        p.join(
+          supportDir.path,
+          item.isHls
+              ? '.segments_${safeTitle}_${item.id}'
+              : '.direct_${safeTitle}_${item.id}',
+        );
+    item.segmentDirectory ??= saveDir;
+    final tempOut = await _deriveTempOutputPath(item);
+
+    await BackgroundDownloadService().startDownload(
+      id: item.id,
+      title: item.displayName,
+      videoUrl: item.isHls ? (item.videoStreamUrl ?? item.url) : item.url,
+      audioUrl: item.audioStreamUrl,
+      subtitleUrl: item.subtitleStreamUrl,
+      saveDir: saveDir,
+      outputMp4Path: tempOut,
+      fileName: item.fileName,
+      headers: item.headers,
+    );
+  }
+
+  Future<void> _processQueue() async {
+    while (_activeRunningCount < _maxConcurrentDownloads) {
+      // Oldest queued item first (items are inserted at index 0)
+      final idx =
+          _downloads.lastIndexWhere((d) => d.status == DownloadStatus.pending);
+      if (idx == -1) break;
+
+      final next = _downloads[idx];
+      next.status = DownloadStatus.downloading;
+      next.error = null;
+      _updateController.add(next);
+      onDownloadUpdate?.call(next);
+      await _saveDownloads();
+
+      try {
+        await _launchItem(next);
+      } catch (e) {
+        debugPrint('⚠️ Error launching queued download ${next.id}: $e');
+        next.status = DownloadStatus.failed;
+        next.error = 'Download failed to start. Tap to retry.';
+        _updateController.add(next);
+        onDownloadUpdate?.call(next);
+        await _saveDownloads();
+      }
+    }
+  }
+
   // ═══════════════════════════════════════════════════════════
   //  SEGMENT-BASED HLS DOWNLOAD (PRIMARY METHOD)
   // ═══════════════════════════════════════════════════════════
@@ -1001,19 +1026,28 @@ class DownloadManager {
     final audioUrl = audioTrack?.url;
     final subtitleUrl = subtitleTrack?.url;
 
-    // Use internal cache for segments to avoid permission/Scoped Storage issues
-    final tempDir = await getTemporaryDirectory();
+    // Use non-evictable application support dir so Android OS never purges paused segments
+    final supportDir = await getApplicationSupportDirectory();
     final publicDir = await getDownloadDirectory();
-    
+
+    final estimatedBytes = fileSizeBytes ??
+        (variant != null
+            ? (variant.bandwidth / 8 * (runtime ?? 45) * 60).toInt()
+            : 0);
+    final hasSpace = await _ensureEnoughFreeSpace(
+      supportDir.path,
+      estimatedBytes: estimatedBytes,
+      isHls: true,
+      context: context,
+    );
+    if (!hasSpace) return null;
+
     final safeTitle = _buildSafeTitle(title, season, episode, qualityLbl);
     final ts = DateTime.now().millisecondsSinceEpoch;
-    
-    // Internal paths for working
-    final tempMp4Path = '${tempDir.path}/${safeTitle}_$ts.mp4';
-    final segmentDir = '${tempDir.path}/.segments_${safeTitle}_$ts';
-    
-    // Public path for the final destination
-    final publicMp4Path = '${publicDir.path}/$safeTitle.mp4';
+
+    final segmentDir = p.join(supportDir.path, '.segments_${safeTitle}_$ts');
+    final publicMp4Path = p.join(publicDir.path, '$safeTitle.mp4');
+    final shouldQueue = _activeRunningCount >= _maxConcurrentDownloads;
 
     final item = DownloadItem(
       id: ts.toString(),
@@ -1023,16 +1057,16 @@ class DownloadManager {
       episode: episode,
       posterUrl: posterUrl,
       fileExtension: '.mp4',
-      status: DownloadStatus.downloading,
+      status: shouldQueue ? DownloadStatus.pending : DownloadStatus.downloading,
       videoStreamUrl: videoUrl,
       audioStreamUrl: audioUrl,
       subtitleStreamUrl: subtitleUrl,
       qualityLabel: qualityLbl,
       audioLabel: audioLbl,
       subtitleLabel: subLbl,
-      localPath: publicMp4Path, // The user-visible path
+      localPath: publicMp4Path,
       segmentDirectory: segmentDir,
-      totalBytes: fileSizeBytes ?? (variant != null ? (variant.bandwidth / 8 * (runtime ?? 45) * 60).toInt() : 0),
+      totalBytes: estimatedBytes,
       originalEmbedUrl: originalEmbedUrl,
       urlObtainedAt: DateTime.now(),
       tmdbId: tmdbId,
@@ -1042,28 +1076,18 @@ class DownloadManager {
       runtime: runtime,
     );
 
-    // Store the internal path temporarily to handle the move later
-    // We'll use a local variable in _runSegmentDownload for the service call
-
     _downloads.insert(0, item);
     await _saveDownloads();
     _updateController.add(item);
     onDownloadUpdate?.call(item);
 
-    // Background isolate handles all notifications and file finalization
+    if (shouldQueue) {
+      debugPrint('⏳ Queued download ${item.id} (${item.displayName})');
+      return item;
+    }
 
     try {
-      await BackgroundDownloadService().startDownload(
-        id: item.id,
-        title: item.displayName,
-        videoUrl: item.videoStreamUrl ?? item.url,
-        audioUrl: item.audioStreamUrl,
-        subtitleUrl: item.subtitleStreamUrl,
-        saveDir: segmentDir,
-        outputMp4Path: tempMp4Path,
-        fileName: item.fileName,
-        headers: headers,
-      );
+      await _launchItem(item);
     } catch (e) {
       debugPrint('⚠️ Error launching background service for download ${item.id}: $e');
       item.status = DownloadStatus.failed;
@@ -1072,7 +1096,7 @@ class DownloadManager {
       _updateController.add(item);
       onDownloadUpdate?.call(item);
     }
-    
+
     return item;
   }
 
@@ -1106,31 +1130,23 @@ class DownloadManager {
     final item = _findById(id);
     if (item == null) return;
 
-    if (item.is10Gbps) {
-      debugPrint('[DownloadManager] Pause not supported for 10Gbps download $id');
+    if (item.is10Gbps || item.status == DownloadStatus.converting) {
+      debugPrint('[DownloadManager] Pause not supported for $id (status=${item.status})');
       return;
     }
 
-    // Background Service
     item.status = DownloadStatus.paused;
     BackgroundDownloadService().pauseDownload(id);
 
-    // Legacy flutter_downloader
-    if (item.taskId != null) {
-      await FlutterDownloader.pause(taskId: item.taskId!);
-    }
-
-    _saveDownloads();
+    await _saveDownloads();
     _updateController.add(item);
     onDownloadUpdate?.call(item);
+
+    await _processQueue();
+    _stopBackgroundServiceIfIdle();
   }
 
-  /// Resume a paused download
-  ///
-  /// If the background service is still alive, we simply flip the pause flag.
-  /// If the service was killed by the OS while paused, we restart the download
-  /// from scratch — the HLS downloader automatically skips segments that are
-  /// already on disk, so this effectively resumes from where it left off.
+  /// Resume a paused or failed download
   Future<void> resumeDownload(String id) async {
     if (kIsWeb) return;
     await initialize();
@@ -1142,20 +1158,29 @@ class DownloadManager {
       return;
     }
 
+    if (_activeRunningCount >= _maxConcurrentDownloads) {
+      item.status = DownloadStatus.pending;
+      item.error = null;
+      _updateController.add(item);
+      onDownloadUpdate?.call(item);
+      await _saveDownloads();
+      return;
+    }
+
     item.status = DownloadStatus.downloading;
     item.error = null;
     _updateController.add(item);
-    _saveDownloads();
+    await _saveDownloads();
 
-    // ── Smart Resume: Check if CDN URLs are likely expired ──
-    // CDN tokens typically expire after 2-3 hours.
-    // If URLs are older than 90 minutes, proactively re-extract.
     final urlAge = item.urlObtainedAt != null
         ? DateTime.now().difference(item.urlObtainedAt!)
-        : const Duration(hours: 99); // Assume expired if no timestamp
+        : const Duration(hours: 99);
 
-    if (urlAge.inMinutes > 90 && item.originalEmbedUrl != null && item.originalEmbedUrl!.isNotEmpty) {
-      debugPrint('🔗 URLs are ${urlAge.inMinutes}min old (>90min) — triggering re-extraction for ${item.title}');
+    if (urlAge.inMinutes > 90 &&
+        item.originalEmbedUrl != null &&
+        item.originalEmbedUrl!.isNotEmpty) {
+      debugPrint(
+          '🔗 URLs are ${urlAge.inMinutes}min old (>90min) — triggering re-extraction for ${item.title}');
       await _reExtractAndResume(item);
       return;
     }
@@ -1164,70 +1189,44 @@ class DownloadManager {
     final isRunning = await service.isRunning();
 
     if (isRunning) {
-      // Fast path: service still alive, downloader instance exists
-      BackgroundDownloadService().resumeDownload(id);
+      final tempOut = await _deriveTempOutputPath(item);
+      final supportDir = await getApplicationSupportDirectory();
+      final safeTitle = _buildSafeTitle(
+          item.title, item.season, item.episode, item.qualityLabel);
+      final saveDir = item.segmentDirectory ??
+          p.join(
+            supportDir.path,
+            item.isHls
+                ? '.segments_${safeTitle}_${item.id}'
+                : '.direct_${safeTitle}_${item.id}',
+          );
+      item.segmentDirectory ??= saveDir;
+
+      // Pass fallback start payload so if `id` was evicted from `downloaders`, it restarts seamlessly
+      BackgroundDownloadService().resumeDownload(
+        id,
+        title: item.displayName,
+        videoUrl: item.isHls ? (item.videoStreamUrl ?? item.url) : item.url,
+        audioUrl: item.audioStreamUrl,
+        subtitleUrl: item.subtitleStreamUrl,
+        saveDir: saveDir,
+        outputMp4Path: tempOut,
+        fileName: item.fileName,
+        headers: item.headers,
+      );
     } else {
-      // Service was killed — restart the download.
       debugPrint('⚠ Service not running on resume — restarting download for $id');
       try {
-        if (item.isHls) {
-          if (item.segmentDirectory != null) {
-            // Derive the temp mp4 path from the segment directory
-            // segmentDir = <tmpDir>/.segments_<safeTitle>_<ts>
-            // tempMp4    = <tmpDir>/<safeTitle>_<ts>.mp4
-            final segDirName = item.segmentDirectory!.split('/').last;
-            final baseName = segDirName.replaceFirst('.segments_', '');
-            final parentDir = item.segmentDirectory!.substring(
-                0, item.segmentDirectory!.length - segDirName.length - 1);
-            final tempMp4Path = '$parentDir/$baseName.mp4';
-
-            await BackgroundDownloadService().startDownload(
-              id: item.id,
-              title: item.displayName,
-              videoUrl: item.videoStreamUrl ?? item.url,
-              audioUrl: item.audioStreamUrl,
-              subtitleUrl: item.subtitleStreamUrl,
-              saveDir: item.segmentDirectory!,
-              outputMp4Path: tempMp4Path,
-              fileName: item.fileName,
-              headers: item.headers,
-            );
-          }
-        } else {
-          // Direct resume restart
-          final tempDir = await getTemporaryDirectory();
-          final safeTitle = _buildSafeTitle(item.title, item.season, item.episode, item.qualityLabel);
-          final ext = item.fileExtension.startsWith('.') ? item.fileExtension : '.${item.fileExtension}';
-          final tempFilePath = '${tempDir.path}/${safeTitle}_${item.id}$ext';
-          final segmentDir = item.segmentDirectory ?? '${tempDir.path}/.direct_${safeTitle}_${item.id}';
-
-          await BackgroundDownloadService().startDownload(
-            id: item.id,
-            title: item.displayName,
-            videoUrl: item.url,
-            saveDir: segmentDir,
-            outputMp4Path: tempFilePath,
-            fileName: item.fileName,
-            headers: item.headers,
-          );
-        }
+        await _launchItem(item);
       } catch (e) {
         debugPrint('⚠️ Error restarting background service on resume for ${item.id}: $e');
         item.status = DownloadStatus.failed;
         item.error = 'Resume failed. Tap to retry.';
-        _saveDownloads();
+        await _saveDownloads();
       }
     }
-    
-    // Foreground service notification handles resuming status
 
-    // Legacy flutter_downloader
-    if (item.taskId != null) {
-      final taskId = await FlutterDownloader.resume(taskId: item.taskId!);
-      item.taskId = taskId;
-    }
-
-    _saveDownloads();
+    await _saveDownloads();
     _updateController.add(item);
     onDownloadUpdate?.call(item);
   }
@@ -1239,54 +1238,67 @@ class DownloadManager {
     if (item == null) return;
 
     item.status = DownloadStatus.canceled;
-    
-    // Background Service
     BackgroundDownloadService().cancelDownload(id);
-    
-    // Legacy flutter_downloader
-    if (item.taskId != null) {
-      await FlutterDownloader.cancel(taskId: item.taskId!);
-    }
+    await _cleanupWorkingFiles(item);
 
-    // Foreground service notification is dismissed by _stopBackgroundServiceIfIdle
-
-    // Clean up segment directory if exists
-    if (item.segmentDirectory != null) {
-      try {
-        final segDir = Directory(item.segmentDirectory!);
-        if (await segDir.exists()) await segDir.delete(recursive: true);
-      } catch (_) {}
-    }
-
-    _saveDownloads();
+    await _saveDownloads();
     _updateController.add(item);
     onDownloadUpdate?.call(item);
-    
-    // Stop the background service + foreground notification if no more active downloads
+
+    await _processQueue();
     _stopBackgroundServiceIfIdle();
   }
 
   /// Delete a download item and optionally its file
   Future<void> deleteDownload(String id, {bool deleteFile = true}) async {
-    final item = _findById(id);
-    if (item == null) return;
+    await deleteDownloads([id], deleteFile: deleteFile);
+  }
 
-    // Cancel if still active (this also cancels notifications & stops service)
-    await cancelDownload(id);
+  /// Batch delete multiple download items cleanly with a single disk write
+  Future<void> deleteDownloads(
+    Iterable<String> ids, {
+    bool deleteFile = true,
+  }) async {
+    final targetIds = ids.toSet();
+    if (targetIds.isEmpty) return;
 
-    // Cancel any lingering completion/failure notification
-    _notifService.cancel(_notificationId(id));
+    DownloadItem? lastRemoved;
+    for (final id in targetIds) {
+      final item = _findById(id);
+      if (item == null) continue;
+      lastRemoved = item;
 
-    if (deleteFile) {
-      // Delete the output file
-      if (item.localPath != null && !kIsWeb) {
-        final file = File(item.localPath!);
-        if (await file.exists()) await file.delete();
+      if (item.status != DownloadStatus.completed &&
+          item.status != DownloadStatus.canceled) {
+        item.status = DownloadStatus.canceled;
+        BackgroundDownloadService().cancelDownload(id);
+      }
+      await _cleanupWorkingFiles(item);
+      _notifService.cancel(_notificationId(id));
+
+      if (deleteFile && item.localPath != null && !kIsWeb) {
+        try {
+          final file = File(item.localPath!);
+          if (await file.exists()) await file.delete();
+          final base = p.withoutExtension(item.localPath!);
+          for (final subExt in ['.vtt', '.srt']) {
+            final subFile = File('$base$subExt');
+            if (await subFile.exists()) await subFile.delete();
+          }
+        } catch (e) {
+          debugPrint('Delete file warning: $e');
+        }
       }
     }
 
-    _downloads.removeWhere((d) => d.id == id);
-    _saveDownloads();
+    _downloads.removeWhere((d) => targetIds.contains(d.id));
+    await _saveDownloads();
+    if (lastRemoved != null) {
+      _updateController.add(lastRemoved);
+      onDownloadUpdate?.call(lastRemoved);
+    }
+    await _processQueue();
+    _stopBackgroundServiceIfIdle();
   }
 
   // ═══════════════════════════════════════════════════════════
@@ -1424,17 +1436,29 @@ class DownloadManager {
       finalHeaders = null;
     }
 
-    final ext = fileExtension ?? extractExtension(downloadUrl);
+    final rawExt = (fileExtension ?? extractExtension(downloadUrl)).trim();
+    final ext = rawExt.isEmpty
+        ? '.mp4'
+        : (rawExt.startsWith('.') ? rawExt : '.$rawExt');
     final safeTitle = _buildSafeTitle(title, season, episode, qualityLabel);
     final ts = DateTime.now().millisecondsSinceEpoch;
 
-    final tempDir = await getTemporaryDirectory();
+    final supportDir = await getApplicationSupportDirectory();
     final publicDir = await getDownloadDirectory();
-    
-    // Stable temp and public paths using ts as stable ID
-    final tempFilePath = '${tempDir.path}/${safeTitle}_$ts$ext';
-    final publicFilePath = '${publicDir.path}/$safeTitle$ext';
-    final segmentDir = '${tempDir.path}/.direct_${safeTitle}_$ts';
+
+    final hasSpace = await _ensureEnoughFreeSpace(
+      supportDir.path,
+      estimatedBytes: fileSizeBytes ?? 0,
+      isHls: downloadUrl.toLowerCase().contains('.m3u8'),
+      context: context,
+    );
+    if (!hasSpace) {
+      throw Exception('Insufficient storage space');
+    }
+
+    final publicFilePath = p.join(publicDir.path, '$safeTitle$ext');
+    final segmentDir = p.join(supportDir.path, '.direct_${safeTitle}_$ts');
+    final shouldQueue = _activeRunningCount >= _maxConcurrentDownloads;
 
     final item = DownloadItem(
       id: ts.toString(),
@@ -1444,7 +1468,7 @@ class DownloadManager {
       episode: episode,
       posterUrl: posterUrl,
       fileExtension: ext,
-      status: DownloadStatus.downloading,
+      status: shouldQueue ? DownloadStatus.pending : DownloadStatus.downloading,
       runtime: runtime,
       qualityLabel: qualityLabel,
       audioLabel: audioLabel,
@@ -1461,33 +1485,35 @@ class DownloadManager {
     );
 
     _downloads.insert(0, item);
-    _saveDownloads();
+    _updateController.add(item);
+    await _saveDownloads();
+
+    if (shouldQueue) {
+      debugPrint('⏳ Queued direct download ${item.id} (${item.displayName})');
+      return item;
+    }
 
     try {
-      await BackgroundDownloadService().startDownload(
-        id: item.id,
-        title: item.displayName,
-        videoUrl: item.url,
-        saveDir: segmentDir,
-        outputMp4Path: tempFilePath,
-        fileName: item.fileName,
-        headers: finalHeaders,
-      );
-
+      await _launchItem(item);
+      _updateController.add(item);
       onDownloadUpdate?.call(item);
     } catch (e) {
       item.status = DownloadStatus.failed;
       item.error = 'Download failed. Please try again.';
-      _saveDownloads();
+      await _saveDownloads();
+      _updateController.add(item);
       onDownloadUpdate?.call(item);
     }
 
     return item;
   }
 
-  Future<void> clearCompleted() async {
-    _downloads.removeWhere((d) => d.status == DownloadStatus.completed);
-    _saveDownloads();
+  Future<void> clearCompleted({bool deleteFile = false}) async {
+    final completedIds = _downloads
+        .where((d) => d.status == DownloadStatus.completed)
+        .map((d) => d.id)
+        .toList();
+    await deleteDownloads(completedIds, deleteFile: deleteFile);
   }
 
   DownloadItem? _findById(String id) {
@@ -1516,26 +1542,42 @@ class DownloadManager {
         d.status == DownloadStatus.converting);
 
     if (!hasActive) {
-      debugPrint('🛑 No active downloads — stopping background service');
-      // Stop the background service (which dismisses its own foreground notif)
-      FlutterBackgroundService().invoke('stopService');
-      // Also explicitly cancel the foreground service notification in case
-      // stopSelf() doesn't dismiss it immediately on some OEMs
+      debugPrint('🛑 No active downloads — scheduling idle background service stop');
+      // Cancel ONLY the foreground service notification (888); background isolate
+      // stops itself via its guarded idle timer only if `downloaders` is still empty.
       _notifService.cancel(_foregroundServiceNotifId);
-      // Cancel ALL lingering per-download notifications (progress/complete/failed)
-      // to prevent any phantom "Downloading" notifications from persisting
-      FlutterLocalNotificationsPlugin().cancelAll();
+      Future.delayed(const Duration(seconds: 3), () {
+        final stillIdle = !_downloads.any((d) =>
+            d.status == DownloadStatus.downloading ||
+            d.status == DownloadStatus.pending ||
+            d.status == DownloadStatus.converting);
+        if (stillIdle) {
+          FlutterBackgroundService().invoke('stopService');
+        }
+      });
     }
   }
 
   Future<void> _loadDownloads() async {
     try {
       final prefs = await SharedPreferences.getInstance();
+      await prefs.reload();
       final data = prefs.getString(_downloadsKey);
       if (data != null) {
         final List<dynamic> jsonList = jsonDecode(data);
-        _downloads.clear();
-        _downloads.addAll(jsonList.map((json) => DownloadItem.fromJson(json)));
+        final parsed = <DownloadItem>[];
+        for (final entry in jsonList) {
+          if (entry is Map<String, dynamic>) {
+            try {
+              parsed.add(DownloadItem.fromJson(entry));
+            } catch (e) {
+              debugPrint('Skipping corrupt download entry: $e');
+            }
+          }
+        }
+        _downloads
+          ..clear()
+          ..addAll(parsed);
       }
     } catch (e) {
       debugPrint('Error loading downloads: $e');
@@ -1545,6 +1587,36 @@ class DownloadManager {
   Future<void> _saveDownloads() async {
     try {
       final prefs = await SharedPreferences.getInstance();
+      await prefs.reload();
+      // Merge completion state written by the background isolate while UI isolate
+      // was busy, preventing cross-isolate clobbering of finished items.
+      final existingRaw = prefs.getString(_downloadsKey);
+      if (existingRaw != null) {
+        try {
+          final List<dynamic> diskList = jsonDecode(existingRaw);
+          final diskById = <String, Map<String, dynamic>>{};
+          for (final e in diskList) {
+            if (e is Map<String, dynamic> && e['id'] != null) {
+              diskById[e['id'].toString()] = e;
+            }
+          }
+          for (final mem in _downloads) {
+            final disk = diskById[mem.id];
+            if (disk != null &&
+                disk['status'] == DownloadStatus.completed.index &&
+                mem.status != DownloadStatus.completed) {
+              mem.status = DownloadStatus.completed;
+              mem.progress = 1.0;
+              if (disk['localPath'] is String) {
+                mem.localPath = disk['localPath'] as String;
+              }
+              if (disk['completedAt'] is String) {
+                mem.completedAt = DateTime.tryParse(disk['completedAt'] as String);
+              }
+            }
+          }
+        } catch (_) {}
+      }
       final data = jsonEncode(_downloads.map((d) => d.toJson()).toList());
       await prefs.setString(_downloadsKey, data);
     } catch (e) {
@@ -1568,191 +1640,6 @@ class DownloadManager {
     return null;
   }
 
-  // ─── Delete Confirmation Modal (trigger from Notification) ────────────────
-  void _showDeleteConfirmationGlobal(DownloadItem item) {
-    final context = AppRouter.rootNavKey.currentContext;
-    if (context == null) {
-      cancelDownload(item.id);
-      return;
-    }
-
-    bool deleteFromStorage = true;
-
-    showGeneralDialog(
-      context: context,
-      barrierDismissible: true,
-      barrierLabel: 'Delete Confirmation',
-      barrierColor: Colors.black.withValues(alpha: 0.7),
-      transitionDuration: const Duration(milliseconds: 300),
-      transitionBuilder: (context, animation, secondaryAnimation, child) {
-        return FadeTransition(
-          opacity: CurvedAnimation(parent: animation, curve: Curves.easeOut),
-          child: ScaleTransition(
-            scale: Tween<double>(begin: 0.85, end: 1.0).animate(
-              CurvedAnimation(parent: animation, curve: Curves.easeOutBack),
-            ),
-            child: child,
-          ),
-        );
-      },
-      pageBuilder: (context, animation, secondaryAnimation) {
-        return Center(
-          child: StatefulBuilder(
-            builder: (context, setModalState) {
-              return Material(
-                color: Colors.transparent,
-                child: Container(
-                  width: MediaQuery.of(context).size.width * 0.85,
-                  padding: const EdgeInsets.all(24),
-                  decoration: BoxDecoration(
-                    color: AppColors.surfaceElevated,
-                    borderRadius: BorderRadius.circular(24),
-                    border: Border.all(color: AppColors.border, width: 1),
-                  ),
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Container(
-                        padding: const EdgeInsets.all(16),
-                        decoration: BoxDecoration(
-                          color: Colors.red.withValues(alpha: 0.1),
-                          shape: BoxShape.circle,
-                        ),
-                        child: const Icon(
-                          Icons.delete_outline_rounded,
-                          color: Colors.red,
-                          size: 32,
-                        ),
-                      ),
-                      const SizedBox(height: 20),
-                      const Text(
-                        'Delete Download?',
-                        style: TextStyle(
-                          color: Colors.white,
-                          fontSize: 20,
-                          fontWeight: FontWeight.bold,
-                        ),
-                      ),
-                      const SizedBox(height: 12),
-                      Text(
-                        'Are you sure you want to delete\n"${item.displayName}"?',
-                        textAlign: TextAlign.center,
-                        style: TextStyle(
-                          color: AppColors.textSecondary.withValues(alpha: 0.8),
-                          fontSize: 14,
-                          height: 1.5,
-                        ),
-                      ),
-                      const SizedBox(height: 20),
-                      GestureDetector(
-                        onTap: () {
-                          setModalState(() {
-                            deleteFromStorage = !deleteFromStorage;
-                          });
-                        },
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 16,
-                            vertical: 12,
-                          ),
-                          decoration: BoxDecoration(
-                            color: Colors.white.withValues(alpha: 0.05),
-                            borderRadius: BorderRadius.circular(12),
-                            border: Border.all(
-                              color: deleteFromStorage
-                                  ? Colors.red.withValues(alpha: 0.4)
-                                  : AppColors.border,
-                            ),
-                          ),
-                          child: Row(
-                            children: [
-                              Icon(
-                                deleteFromStorage
-                                    ? Icons.check_box_rounded
-                                    : Icons.check_box_outline_blank_rounded,
-                                color: deleteFromStorage
-                                    ? Colors.red
-                                    : AppColors.textMuted,
-                                size: 22,
-                              ),
-                              const SizedBox(width: 12),
-                              const Expanded(
-                                child: Text(
-                                  'Also delete from device storage',
-                                  style: TextStyle(
-                                    color: Colors.white,
-                                    fontSize: 13,
-                                    fontWeight: FontWeight.w500,
-                                  ),
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ),
-                      const SizedBox(height: 24),
-                      Row(
-                        children: [
-                          Expanded(
-                            child: TextButton(
-                              onPressed: () => Navigator.pop(context),
-                              style: TextButton.styleFrom(
-                                padding:
-                                    const EdgeInsets.symmetric(vertical: 16),
-                                shape: RoundedRectangleBorder(
-                                  borderRadius: BorderRadius.circular(12),
-                                  side:
-                                      const BorderSide(color: AppColors.border),
-                                ),
-                              ),
-                              child: const Text(
-                                'Cancel',
-                                style: TextStyle(
-                                  color: Colors.white,
-                                  fontWeight: FontWeight.w600,
-                                ),
-                              ),
-                            ),
-                          ),
-                          const SizedBox(width: 16),
-                          Expanded(
-                            child: ElevatedButton(
-                              onPressed: () {
-                                Navigator.pop(context);
-                                deleteDownload(
-                                  item.id,
-                                  deleteFile: deleteFromStorage,
-                                );
-                              },
-                              style: ElevatedButton.styleFrom(
-                                backgroundColor: Colors.red,
-                                foregroundColor: Colors.white,
-                                padding:
-                                    const EdgeInsets.symmetric(vertical: 16),
-                                elevation: 0,
-                                shape: RoundedRectangleBorder(
-                                  borderRadius: BorderRadius.circular(12),
-                                ),
-                              ),
-                              child: const Text(
-                                'Delete',
-                                style: TextStyle(fontWeight: FontWeight.bold),
-                              ),
-                            ),
-                          ),
-                        ],
-                      ),
-                    ],
-                  ),
-                ),
-              );
-            },
-          ),
-        );
-      },
-    );
-  }
-
   // ═══════════════════════════════════════════════════════════
   //  RE-EXTRACTION & RESILIENT RESUME
   // ═══════════════════════════════════════════════════════════
@@ -1774,9 +1661,46 @@ class DownloadManager {
       String? freshM3u8;
       Map<String, String>? freshHeaders;
 
+      final embedLower = (item.originalEmbedUrl ?? '').toLowerCase();
+      final bool isDirectVcloudPage = embedLower.contains('vcloud') ||
+          embedLower.contains('v-cloud') ||
+          embedLower.contains('hubcloud') ||
+          embedLower.contains('nexdrive') ||
+          embedLower.contains('vgmlink');
       final bool isVcloud = item.originalEmbedUrl?.startsWith('mock_vcloud://') == true;
 
-      if (isVcloud && item.tmdbId != null && item.mediaType != null) {
+      if (isDirectVcloudPage && item.originalEmbedUrl != null) {
+        debugPrint('🔄 Re-extracting VCloud page link: ${item.originalEmbedUrl}');
+        try {
+          final streamRes = await SitePostExtractor.instance
+              .resolveVcloudStream(item.originalEmbedUrl!)
+              .timeout(const Duration(seconds: 20));
+          final candidate = streamRes.fslv2Url ??
+              streamRes.fslUrl ??
+              streamRes.fastDlUrl ??
+              streamRes.pixeldrainUrl ??
+              streamRes.tenGbpsUrl;
+          if (candidate != null && candidate.isNotEmpty) {
+            freshM3u8 = candidate;
+            item.url = candidate;
+          } else {
+            final servers = await VcloudExtractorService()
+                .extractVcloud(item.originalEmbedUrl!)
+                .timeout(const Duration(seconds: 20));
+            final srv = servers['Server 2'] ??
+                servers['Server 1'] ??
+                servers['PixelServer'];
+            if (srv != null && srv.isNotEmpty) {
+              freshM3u8 = srv;
+              item.url = srv;
+            }
+          }
+        } catch (e) {
+          debugPrint('⚠️ Direct VCloud page re-extraction failed: $e');
+        }
+      }
+
+      if ((freshM3u8 == null || freshM3u8.isEmpty) && isVcloud && item.tmdbId != null && item.mediaType != null) {
         debugPrint('🔄 Re-extracting Vcloud stream for TMDB ID: ${item.tmdbId}');
         try {
           final resolvedResMap = await VcloudExtractorService().fetchStreamLinks(
@@ -1976,15 +1900,14 @@ class DownloadManager {
 
       freshVideoUrl ??= freshM3u8;
 
-      final isStorageOrGoogle = freshVideoUrl != null && (
-          freshVideoUrl.contains('googleusercontent.com') ||
+      final isStorageOrGoogle = freshVideoUrl.contains('googleusercontent.com') ||
           freshVideoUrl.contains('google.com') ||
           freshVideoUrl.contains('r2.dev') ||
           freshVideoUrl.contains('r2.cloudflarestorage.com') ||
           freshVideoUrl.contains('cloudflarestorage') ||
           freshVideoUrl.contains('gdrive') ||
           freshVideoUrl.contains('fsl') ||
-          freshVideoUrl.contains('fslv2'));
+          freshVideoUrl.contains('fslv2');
       if (isStorageOrGoogle) {
         freshHeaders = null;
         item.headers = null;
@@ -1997,50 +1920,30 @@ class DownloadManager {
 
       // Phase 4: Restart download with fresh URLs
       debugPrint('🚀 Restarting download with fresh URLs for ${item.title}');
+      item.url = freshVideoUrl;
+      if (item.isHls) {
+        item.videoStreamUrl = freshVideoUrl;
+        if (freshAudioUrl != null) item.audioStreamUrl = freshAudioUrl;
+        if (freshSubtitleUrl != null) item.subtitleStreamUrl = freshSubtitleUrl;
+      }
       item.status = DownloadStatus.downloading;
       item.error = null;
-      item.urlObtainedAt = DateTime.now(); // Track fresh URL timestamp
+      item.urlObtainedAt = DateTime.now();
 
-      if (item.segmentDirectory != null) {
-        final segDirName = item.segmentDirectory!.split('/').last;
-        final parentDir = item.segmentDirectory!.substring(
-            0, item.segmentDirectory!.length - segDirName.length - 1);
-        
-        String tempMp4Path;
-        if (segDirName.startsWith('.segments_')) {
-          final baseName = segDirName.replaceFirst('.segments_', '');
-          tempMp4Path = '$parentDir/$baseName.mp4';
-        } else if (segDirName.startsWith('.direct_')) {
-          final baseName = segDirName.replaceFirst('.direct_', '');
-          tempMp4Path = '$parentDir/$baseName${item.fileExtension}';
-        } else {
-          final baseName = segDirName;
-          tempMp4Path = '$parentDir/$baseName${item.fileExtension}';
-        }
-
-        await BackgroundDownloadService().startDownload(
-          id: item.id,
-          title: item.displayName,
-          videoUrl: freshVideoUrl,
-          audioUrl: freshAudioUrl,
-          subtitleUrl: freshSubtitleUrl,
-          saveDir: item.segmentDirectory!,
-          outputMp4Path: tempMp4Path,
-          fileName: item.fileName,
-          headers: item.headers,
-        );
-      }
+      await _launchItem(item);
 
       _updateController.add(item);
       onDownloadUpdate?.call(item);
-      _saveDownloads();
+      await _saveDownloads();
     } catch (e) {
       debugPrint('❌ Re-extraction error: $e');
       item.status = DownloadStatus.failed;
       item.error = 'Download link expired. Tap \u25b6 to retry.';
       _updateController.add(item);
       onDownloadUpdate?.call(item);
-      _saveDownloads();
+      await _saveDownloads();
+      await _processQueue();
+      _stopBackgroundServiceIfIdle();
     }
   }
 
@@ -2059,11 +1962,10 @@ class DownloadManager {
         if (entity is! File) continue;
         final file = entity;
         final size = await file.length();
+        final isPart = file.path.endsWith('.part');
 
-        // Delete files that are suspiciously small (likely corrupted)
-        // A valid segment is typically > 1KB
-        if (size > 0 && size < 1024) {
-          debugPrint('🧹 Deleting corrupted segment: ${p.basename(file.path)} (${size}B)');
+        if (isPart || (size > 0 && size < 1024)) {
+          debugPrint('🧹 Deleting partial/corrupted segment: ${p.basename(file.path)} (${size}B)');
           await file.delete();
           cleaned++;
         }

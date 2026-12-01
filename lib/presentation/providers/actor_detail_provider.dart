@@ -1,7 +1,6 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../data/clients/tmdb_client.dart';
 import '../../domain/models/manifest_item.dart';
-import 'manifest_provider.dart';
 
 // ─── Actor Info Model ────────────────────────────────────────────────────────
 

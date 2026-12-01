@@ -197,25 +197,27 @@ class _MorphingSearchHeaderRowState
   }
 
   Future<void> _openSearch() async {
-    if (_animating) return;
+    if (_animating || !mounted) return;
     _animating = true;
     setState(() => _isOpen = true);
     ref.read(searchBarOpenProvider.notifier).state = true;
 
     // Phase 1: Handle disappears (backin curve)
     await _morphCtrl.animateTo(1.0, curve: Curves.easeInBack);
+    if (!mounted) return;
     // Phase 2: Expand to full bar
     await _expandCtrl.animateTo(1.0, curve: Curves.easeInOutCubic);
+    if (!mounted) return;
     // Show close X
     _closeCtrl.forward();
 
     _animating = false;
-    if (mounted) setState(() {});
+    setState(() {});
     // Don't auto-focus keyboard — user must tap the field
   }
 
   Future<void> _closeSearch() async {
-    if (_animating) return;
+    if (_animating || !mounted) return;
     _animating = true;
 
     widget.searchFocus.unfocus();
@@ -226,8 +228,10 @@ class _MorphingSearchHeaderRowState
     _closeCtrl.reverse();
     // Brief delay
     await Future.delayed(const Duration(milliseconds: 300));
+    if (!mounted) return;
     // Phase 1: Shrink bar → circle
     await _expandCtrl.animateTo(0.0, curve: Curves.easeInOutCubic);
+    if (!mounted) return;
     // Phase 2: Handle reappears
     await _morphCtrl.animateTo(0.0, curve: Curves.easeInOut);
 
@@ -236,12 +240,6 @@ class _MorphingSearchHeaderRowState
       ref.read(searchBarOpenProvider.notifier).state = false;
     }
     _animating = false;
-  }
-
-  void _onClearTapped() {
-    widget.searchController.clear();
-    widget.onSearchChanged('');
-    widget.searchFocus.requestFocus();
   }
 
   void _onCloseTapped() {
@@ -338,7 +336,6 @@ class _MorphingSearchHeaderRowState
       double circleSize, double morphT, double expandT) {
     final focused = widget.searchFocus.hasFocus;
     final expanded = expandT > 0.95;
-    final hasText = widget.searchController.text.isNotEmpty;
     final radius = r.w(12);
 
     // Glassmorphism-style decoration

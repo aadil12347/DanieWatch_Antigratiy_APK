@@ -4,9 +4,11 @@
 /// extractPxlUrl, extractDoubleAtob, ad detection, etc.
 ///
 /// Reference: CSX/VegaMovies/Extractors.kt, CSX/MoviesDrive/Extractors.kt
+library;
 
 import 'dart:convert';
 import 'dart:io';
+import 'package:crypto/crypto.dart' as crypto;
 import 'package:flutter/foundation.dart';
 
 /// Default User-Agent matching CSX's USER_AGENT constant
@@ -125,11 +127,13 @@ Future<String?> resolveFinalUrl(
 
   try {
     while (loopCount < maxRedirects) {
-      final request = await client.headUrl(Uri.parse(currentUrl));
+      final request = await client
+          .headUrl(Uri.parse(currentUrl))
+          .timeout(timeout);
       request.followRedirects = false;
       request.headers.set('User-Agent', kUserAgent);
 
-      final response = await request.close();
+      final response = await request.close().timeout(timeout);
       // Drain body
       await response.drain<void>();
 
@@ -146,26 +150,27 @@ Future<String?> resolveFinalUrl(
         }
         loopCount++;
       } else {
-        client.close();
         return null;
       }
     }
-    client.close();
     return currentUrl;
   } catch (e) {
     debugPrint('[ExtractionUtils] resolveFinalUrl failed: $e');
-    client.close();
     return null;
+  } finally {
+    client.close(force: true);
   }
 }
 
-/// Extract base URL (scheme://host) from a full URL.
+/// Extract base URL (scheme://host[:port]) from a full URL.
 ///
 /// Ported from CSX's `getBaseUrl()`.
 String getBaseUrl(String url) {
   try {
     final uri = Uri.parse(url);
-    return '${uri.scheme}://${uri.host}';
+    return uri.hasPort
+        ? '${uri.scheme}://${uri.host}:${uri.port}'
+        : '${uri.scheme}://${uri.host}';
   } catch (e) {
     return url;
   }
@@ -220,7 +225,7 @@ String formatBytes(int bytes) {
 const List<String> _adKeywords = [
   'bit.ly', 'tinyurl', 'cutt.ly', 'linkvertise', 'adf.ly', 'shorturl',
   'doubleclick', 'popads', 'onclickads', 'exoclick', 'adsterra', 'adlink',
-  'winexch', 'lotus365', 'bet', 'casino', '1xbet', 'mostbet', 'parimatch',
+  'winexch', 'lotus365', 'casino', '1xbet', 'mostbet', 'parimatch',
   'melbet', 'dafanews', 'sportybet', 'betway', 'bet365', 'adsystem',
   'adservices', 'googlesyndication', 'googleadservices', 'bonuscaf',
   'telegram.me', 't.me/joinchat', 'join.telegram',
@@ -235,14 +240,6 @@ bool isAdUrl(String url) {
   return false;
 }
 
-/// Known non-video content types that should be rejected.
-const List<String> _nonVideoContentTypes = [
-  'text/html',
-  'application/json',
-  'text/plain',
-  'text/xml',
-];
-
 /// Verify if a URL points to a playable video file.
 ///
 /// Sends a partial GET request (Range: bytes=0-1024) and checks
@@ -256,16 +253,18 @@ Future<bool> verifyVideoUrl(String url) async {
     ..badCertificateCallback = (cert, host, port) => true;
 
   try {
-    final request = await client.getUrl(Uri.parse(url));
+    final request = await client
+        .getUrl(Uri.parse(url))
+        .timeout(const Duration(seconds: 5));
     request.headers.set('User-Agent', kUserAgent);
     request.headers.set('Range', 'bytes=0-1024');
 
-    final response = await request.close();
+    final response =
+        await request.close().timeout(const Duration(seconds: 5));
     // Drain the body immediately
     try {
       await response.listen((_) {}).cancel();
     } catch (_) {}
-    client.close();
 
     // Accept 200 and 206 (partial content)
     if (response.statusCode >= 400) return false;
@@ -299,16 +298,17 @@ Future<bool> verifyVideoUrl(String url) async {
         lower.contains('r2.dev');
   } catch (e) {
     debugPrint('[ExtractionUtils] verifyVideoUrl failed for $url: $e');
-    client.close();
     return false;
+  } finally {
+    client.close(force: true);
   }
 }
 
 // ─── HTML Parsing Helpers ─────────────────────────────────────────────────
 
-/// Extract all href values from anchor tags in HTML.
-List<MapEntry<String, String>> extractAnchorTags(String html) {
-  final results = <MapEntry<String, String>>[];
+/// Extract all href values from anchor tags in HTML without delimiter collisions.
+List<({String id, String innerHtml, String href})> extractAnchorTags(String html) {
+  final results = <({String id, String innerHtml, String href})>[];
   final aRegex = RegExp(
       r'<a\s+([^>]+)>(.*?)</a>', caseSensitive: false, dotAll: true);
   final hrefRegex =
@@ -326,7 +326,7 @@ List<MapEntry<String, String>> extractAnchorTags(String html) {
     if (href == '#' || href.isEmpty) continue;
 
     final id = idRegex.firstMatch(attrs)?.group(1) ?? '';
-    results.add(MapEntry('$id|$innerHtml', href));
+    results.add((id: id, innerHtml: innerHtml, href: href));
   }
   return results;
 }
@@ -381,14 +381,7 @@ String sanitizeTitle(String title) {
       .trim();
 }
 
-/// Compute SHA-256 hash of a string (used by Gofile extractor).
+/// Compute real 64-character hex SHA-256 hash of a string (used by Gofile extractor).
 String sha256Hash(String input) {
-  // Use dart:convert for basic hashing
-  // For production, we use the crypto built into dart:io
-  final bytes = utf8.encode(input);
-  // We'll use a simple implementation via dart:io's secure hash
-  return bytes
-      .fold<int>(0, (hash, byte) => (hash * 31 + byte) & 0xFFFFFFFF)
-      .toRadixString(16)
-      .padLeft(8, '0');
+  return crypto.sha256.convert(utf8.encode(input)).toString();
 }

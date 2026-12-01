@@ -18,16 +18,17 @@ class SupportMessage {
   });
 
   factory SupportMessage.fromJson(Map<String, dynamic> json) {
+    final createdRaw = json['created_at']?.toString();
+    final readRaw = json['read_at']?.toString();
     return SupportMessage(
-      id: json['id'] as String,
-      ticketId: json['ticket_id'] as String,
-      senderId: json['sender_id'] as String,
-      body: json['body'] as String,
+      id: json['id']?.toString() ?? '',
+      ticketId: json['ticket_id']?.toString() ?? '',
+      senderId: json['sender_id']?.toString() ?? '',
+      body: json['body']?.toString() ?? '',
       isAdmin: (json['is_admin'] as bool?) ?? false,
-      createdAt: DateTime.parse(json['created_at'] as String),
-      readAt: json['read_at'] != null
-          ? DateTime.parse(json['read_at'] as String)
-          : null,
+      createdAt: (createdRaw != null ? DateTime.tryParse(createdRaw) : null) ??
+          DateTime.now(),
+      readAt: readRaw != null ? DateTime.tryParse(readRaw) : null,
     );
   }
 
@@ -47,19 +48,21 @@ class SupportMessage {
   }
 
   String get timeFormatted {
-    final h = createdAt.hour;
-    final m = createdAt.minute.toString().padLeft(2, '0');
+    final local = createdAt.toLocal();
+    final h = local.hour;
+    final m = local.minute.toString().padLeft(2, '0');
     final period = h >= 12 ? 'PM' : 'AM';
     final hour12 = h > 12 ? h - 12 : (h == 0 ? 12 : h);
     return '$hour12:$m $period';
   }
 
   String get dateFormatted {
+    final local = createdAt.toLocal();
     const months = [
       'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
       'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'
     ];
-    return '${months[createdAt.month - 1]} ${createdAt.day}';
+    return '${months[local.month - 1]} ${local.day}';
   }
 }
 

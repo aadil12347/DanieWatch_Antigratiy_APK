@@ -21,7 +21,7 @@ Future<void> _firebaseMessagingBackgroundHandler(RemoteMessage message) async {
   try {
     await Firebase.initializeApp();
   } catch (_) {}
-  debugPrint("Handling a background message: ${message.messageId}");
+  debugPrint('Handling a background message: ${message.messageId}');
   
   if (message.data['type'] == 'update_peachify_config') {
     try {
@@ -61,8 +61,8 @@ Future<void> _firebaseMessagingBackgroundHandler(RemoteMessage message) async {
     return; // Stop processing, don't save to inbox
   }
 
-  // Save to local storage for the inbox
-  _saveMessageToLocalStorage(message);
+  // Save to local storage for the inbox (must await before isolate exits!)
+  await _saveMessageToLocalStorage(message);
 }
 
 /// Helper to save FCM message to local notification storage

@@ -41,6 +41,7 @@ class VidstackPlayerOverlay extends StatefulWidget {
 class _VidstackPlayerOverlayState extends State<VidstackPlayerOverlay>
     with TickerProviderStateMixin {
   bool _showSettingsPopover = false;
+  bool _isClosingPopover = false;
   VidstackSettingsSubmenu _popoverSubmenu = VidstackSettingsSubmenu.root;
   bool _showCountdownTime = false;
 
@@ -204,9 +205,10 @@ class _VidstackPlayerOverlayState extends State<VidstackPlayerOverlay>
   }
 
   void _toggleSettingsPopover([VidstackSettingsSubmenu menu = VidstackSettingsSubmenu.root]) {
-    if (_showSettingsPopover && _popoverSubmenu == menu) {
+    if (_showSettingsPopover && !_isClosingPopover && _popoverSubmenu == menu) {
       _closeSettingsPopover();
     } else {
+      _isClosingPopover = false;
       widget.controller.setModalOpen(true);
       setState(() {
         _popoverSubmenu = menu;
@@ -217,12 +219,14 @@ class _VidstackPlayerOverlayState extends State<VidstackPlayerOverlay>
   }
 
   void _closeSettingsPopover() {
-    if (_showSettingsPopover) {
+    if (_showSettingsPopover && !_isClosingPopover) {
+      _isClosingPopover = true;
       widget.controller.setModalOpen(false);
       _popoverAnimController.reverse().then((_) {
         if (mounted) {
           setState(() {
             _showSettingsPopover = false;
+            _isClosingPopover = false;
             _popoverSubmenu = VidstackSettingsSubmenu.root;
           });
         }
@@ -263,6 +267,7 @@ class _VidstackPlayerOverlayState extends State<VidstackPlayerOverlay>
       case VidstackSettingsSubmenu.root:
       case VidstackSettingsSubmenu.speed:
       case VidstackSettingsSubmenu.quality:
+      case VidstackSettingsSubmenu.servers:
         return safeRight + 12.0;
     }
   }
@@ -276,6 +281,7 @@ class _VidstackPlayerOverlayState extends State<VidstackPlayerOverlay>
       case VidstackSettingsSubmenu.root:
       case VidstackSettingsSubmenu.speed:
       case VidstackSettingsSubmenu.quality:
+      case VidstackSettingsSubmenu.servers:
         return const Alignment(0.40, 1.0);
     }
   }
@@ -305,9 +311,9 @@ class _VidstackPlayerOverlayState extends State<VidstackPlayerOverlay>
         final visible = widget.controller.controlsVisible;
 
         // Auto close popover if controls were hidden
-        if (!visible && _showSettingsPopover) {
+        if (!visible && _showSettingsPopover && !_isClosingPopover) {
           WidgetsBinding.instance.addPostFrameCallback((_) {
-            if (mounted && _showSettingsPopover) {
+            if (mounted && _showSettingsPopover && !_isClosingPopover) {
               _closeSettingsPopover();
             }
           });
@@ -686,9 +692,10 @@ class _VidstackPlayerOverlayState extends State<VidstackPlayerOverlay>
           tooltip: isCompleted ? 'Replay' : (widget.controller.isPlaying ? 'Pause' : 'Play'),
           onTap: () {
             widget.controller.markControlInteraction();
-            HapticFeedback.lightImpact(); // minor vibration on play pause
+            HapticFeedback.lightImpact();
             if (isCompleted) {
               widget.controller.seekTo(Duration.zero);
+              widget.controller.play();
             } else {
               widget.controller.togglePlayPause();
             }
@@ -826,216 +833,237 @@ class _VidstackPlayerOverlayState extends State<VidstackPlayerOverlay>
   // ─── BOTTOM CONTROLS DECK ───────────────────────────────────────────────
 
   Widget _buildBottomDeck(BuildContext context) {
-    final position = widget.controller.position;
-    final duration = widget.controller.duration;
-    final buffered = widget.controller.buffered;
-
-    final progress = duration.inMilliseconds > 0
-        ? position.inMilliseconds / duration.inMilliseconds
-        : 0.0;
-    final bufferProgress = duration.inMilliseconds > 0
-        ? buffered.inMilliseconds / duration.inMilliseconds
-        : 0.0;
-
-    final isSubtitlesOpen = _showSettingsPopover && _popoverSubmenu == VidstackSettingsSubmenu.subtitles;
-    final isAudioOpen = _showSettingsPopover && _popoverSubmenu == VidstackSettingsSubmenu.audio;
-    final isSettingsOpen = _showSettingsPopover && (
-      _popoverSubmenu == VidstackSettingsSubmenu.root ||
-      _popoverSubmenu == VidstackSettingsSubmenu.speed ||
-      _popoverSubmenu == VidstackSettingsSubmenu.quality
-    );
+    final isSubtitlesOpen = _showSettingsPopover &&
+        _popoverSubmenu == VidstackSettingsSubmenu.subtitles;
+    final isAudioOpen = _showSettingsPopover &&
+        _popoverSubmenu == VidstackSettingsSubmenu.audio;
+    final isSettingsOpen = _showSettingsPopover &&
+        (_popoverSubmenu == VidstackSettingsSubmenu.root ||
+            _popoverSubmenu == VidstackSettingsSubmenu.speed ||
+            _popoverSubmenu == VidstackSettingsSubmenu.quality ||
+            _popoverSubmenu == VidstackSettingsSubmenu.servers);
     final hasActiveSubtitles = widget.controller.isSubtitleActive;
 
     return SafeArea(
       child: Padding(
         padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            // 1. Vidstack Interactive Scrubber Slider
-            VidstackSlider(
-              progress: progress,
-              bufferProgress: bufferProgress,
-              position: position,
-              duration: duration,
-              onSeek: (pos) => widget.controller.seekTo(pos),
-            ),
+        child: ValueListenableBuilder<
+            ({Duration position, Duration duration, Duration buffered})>(
+          valueListenable: widget.controller.timelineNotifier,
+          builder: (context, timeline, _) {
+            final position = timeline.position;
+            final duration = timeline.duration;
+            final buffered = timeline.buffered;
 
-            const SizedBox(height: 2),
+            final progress = duration.inMilliseconds > 0
+                ? position.inMilliseconds / duration.inMilliseconds
+                : 0.0;
+            final bufferProgress = duration.inMilliseconds > 0
+                ? buffered.inMilliseconds / duration.inMilliseconds
+                : 0.0;
 
-            // 2. Vidstack Controls Row — Adaptive & Responsive to all mobile screen sizes
-            LayoutBuilder(
-              builder: (context, constraints) {
-                final isCompact = constraints.maxWidth < 540;
-                final isUltraCompact = constraints.maxWidth < 430;
-                final buttonSize = isCompact ? 32.0 : 36.0;
-                final iconSize = isCompact ? 17.0 : 20.0;
-                final btnSpacing = isCompact ? 2.0 : 4.0;
+            return Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                // 1. Vidstack Interactive Scrubber Slider
+                VidstackSlider(
+                  progress: progress,
+                  bufferProgress: bufferProgress,
+                  position: position,
+                  duration: duration,
+                  onSeek: (pos) => widget.controller.seekTo(pos),
+                  onSeekStart: () => widget.controller.setScrubbing(true),
+                  onSeekEnd: () => widget.controller.setScrubbing(false),
+                ),
 
-                return Row(
-                  children: [
-                    // ─── LEFT CLUSTER (Strictly bottom-left aligned) ─────────
-                    Row(
-                      mainAxisSize: MainAxisSize.min,
+                const SizedBox(height: 2),
+
+                // 2. Vidstack Controls Row — Adaptive & Responsive to all mobile screen sizes
+                LayoutBuilder(
+                  builder: (context, constraints) {
+                    final isCompact = constraints.maxWidth < 540;
+                    final isUltraCompact = constraints.maxWidth < 430;
+                    final buttonSize = isCompact ? 32.0 : 36.0;
+                    final iconSize = isCompact ? 17.0 : 20.0;
+                    final btnSpacing = isCompact ? 2.0 : 4.0;
+
+                    return Row(
                       children: [
-                        // Mini Play / Pause Toggle
-                        VidstackButton(
-                          size: buttonSize,
-                          tooltip: widget.controller.isPlaying ? 'Pause (k)' : 'Play (k)',
-                          onTap: () {
-                            HapticFeedback.lightImpact(); // minor vibration on play pause
-                            widget.controller.togglePlayPause();
-                          },
-                          child: widget.controller.isPlaying
-                              ? VidstackIcon.pause(size: iconSize)
-                              : VidstackIcon.play(size: iconSize),
+                        // ─── LEFT CLUSTER (Strictly bottom-left aligned) ─────────
+                        Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            // Mini Play / Pause Toggle
+                            VidstackButton(
+                              size: buttonSize,
+                              tooltip: widget.controller.isPlaying
+                                  ? 'Pause (k)'
+                                  : 'Play (k)',
+                              onTap: () {
+                                HapticFeedback.lightImpact();
+                                widget.controller.togglePlayPause();
+                              },
+                              child: widget.controller.isPlaying
+                                  ? VidstackIcon.pause(size: iconSize)
+                                  : VidstackIcon.play(size: iconSize),
+                            ),
+
+                            SizedBox(width: btnSpacing),
+
+                            // Vidstack Volume Button + Expandable Mini Slider
+                            VidstackVolumeControl(
+                              controller: widget.controller,
+                            ),
+
+                            SizedBox(width: isCompact ? 4.0 : 8.0),
+
+                            // Time Display with countdown toggle
+                            GestureDetector(
+                              behavior: HitTestBehavior.opaque,
+                              onTap: () {
+                                widget.controller.markControlInteraction();
+                                setState(
+                                    () => _showCountdownTime = !_showCountdownTime);
+                              },
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Text(
+                                    _formatDuration(position),
+                                    style: GoogleFonts.inter(
+                                      color: Colors.white,
+                                      fontSize: isUltraCompact ? 10 : 12,
+                                      fontWeight: FontWeight.w700,
+                                      letterSpacing: -0.2,
+                                    ),
+                                  ),
+                                  if (!isUltraCompact)
+                                    Text(
+                                      _showCountdownTime
+                                          ? ' / -${_formatDuration(duration - position > Duration.zero ? duration - position : Duration.zero)}'
+                                          : ' / ${_formatDuration(duration)}',
+                                      style: GoogleFonts.inter(
+                                        color: VidstackTheme.textMuted,
+                                        fontSize: isCompact ? 10 : 12,
+                                        fontWeight: FontWeight.w500,
+                                        letterSpacing: -0.2,
+                                      ),
+                                    ),
+                                ],
+                              ),
+                            ),
+                          ],
                         ),
 
-                        SizedBox(width: btnSpacing),
+                        // Spacer expands to push the right cluster firmly to the far bottom-right
+                        const Spacer(),
 
-                        // Vidstack Volume Button + Expandable Mini Slider
-                        const VidstackVolumeControl(),
-
-                        SizedBox(width: isCompact ? 4.0 : 8.0),
-
-                        // Time Display with countdown toggle
-                        GestureDetector(
-                          behavior: HitTestBehavior.opaque,
-                          onTap: () {
-                            setState(() => _showCountdownTime = !_showCountdownTime);
-                          },
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Text(
-                                _formatDuration(position),
-                                style: GoogleFonts.inter(
-                                  color: Colors.white,
-                                  fontSize: isUltraCompact ? 10 : 12,
-                                  fontWeight: FontWeight.w700,
-                                  letterSpacing: -0.2,
+                        // ─── RIGHT CLUSTER (Strictly bottom-right pinned) ────────
+                        Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            VidstackButton(
+                              size: buttonSize,
+                              tooltip: hasActiveSubtitles
+                                  ? 'Subtitles (Enabled)'
+                                  : 'Subtitles (c)',
+                              isActive: isSubtitlesOpen || hasActiveSubtitles,
+                              onTap: () {
+                                if (widget.onSubtitleTap != null) {
+                                  widget.onSubtitleTap!();
+                                } else {
+                                  _toggleSettingsPopover(
+                                      VidstackSettingsSubmenu.subtitles);
+                                }
+                              },
+                              child: AnimatedScale(
+                                scale: isSubtitlesOpen ? 1.15 : 1.0,
+                                duration: const Duration(milliseconds: 240),
+                                curve: Curves.easeOutBack,
+                                child: VidstackIcon.captions(
+                                  size: iconSize,
+                                  color: (isSubtitlesOpen || hasActiveSubtitles)
+                                      ? VidstackTheme.brand
+                                      : Colors.white,
+                                  isActive: hasActiveSubtitles,
                                 ),
                               ),
-                              if (!isUltraCompact)
-                                Text(
-                                  _showCountdownTime
-                                      ? ' / -${_formatDuration(duration - position > Duration.zero ? duration - position : Duration.zero)}'
-                                      : ' / ${_formatDuration(duration)}',
-                                  style: GoogleFonts.inter(
-                                    color: VidstackTheme.textMuted,
-                                    fontSize: isCompact ? 10 : 12,
-                                    fontWeight: FontWeight.w500,
-                                    letterSpacing: -0.2,
+                            ),
+
+                            SizedBox(width: btnSpacing),
+
+                            VidstackButton(
+                              size: buttonSize,
+                              tooltip: 'Audio Track',
+                              isActive: isAudioOpen,
+                              onTap: () => _toggleSettingsPopover(
+                                  VidstackSettingsSubmenu.audio),
+                              child: AnimatedScale(
+                                scale: isAudioOpen ? 1.15 : 1.0,
+                                duration: const Duration(milliseconds: 240),
+                                curve: Curves.easeOutBack,
+                                child: VidstackIcon.audio(
+                                  size: iconSize,
+                                  color: isAudioOpen
+                                      ? VidstackTheme.brand
+                                      : Colors.white,
+                                ),
+                              ),
+                            ),
+
+                            SizedBox(width: btnSpacing),
+
+                            VidstackButton(
+                              size: buttonSize,
+                              tooltip: 'Settings',
+                              isActive: isSettingsOpen,
+                              onTap: () => _toggleSettingsPopover(
+                                  VidstackSettingsSubmenu.root),
+                              child: AnimatedRotation(
+                                turns: isSettingsOpen ? 0.25 : 0.0,
+                                duration: const Duration(milliseconds: 320),
+                                curve: Curves.easeOutCubic,
+                                child: AnimatedScale(
+                                  scale: isSettingsOpen ? 1.12 : 1.0,
+                                  duration: const Duration(milliseconds: 240),
+                                  curve: Curves.easeOutBack,
+                                  child: VidstackIcon.settings(
+                                    size: iconSize,
+                                    color: isSettingsOpen
+                                        ? VidstackTheme.brand
+                                        : Colors.white,
                                   ),
                                 ),
-                            ],
-                          ),
-                        ),
-                      ],
-                    ),
-
-                    // Spacer expands to push the right cluster firmly to the far bottom-right
-                    const Spacer(),
-
-                    // ─── RIGHT CLUSTER (Strictly bottom-right pinned) ────────
-                    Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        // Subtitles CC Button (opens popover directly to subtitles submenu)
-                        VidstackButton(
-                          size: buttonSize,
-                          tooltip: hasActiveSubtitles ? 'Subtitles (Enabled)' : 'Subtitles (c)',
-                          isActive: isSubtitlesOpen || hasActiveSubtitles,
-                          onTap: () {
-                            if (widget.onSubtitleTap != null) {
-                              widget.onSubtitleTap!();
-                            } else {
-                              _toggleSettingsPopover(VidstackSettingsSubmenu.subtitles);
-                            }
-                          },
-                          child: AnimatedScale(
-                            scale: isSubtitlesOpen ? 1.15 : 1.0,
-                            duration: const Duration(milliseconds: 240),
-                            curve: Curves.easeOutBack,
-                            child: VidstackIcon.captions(
-                              size: iconSize,
-                              color: (isSubtitlesOpen || hasActiveSubtitles)
-                                  ? VidstackTheme.brand
-                                  : Colors.white,
-                              isActive: hasActiveSubtitles,
-                            ),
-                          ),
-                        ),
-
-                        SizedBox(width: btnSpacing),
-
-                        // Audio Tracks Button (opens sleek popover directly to audio tab)
-                        VidstackButton(
-                          size: buttonSize,
-                          tooltip: 'Audio Track',
-                          isActive: isAudioOpen,
-                          onTap: () => _toggleSettingsPopover(VidstackSettingsSubmenu.audio),
-                          child: AnimatedScale(
-                            scale: isAudioOpen ? 1.15 : 1.0,
-                            duration: const Duration(milliseconds: 240),
-                            curve: Curves.easeOutBack,
-                            child: VidstackIcon.audio(
-                              size: iconSize,
-                              color: isAudioOpen ? VidstackTheme.brand : Colors.white,
-                            ),
-                          ),
-                        ),
-
-                        SizedBox(width: btnSpacing),
-
-                        // Settings Gear Button (Opens Vidstack Popover)
-                        VidstackButton(
-                          size: buttonSize,
-                          tooltip: 'Settings',
-                          isActive: isSettingsOpen,
-                          onTap: () => _toggleSettingsPopover(VidstackSettingsSubmenu.root),
-                          child: AnimatedRotation(
-                            turns: isSettingsOpen ? 0.25 : 0.0,
-                            duration: const Duration(milliseconds: 320),
-                            curve: Curves.easeOutCubic,
-                            child: AnimatedScale(
-                              scale: isSettingsOpen ? 1.12 : 1.0,
-                              duration: const Duration(milliseconds: 240),
-                              curve: Curves.easeOutBack,
-                              child: VidstackIcon.settings(
-                                size: iconSize,
-                                color: isSettingsOpen ? VidstackTheme.brand : Colors.white,
                               ),
                             ),
-                          ),
-                        ),
 
-                        SizedBox(width: btnSpacing),
+                            SizedBox(width: btnSpacing),
 
-                        // Picture-in-Picture Button
-                        VidstackButton(
-                          size: buttonSize,
-                          tooltip: 'Picture in Picture (p)',
-                          onTap: widget.onPipTap,
-                          child: VidstackIcon.pip(size: iconSize),
-                        ),
+                            VidstackButton(
+                              size: buttonSize,
+                              tooltip: 'Picture in Picture (p)',
+                              onTap: widget.onPipTap,
+                              child: VidstackIcon.pip(size: iconSize),
+                            ),
 
-                        SizedBox(width: btnSpacing),
+                            SizedBox(width: btnSpacing),
 
-                        // Aspect Ratio / Fullscreen Button
-                        VidstackButton(
-                          size: buttonSize,
-                          tooltip: 'Resize Mode: ${widget.controller.resizeModeLabel}',
-                          onTap: widget.controller.cycleResizeMode,
-                          child: VidstackIcon.aspect(size: iconSize),
+                            VidstackButton(
+                              size: buttonSize,
+                              tooltip:
+                                  'Resize Mode: ${widget.controller.resizeModeLabel}',
+                              onTap: widget.controller.cycleResizeMode,
+                              child: VidstackIcon.aspect(size: iconSize),
+                            ),
+                          ],
                         ),
                       ],
-                    ),
-                  ],
-                );
-              },
-            ),
-          ],
+                    );
+                  },
+                ),
+              ],
+            );
+          },
         ),
       ),
     );

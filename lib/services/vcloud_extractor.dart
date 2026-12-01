@@ -7,8 +7,6 @@ import 'package:http/http.dart' as http;
 import '../data/services/database_sync_service.dart';
 import '../domain/models/manifest_item.dart';
 import 'extraction/extraction_utils.dart' as eu;
-import 'package:path_provider/path_provider.dart';
-import 'package:flutter/services.dart' show rootBundle;
 
 class VcloudExtractorService {
   static final VcloudExtractorService _instance = VcloudExtractorService._internal();
@@ -17,9 +15,7 @@ class VcloudExtractorService {
 
   static const String _githubApiUrl =
       'https://api.github.com/repos/aadil12347/DanieWatch_Apk_Database/contents/streaming_links';
-  static const String _rawBaseUrl =
-      'https://raw.githubusercontent.com/aadil12347/DanieWatch_Apk_Database/main/streaming_links';
-  
+
   static const String _cacheKey = 'vcloud_files_cache';
   static const String _cacheTimeKey = 'vcloud_files_cache_time';
   static const Duration _cacheDuration = Duration(hours: 24);
@@ -66,25 +62,41 @@ class VcloudExtractorService {
       final List<dynamic> list = jsonDecode(cacheStr);
       _fileMap.clear();
       final idRegExp = RegExp(r'_(?:movie|series|custom_series)_(\d+)');
+      final seasonRegExp = RegExp(r'(?:Season\s*0*(\d+)|\bS0*(\d+)\b)', caseSensitive: false);
       final imdbRegExp = RegExp(r'(tt\d+)');
       for (var file in list) {
         if (file is Map) {
           final name = file['name']?.toString() ?? '';
           final downloadUrl = file['download_url']?.toString() ?? '';
           if (name.isNotEmpty && downloadUrl.isNotEmpty) {
-            // Index by TMDB ID
+            final seasonMatch = seasonRegExp.firstMatch(name);
+            final parsedSeason = seasonMatch != null
+                ? int.tryParse(seasonMatch.group(1) ?? seasonMatch.group(2) ?? '')
+                : null;
+
+            // Index by TMDB ID (+ season when present so multi-season shows don't overwrite)
             final matchTmdb = idRegExp.firstMatch(name);
             if (matchTmdb != null) {
               final id = int.tryParse(matchTmdb.group(1)!);
               if (id != null) {
-                _fileMap['tmdb_$id'] = downloadUrl;
+                if (parsedSeason != null) {
+                  _fileMap['tmdb_${id}_s$parsedSeason'] = downloadUrl;
+                  _fileMap.putIfAbsent('tmdb_$id', () => downloadUrl);
+                } else {
+                  _fileMap['tmdb_$id'] = downloadUrl;
+                }
               }
             }
-            // Index by IMDB ID
+            // Index by IMDB ID (+ season when present)
             final matchImdb = imdbRegExp.firstMatch(name);
             if (matchImdb != null) {
               final imdbId = matchImdb.group(1)!;
-              _fileMap['imdb_$imdbId'] = downloadUrl;
+              if (parsedSeason != null) {
+                _fileMap['imdb_${imdbId}_s$parsedSeason'] = downloadUrl;
+                _fileMap.putIfAbsent('imdb_$imdbId', () => downloadUrl);
+              } else {
+                _fileMap['imdb_$imdbId'] = downloadUrl;
+              }
             }
           }
         }
@@ -126,26 +138,44 @@ class VcloudExtractorService {
   }) async {
     await init();
 
-    // Look up the content in the local manifest index to find the releaseYear and imdbId
+    // Look up the content in the in-memory cached manifest index (O(1))
     ManifestItem? dbItem;
     try {
-      final items = await DatabaseSyncService.instance.loadLocalIndex();
-      for (final item in items) {
-        if (item.id == tmdbId) {
-          dbItem = item;
-          break;
-        }
-      }
+      dbItem = await DatabaseSyncService.instance.getItemById(tmdbId);
     } catch (e) {
       debugPrint('[VcloudExtractor] Error loading local index: $e');
     }
 
-    // 1. Direct Cache Lookup (Extremely robust & quick)
+    // 1. Direct Cache Lookup (Season-aware first, then generic ID fallback)
+    if (season != null) {
+      final tmdbSeasonKey = 'tmdb_${tmdbId}_s$season';
+      if (_fileMap.containsKey(tmdbSeasonKey)) {
+        final cachedUrl = _fileMap[tmdbSeasonKey]!;
+        debugPrint('[VcloudExtractor] Resolved URL from cache map via TMDB ID + Season $season: $cachedUrl');
+        return cachedUrl;
+      }
+      if (dbItem?.imdbId != null) {
+        final imdbSeasonKey = 'imdb_${dbItem!.imdbId}_s$season';
+        if (_fileMap.containsKey(imdbSeasonKey)) {
+          final cachedUrl = _fileMap[imdbSeasonKey]!;
+          debugPrint('[VcloudExtractor] Resolved URL from cache map via IMDB ID + Season $season: $cachedUrl');
+          return cachedUrl;
+        }
+      }
+    }
+
     final tmdbKey = 'tmdb_$tmdbId';
     if (_fileMap.containsKey(tmdbKey)) {
       final cachedUrl = _fileMap[tmdbKey]!;
-      debugPrint('[VcloudExtractor] Resolved URL from cache map via TMDB ID: $cachedUrl');
-      return cachedUrl;
+      // Only return seasonless match if not requesting a different explicit season
+      // than one embedded in the cached filename.
+      final wrongSeasonInUrl = season != null &&
+          RegExp(r'Season(?:%20|\s+)0*(\d+)', caseSensitive: false).firstMatch(cachedUrl) != null &&
+          !RegExp('Season(?:%20|\\s+)0*$season\\b', caseSensitive: false).hasMatch(cachedUrl);
+      if (!wrongSeasonInUrl) {
+        debugPrint('[VcloudExtractor] Resolved URL from cache map via TMDB ID: $cachedUrl');
+        return cachedUrl;
+      }
     }
 
     if (dbItem?.imdbId != null) {
@@ -201,45 +231,49 @@ class VcloudExtractorService {
     final List<String> guessedNames = [];
     if (mediaType == 'movie') {
       if (releaseYear != null) {
-        guessedNames.add('${sanitizedTitle} (${releaseYear})_movie_$tmdbId.json');
+        guessedNames.add('$sanitizedTitle ($releaseYear)_movie_$tmdbId.json');
       }
       guessedNames.add('${sanitizedTitle}_movie_$tmdbId.json');
     } else {
       final sNum = season ?? 1;
       if (releaseYear != null) {
         // Try both season patterns to match different index file layouts
-        guessedNames.add('${sanitizedTitle} (${releaseYear}) (Season $sNum)_series_$tmdbId.json');
-        guessedNames.add('${sanitizedTitle} (Season $sNum) (${releaseYear})_series_$tmdbId.json');
+        guessedNames.add('$sanitizedTitle ($releaseYear) (Season $sNum)_series_$tmdbId.json');
+        guessedNames.add('$sanitizedTitle (Season $sNum) ($releaseYear)_series_$tmdbId.json');
       }
-      guessedNames.add('${sanitizedTitle} (Season $sNum)_series_$tmdbId.json');
+      guessedNames.add('$sanitizedTitle (Season $sNum)_series_$tmdbId.json');
       guessedNames.add('${sanitizedTitle}_series_$tmdbId.json');
     }
 
     // Determine subfolder dynamically
     final determinedFolder = await _determineSubFolder(tmdbId);
-    final List<String> repoFolders = [
+    final List<String> repoFolders = {
       determinedFolder,
       'streaming_links_sites/Vegamovies',
       'streaming_links_sites/Rogmovies',
       'streaming_links',
-    ].toSet().toList(); // Unique check paths
+    }.toList(); // Unique check paths
 
     for (final folder in repoFolders) {
       for (final name in guessedNames) {
         final encodedName = Uri.encodeComponent(name);
         final guessedUrl = 'https://raw.githubusercontent.com/aadil12347/DanieWatch_Apk_Database/main/$folder/$encodedName';
         debugPrint('[VcloudExtractor] Checking guessed URL fallback: $guessedUrl');
+        final client = HttpClient()..connectionTimeout = const Duration(seconds: 3);
         try {
-          final client = HttpClient()..connectionTimeout = const Duration(seconds: 3);
-          final req = await client.headUrl(Uri.parse(guessedUrl));
-          final resp = await req.close();
-          client.close();
+          final req = await client
+              .headUrl(Uri.parse(guessedUrl))
+              .timeout(const Duration(seconds: 4));
+          final resp = await req.close().timeout(const Duration(seconds: 4));
+          await resp.drain<void>();
           if (resp.statusCode == 200) {
             debugPrint('[VcloudExtractor] Guessed URL fallback exists: $guessedUrl');
             return guessedUrl;
           }
         } catch (_) {
           // Ignored
+        } finally {
+          client.close(force: true);
         }
       }
     }
@@ -322,9 +356,7 @@ class VcloudExtractorService {
           final sKey = season.toString().padLeft(2, '0');
           debugPrint('[VcloudExtractor] Looking for season key: $sKey or ${season.toString()}');
           var seasonData = seasons[sKey] as Map<String, dynamic>?;
-          if (seasonData == null) {
-            seasonData = seasons[season.toString()] as Map<String, dynamic>?;
-          }
+          seasonData ??= seasons[season.toString()] as Map<String, dynamic>?;
           debugPrint('[VcloudExtractor] seasonData is null? ${seasonData == null}');
           if (seasonData != null) {
             final epNum = episode ?? 1;
@@ -453,12 +485,10 @@ class VcloudExtractorService {
     const List<String> adKeywords = [
       'bit.ly', 'tinyurl', 'cutt.ly', 'linkvertise', 'adf.ly', 'shorturl',
       'doubleclick', 'popads', 'onclickads', 'exoclick', 'adsterra', 'adlink',
-      'winexch', 'lotus', 'bet', 'casino', '1xbet', 'mostbet', 'parimatch',
+      'winexch', 'lotus365', 'casino', '1xbet', 'mostbet', 'parimatch',
       'melbet', 'dafanews', 'sportybet', 'betway', 'bet365', 'adsystem',
       'adservices', 'googlesyndication', 'googleadservices'
     ];
-
-    final minutes = DateTime.now().minute;
 
     for (var match in matches) {
       final attributes = match.group(1)!;
@@ -854,7 +884,7 @@ class VcloudExtractorService {
     const List<String> adKeywords = [
       'bit.ly', 'tinyurl', 'cutt.ly', 'linkvertise', 'adf.ly', 'shorturl',
       'doubleclick', 'popads', 'onclickads', 'exoclick', 'adsterra', 'adlink',
-      'winexch', 'lotus', 'bet', 'casino', '1xbet', 'mostbet', 'parimatch',
+      'winexch', 'lotus365', 'casino', '1xbet', 'mostbet', 'parimatch',
       'melbet', 'dafanews', 'sportybet', 'betway', 'bet365', 'adsystem',
       'adservices', 'googlesyndication', 'googleadservices'
     ];
@@ -871,16 +901,17 @@ class VcloudExtractorService {
       ..badCertificateCallback = (cert, host, port) => true;
 
     try {
-      final req = await client.getUrl(Uri.parse(url));
+      final req = await client
+          .getUrl(Uri.parse(url))
+          .timeout(const Duration(seconds: 5));
       req.headers.set('User-Agent', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36');
       req.headers.set('Range', 'bytes=0-1024');
-      final resp = await req.close();
+      final resp = await req.close().timeout(const Duration(seconds: 5));
       
       // Abort downloading the rest of the stream immediately
       try {
         await resp.listen((_) {}).cancel();
       } catch (_) {}
-      client.close();
 
       if (resp.statusCode >= 400 && resp.statusCode != 206) {
         debugPrint('[VcloudExtractor] Direct link returned failure status: ${resp.statusCode}');
@@ -912,8 +943,9 @@ class VcloudExtractorService {
       return isPlayable;
     } catch (e) {
       debugPrint('[VcloudExtractor] Verification exception for $url: $e');
-      client.close();
       return false;
+    } finally {
+      client.close(force: true);
     }
   }
 
@@ -1022,48 +1054,14 @@ class VcloudExtractorService {
     }
   }
 
-  /// Check both local caches and asset files to determine if the TMDB ID belongs to Rogmovies or Vegamovies index.
+  /// Determine if the TMDB ID belongs to Rogmovies or Vegamovies index via O(1) in-memory cache.
   Future<String> _determineSubFolder(int tmdbId) async {
     try {
-      final dir = await getApplicationDocumentsDirectory();
-      
-      // 1. Check cached Rogmovies index
-      final rogFile = File('${dir.path}/rog_index.json');
-      if (await rogFile.exists()) {
-        final content = await rogFile.readAsString();
-        if (content.contains('[$tmdbId,') || content.contains(' $tmdbId,')) {
-          return 'streaming_links_sites/Rogmovies';
-        }
-      }
-      
-      // 2. Check cached Vegamovies index
-      final vegaFile = File('${dir.path}/vega_index.json');
-      if (await vegaFile.exists()) {
-        final content = await vegaFile.readAsString();
-        if (content.contains('[$tmdbId,') || content.contains(' $tmdbId,')) {
-          return 'streaming_links_sites/Vegamovies';
-        }
-      }
+      return await DatabaseSyncService.instance.getSubFolderForId(tmdbId);
     } catch (e) {
-      debugPrint('[VcloudExtractor] Error determining folder from local files: $e');
+      debugPrint('[VcloudExtractor] Error determining folder: $e');
+      return 'streaming_links_sites/Vegamovies';
     }
-
-    try {
-      // 3. Fallback to asset files
-      final rogAsset = await rootBundle.loadString('assets/rog_index.json');
-      if (rogAsset.contains('[$tmdbId,') || rogAsset.contains(' $tmdbId,')) {
-        return 'streaming_links_sites/Rogmovies';
-      }
-      
-      final vegaAsset = await rootBundle.loadString('assets/vega_index.json');
-      if (vegaAsset.contains('[$tmdbId,') || vegaAsset.contains(' $tmdbId,')) {
-        return 'streaming_links_sites/Vegamovies';
-      }
-    } catch (e) {
-      debugPrint('[VcloudExtractor] Error determining folder from assets: $e');
-    }
-
-    return 'streaming_links_sites/Vegamovies'; // Default fallback
   }
 }
 

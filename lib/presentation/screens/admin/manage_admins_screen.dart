@@ -47,8 +47,11 @@ class _ManageAdminsScreenState extends ConsumerState<ManageAdminsScreen> {
       if (mounted) {
         CustomToast.show(context, 'Error: $e', type: ToastType.error);
       }
+    } finally {
+      if (mounted) {
+        setState(() => _isAdding = false);
+      }
     }
-    setState(() => _isAdding = false);
   }
 
   Future<void> _removeAdmin(String adminId, String email) async {

@@ -9,11 +9,14 @@ build/
 
 # Android
 **/android/.gradle/
+**/android/.kotlin/
 **/android/captures/
 **/android/gradlew
 **/android/gradlew.bat
 **/android/local.properties
 **/android/**/GeneratedPluginRegistrant.java
+*.apk
+*.aab
 
 # iOS
 **/ios/.symlinks/
@@ -27,31 +30,34 @@ build/
 *.ipr
 *.iws
 
-# Misc
+# Crash logs & captures
 .DS_Store
 *.log
+hs_err_pid*
+replay_pid*
+*.har
 *.pyc
-pubspec.lock
 nul
 deps.txt
 deps_list.txt
+
+# Node / Web / Scratch
+node_modules/
+scratch/
+temp_puppet/
 
 # Agents & Antigravity
 .agents/
 .agent/
 .claude/
 .continue/
+.gemini/
+.kilo/
 skills-lock.json
-
-# Temporary/Local Docs
-AUDIO_CAPTURE_EXPLANATION.md
-ONLINE_PLAY_DOWNLOAD_DOCUMENTATION.md
-TODO.md
-analysis.md
-video_player_ui_design.md
-carousel_v.txt
-carousel_v.dart
 
 # Environment secrets - NEVER commit
 .dart_define.env
 *.dart_define.env
+android/key.properties
+*.jks
+*.keystore

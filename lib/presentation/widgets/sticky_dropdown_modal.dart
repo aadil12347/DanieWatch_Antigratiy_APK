@@ -1,3 +1,4 @@
+import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../../core/theme/app_theme.dart';
@@ -103,6 +104,7 @@ class _DropdownRoute<T> extends PopupRoute<T> {
   final T value;
   final String Function(T) itemLabelBuilder;
   final double maxHeight;
+  late final ScrollController _scrollController;
 
   _DropdownRoute({
     required this.buttonRect,
@@ -110,7 +112,18 @@ class _DropdownRoute<T> extends PopupRoute<T> {
     required this.value,
     required this.itemLabelBuilder,
     required this.maxHeight,
-  });
+  }) {
+    const itemHeight = 44.0;
+    final selIdx = items.indexOf(value);
+    final initOffset = selIdx > 0 ? (selIdx - 1) * itemHeight : 0.0;
+    _scrollController = ScrollController(initialScrollOffset: initOffset);
+  }
+
+  @override
+  void dispose() {
+    _scrollController.dispose();
+    super.dispose();
+  }
 
   @override
   Color? get barrierColor => null; // transparent barrier
@@ -154,24 +167,26 @@ class _DropdownRoute<T> extends PopupRoute<T> {
     const vPad = 6.0;
     final contentH = (items.length * itemHeight) + vPad * 2;
     // Cap maxHeight to 60% of screen height
-    final effectiveMaxHeight = maxHeight.clamp(0.0, screen.height * 0.6);
-    final dropH = contentH.clamp(itemHeight, effectiveMaxHeight);
+    final double effectiveMaxHeight = maxHeight
+        .clamp(itemHeight, math.max(itemHeight, screen.height * 0.6))
+        .toDouble();
+    final double dropH =
+        contentH.clamp(itemHeight, effectiveMaxHeight).toDouble();
 
     // Position below button, flip above if needed
     final spaceBelow = screen.height - buttonRect.bottom - 8;
     final showBelow = spaceBelow >= dropH;
     final rawTop =
         showBelow ? buttonRect.bottom + 4 : buttonRect.top - dropH - 4;
-    // Clamp to screen bounds (8px margin)
-    final top = rawTop.clamp(8.0, screen.height - dropH - 8.0);
+    // Clamp to screen bounds safely
+    final maxTop = math.max(8.0, screen.height - dropH - 8.0);
+    final double top = rawTop.clamp(8.0, maxTop).toDouble();
     final rawLeft = buttonRect.left;
-    final width = buttonRect.width;
-    final left = rawLeft.clamp(8.0, screen.width - width - 8.0);
-
-    // Auto-scroll to selected item
-    final selIdx = items.indexOf(value);
-    final initOffset =
-        selIdx > 0 ? ((selIdx - 1) * itemHeight).clamp(0.0, double.infinity) : 0.0;
+    final double width = buttonRect.width
+        .clamp(64.0, math.max(64.0, screen.width - 16.0))
+        .toDouble();
+    final maxLeft = math.max(8.0, screen.width - width - 8.0);
+    final double left = rawLeft.clamp(8.0, maxLeft).toDouble();
 
     final fadeAnim = CurvedAnimation(
       parent: animation,
@@ -223,9 +238,7 @@ class _DropdownRoute<T> extends PopupRoute<T> {
                       child: ClipRRect(
                         borderRadius: BorderRadius.circular(12),
                         child: ListView.builder(
-                          controller: ScrollController(
-                            initialScrollOffset: initOffset,
-                          ),
+                          controller: _scrollController,
                           padding:
                               const EdgeInsets.symmetric(vertical: vPad),
                           physics: const BouncingScrollPhysics(),
@@ -267,7 +280,7 @@ class _DropdownRoute<T> extends PopupRoute<T> {
                                       ),
                                     ),
                                     if (isSelected)
-                                      Icon(
+                                      const Icon(
                                         Icons.check_rounded,
                                         color: AppColors.primary,
                                         size: 16,

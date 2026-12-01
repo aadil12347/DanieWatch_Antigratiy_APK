@@ -13,20 +13,10 @@
 -keepnames class kotlinx.coroutines.internal.MainDispatcherFactory {}
 -keepnames class kotlinx.coroutines.CoroutineExceptionHandler {}
 
-# JSON serialization
--keepclassmembers class * {
-    @com.google.gson.annotations.SerializedName <fields>;
-}
-
-# Sqflite
--keep class com.tekartik.sqflite.** { *; }
-
-# General Flutter Plugin Classes
--keep class io.flutter.plugins.** { *; }
+# Plugins
 -keep class com.tekartik.sqflite.** { *; }
 -keep class com.dexterous.flutterlocalnotifications.** { *; }
 -keep class com.pichillilorenzo.flutter_inappwebview.** { *; }
--keep class vn.hunghd.flutterdownloader.** { *; }
 -keep class com.baseflow.permissionhandler.** { *; }
 -keep class dev.fluttercommunity.plus.connectivity.** { *; }
 
@@ -39,10 +29,9 @@
   public <init>(...);
 }
 
-# BetterPlayer Plus & AndroidX Media3 / ExoPlayer
+# BetterPlayer Plus & AndroidX Media3
 -keep class uz.shs.better_player_plus.** { *; }
 -keep class androidx.media3.** { *; }
--keep class com.google.android.exoplayer2.** { *; }
 -dontwarn androidx.media3.**
 -dontwarn uz.shs.better_player_plus.**
 

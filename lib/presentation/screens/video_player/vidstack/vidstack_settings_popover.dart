@@ -1,4 +1,3 @@
-import 'dart:ui';
 import 'package:flutter/material.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:better_player_plus/better_player_plus.dart';
@@ -10,6 +9,7 @@ enum VidstackSettingsSubmenu {
   root,
   speed,
   quality,
+  servers,
   audio,
   subtitles,
 }
@@ -105,6 +105,13 @@ class _VidstackSettingsPopoverState extends State<VidstackSettingsPopover>
         : 'Default';
   }
 
+  String _getServerLabel() {
+    if (widget.controller.selectedServer.isNotEmpty) {
+      return widget.controller.selectedServer;
+    }
+    return widget.controller.currentSource?.displayName ?? 'Auto';
+  }
+
   double _getCaretRightPadding() {
     switch (_currentMenu) {
       case VidstackSettingsSubmenu.subtitles:
@@ -114,6 +121,7 @@ class _VidstackSettingsPopoverState extends State<VidstackSettingsPopover>
       case VidstackSettingsSubmenu.root:
       case VidstackSettingsSubmenu.speed:
       case VidstackSettingsSubmenu.quality:
+      case VidstackSettingsSubmenu.servers:
         return 52.0;
     }
   }
@@ -135,41 +143,39 @@ class _VidstackSettingsPopoverState extends State<VidstackSettingsPopover>
           ),
           child: ClipRRect(
             borderRadius: BorderRadius.circular(16),
-            child: BackdropFilter(
-              filter: ImageFilter.blur(sigmaX: 20, sigmaY: 20),
-              child: Container(
-                width: popoverWidth,
-                decoration: BoxDecoration(
-                  color: const Color(0xF210121C), // Deep obsidian frosted glass
-                  borderRadius: BorderRadius.circular(16),
-                  border: Border.all(
-                    color: Colors.white.withValues(alpha: 0.12),
-                    width: 1.0,
+            child: Container(
+              width: popoverWidth,
+              decoration: BoxDecoration(
+                color: const Color(0xF710121C),
+                borderRadius: BorderRadius.circular(16),
+                border: Border.all(
+                  color: Colors.white.withValues(alpha: 0.14),
+                  width: 1.0,
+                ),
+                boxShadow: const [
+                  BoxShadow(
+                    color: Colors.black87,
+                    blurRadius: 36,
+                    spreadRadius: 2,
+                    offset: Offset(0, 10),
                   ),
-                  boxShadow: const [
-                    BoxShadow(
-                      color: Colors.black87,
-                      blurRadius: 36,
-                      spreadRadius: 2,
-                      offset: Offset(0, 10),
-                    ),
-                  ],
-                ),
-                child: AnimatedSwitcher(
-                  duration: const Duration(milliseconds: 200),
-                  switchInCurve: Curves.easeOutCubic,
-                  switchOutCurve: Curves.easeInCubic,
-                  transitionBuilder: (child, animation) {
-                    final inOffset = _isForward
-                        ? const Offset(0.12, 0.0)
-                        : const Offset(-0.12, 0.0);
-                    return SlideTransition(
-                      position: Tween<Offset>(begin: inOffset, end: Offset.zero).animate(animation),
-                      child: FadeTransition(opacity: animation, child: child),
-                    );
-                  },
-                  child: _buildSubmenuView(popoverMaxHeight),
-                ),
+                ],
+              ),
+              child: AnimatedSwitcher(
+                duration: const Duration(milliseconds: 200),
+                switchInCurve: Curves.easeOutCubic,
+                switchOutCurve: Curves.easeInCubic,
+                transitionBuilder: (child, animation) {
+                  final inOffset = _isForward
+                      ? const Offset(0.12, 0.0)
+                      : const Offset(-0.12, 0.0);
+                  return SlideTransition(
+                    position: Tween<Offset>(begin: inOffset, end: Offset.zero)
+                        .animate(animation),
+                    child: FadeTransition(opacity: animation, child: child),
+                  );
+                },
+                child: _buildSubmenuView(popoverMaxHeight),
               ),
             ),
           ),
@@ -180,7 +186,7 @@ class _VidstackSettingsPopoverState extends State<VidstackSettingsPopover>
           child: const CustomPaint(
             size: Size(14, 7),
             painter: _CaretPainter(
-              color: Color(0xF210121C),
+              color: Color(0xF710121C),
               borderColor: Color(0x28FFFFFF),
             ),
           ),
@@ -197,6 +203,8 @@ class _VidstackSettingsPopoverState extends State<VidstackSettingsPopover>
         return _buildSpeedMenu(maxHeight);
       case VidstackSettingsSubmenu.quality:
         return _buildQualityMenu(maxHeight);
+      case VidstackSettingsSubmenu.servers:
+        return _buildServersMenu(maxHeight);
       case VidstackSettingsSubmenu.audio:
         return _buildAudioMenu(maxHeight);
       case VidstackSettingsSubmenu.subtitles:
@@ -265,7 +273,17 @@ class _VidstackSettingsPopoverState extends State<VidstackSettingsPopover>
             onTap: () => _navigateTo(VidstackSettingsSubmenu.quality),
           ),
 
-          // 3. Audio Track
+          // 3. Server / Source (when multiple mirrors/sources exist)
+          if (widget.controller.currentServers.length > 1 ||
+              widget.controller.sources.length > 1)
+            _buildRootRow(
+              icon: const Icon(Icons.dns_rounded, size: 17, color: Colors.white),
+              title: 'Server',
+              value: _getServerLabel(),
+              onTap: () => _navigateTo(VidstackSettingsSubmenu.servers),
+            ),
+
+          // 4. Audio Track
           _buildRootRow(
             icon: VidstackIcon.audio(size: 17),
             title: 'Audio',
@@ -476,8 +494,10 @@ class _VidstackSettingsPopoverState extends State<VidstackSettingsPopover>
                 if (sortedResKeys.isNotEmpty) ...[
                   ...sortedResKeys.map((resKey) {
                     final lowerKey = resKey.toLowerCase();
-                    final isCur = selectedRes.contains(lowerKey) ||
-                        lowerKey.contains(selectedRes);
+                    final isCur = selectedRes.isNotEmpty &&
+                        (selectedRes == lowerKey ||
+                            selectedRes.contains(lowerKey) ||
+                            lowerKey.contains(selectedRes));
 
                     String subtitle;
                     if (lowerKey.contains('2160') || lowerKey.contains('4k')) {
@@ -510,6 +530,63 @@ class _VidstackSettingsPopoverState extends State<VidstackSettingsPopover>
                     onTap: _navigateBack,
                   ),
                 ],
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(height: 4),
+      ],
+    );
+  }
+
+  // ─── SERVERS SUBMENU ───────────────────────────────────────────────────
+
+  Widget _buildServersMenu(double maxHeight) {
+    final servers = widget.controller.currentServers;
+    final sources = widget.controller.sources;
+    final selectedServer = widget.controller.selectedServer;
+    final currentSource = widget.controller.currentSource;
+
+    return Column(
+      key: const ValueKey('servers'),
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _buildSubmenuHeader('Server / Source'),
+        const Divider(color: VidstackTheme.borderSubtle, height: 1),
+        ConstrainedBox(
+          constraints: BoxConstraints(maxHeight: maxHeight - 48),
+          child: SingleChildScrollView(
+            physics: const BouncingScrollPhysics(),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                if (servers.length > 1)
+                  ...servers.entries.map((e) {
+                    final isSel = e.key == selectedServer;
+                    return _buildOptionRow(
+                      title: e.key,
+                      isSelected: isSel,
+                      onTap: () {
+                        widget.controller.switchServer(e.key, e.value);
+                        widget.onClose();
+                      },
+                    );
+                  })
+                else
+                  ...sources.map((src) {
+                    final isSel = currentSource?.url == src.url;
+                    return _buildOptionRow(
+                      title: src.displayName,
+                      subtitle: src.sourceName,
+                      isSelected: isSel,
+                      onTap: () {
+                        widget.controller.switchSource(src);
+                        widget.onClose();
+                      },
+                    );
+                  }),
               ],
             ),
           ),

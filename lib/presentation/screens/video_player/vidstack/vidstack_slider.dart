@@ -1,5 +1,5 @@
+import 'dart:math' as math;
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'vidstack_theme.dart';
 
@@ -87,6 +87,14 @@ class _VidstackSliderState extends State<VidstackSlider>
     widget.onSeekEnd?.call();
   }
 
+  void _onDragCancel() {
+    _expandAnim.reverse();
+    if (_dragProgress != null) {
+      setState(() => _dragProgress = null);
+    }
+    widget.onSeekEnd?.call();
+  }
+
   void _onTapDown(TapDownDetails details, double totalWidth) {
     if (totalWidth <= 0) return;
     final p = (details.localPosition.dx / totalWidth).clamp(0.0, 1.0);
@@ -131,6 +139,7 @@ class _VidstackSliderState extends State<VidstackSlider>
           onHorizontalDragStart: (d) => _onDragStart(d, totalWidth),
           onHorizontalDragUpdate: (d) => _onDragUpdate(d, totalWidth),
           onHorizontalDragEnd: (d) => _onDragEnd(d, totalWidth),
+          onHorizontalDragCancel: _onDragCancel,
           onTapDown: (d) => _onTapDown(d, totalWidth),
           child: AnimatedBuilder(
             animation: _expandAnim,
@@ -184,7 +193,7 @@ class _VidstackSliderState extends State<VidstackSlider>
                     // 4. Elastic Scrubber Thumb
                     Positioned(
                       left: (totalWidth * effectiveProgress - (7 * ts))
-                          .clamp(0.0, totalWidth - (14 * ts)),
+                          .clamp(0.0, math.max(0.0, totalWidth - (14 * ts))),
                       child: Transform.scale(
                         scale: ts,
                         child: Container(
@@ -212,10 +221,10 @@ class _VidstackSliderState extends State<VidstackSlider>
                     ),
 
                     // 5. Vidstack Floating Timestamp Bubble Tooltip
-                    if (isDragging)
+                    if (isDragging && totalWidth >= 80)
                       Positioned(
                         left: (totalWidth * effectiveProgress - 32)
-                            .clamp(8.0, totalWidth - 72.0),
+                            .clamp(8.0, math.max(8.0, totalWidth - 72.0)),
                         top: -34,
                         child: _VidstackScrubTooltip(
                           timeText: _formatDuration(seekPosition),

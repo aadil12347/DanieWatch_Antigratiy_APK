@@ -1,6 +1,6 @@
-import 'dart:convert';
 import 'dart:io';
 
+import 'package:device_info_plus/device_info_plus.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
@@ -40,17 +40,22 @@ class AppUpdateService {
   /// Cached device ABI string (e.g., "arm64-v8a", "armeabi-v7a", "x86_64")
   String? _deviceAbi;
 
-  /// Detect the device's primary CPU ABI using Android system property.
+  /// Detect the device's primary CPU ABI via Android's supportedAbis API.
   /// Cached after first call for performance.
   Future<String> getDeviceAbi() async {
     if (_deviceAbi != null) return _deviceAbi!;
     try {
-      final result = await Process.run('getprop', ['ro.product.cpu.abi']);
-      final abi = result.stdout.toString().trim();
-      _deviceAbi = abi.isNotEmpty ? abi : 'arm64-v8a';
+      if (Platform.isAndroid) {
+        final info = await DeviceInfoPlugin().androidInfo;
+        final abis = info.supportedAbis;
+        if (abis.isNotEmpty && abis.first.trim().isNotEmpty) {
+          _deviceAbi = abis.first.trim();
+        }
+      }
     } catch (_) {
-      _deviceAbi = 'arm64-v8a'; // Safe fallback for most modern devices
+      // Fall through to default ABI below
     }
+    _deviceAbi ??= 'arm64-v8a';
     debugPrint('🔄 AppUpdate: Device ABI: $_deviceAbi');
     return _deviceAbi!;
   }
@@ -117,8 +122,12 @@ class AppUpdateService {
         current.split('.').map((e) => int.tryParse(e) ?? 0).toList();
 
     // Pad to at least 3 parts
-    while (remoteParts.length < 3) remoteParts.add(0);
-    while (currentParts.length < 3) currentParts.add(0);
+    while (remoteParts.length < 3) {
+      remoteParts.add(0);
+    }
+    while (currentParts.length < 3) {
+      currentParts.add(0);
+    }
 
     for (int i = 0; i < 3; i++) {
       if (remoteParts[i] > currentParts[i]) return true;

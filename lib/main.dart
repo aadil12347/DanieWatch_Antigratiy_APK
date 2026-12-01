@@ -1,9 +1,9 @@
 import 'dart:async';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
-import 'package:google_fonts/google_fonts.dart';
 import 'package:flutter_native_splash/flutter_native_splash.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -38,7 +38,9 @@ Future<void> main() async {
     // Validate environment variables (warns if missing without terminating)
     Env.validate();
 
-    // Override the default release-mode blank screen error behavior
+    // Override the default release-mode blank screen error behavior.
+    // Raw exception text is only shown in debug builds; release users get a
+    // friendly, overflow-safe message (no network fonts inside an error widget).
     ErrorWidget.builder = (FlutterErrorDetails details) {
       debugPrint('----------------------------------------');
       debugPrint('CRITICAL UI BUILD ERROR DETECTED');
@@ -49,24 +51,32 @@ Future<void> main() async {
       return Material(
         color: const Color(0xFF0F0F0F),
         child: Center(
-          child: Padding(
-            padding: const EdgeInsets.all(24.0),
-            child: Column(
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: [
-                const Icon(Icons.error_outline_rounded, color: Color(0xFFFF3B30), size: 48),
-                const SizedBox(height: 16),
-                Text(
-                  'UI Build Error',
-                  style: GoogleFonts.outfit(fontSize: 20, fontWeight: FontWeight.bold, color: Colors.white),
-                ),
-                const SizedBox(height: 8),
-                Text(
-                  details.exception.toString(),
-                  style: GoogleFonts.inter(fontSize: 14, color: Colors.white60),
-                  textAlign: TextAlign.center,
-                ),
-              ],
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.all(16.0),
+            child: FittedBox(
+              fit: BoxFit.scaleDown,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const Icon(Icons.error_outline_rounded, color: Color(0xFFFF3B30), size: 40),
+                  const SizedBox(height: 12),
+                  const Text(
+                    'Something went wrong',
+                    style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold, color: Colors.white),
+                  ),
+                  if (kDebugMode) ...[
+                    const SizedBox(height: 8),
+                    ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 320),
+                      child: Text(
+                        details.exception.toString(),
+                        style: const TextStyle(fontSize: 13, color: Colors.white60),
+                        textAlign: TextAlign.center,
+                      ),
+                    ),
+                  ],
+                ],
+              ),
             ),
           ),
         ),
@@ -114,6 +124,13 @@ Future<void> main() async {
       debugPrint('[Startup] ⚠️ SQLite Database init error: $e');
     }
 
+    // Supabase MUST be initialized before runApp: many providers (admin, support,
+    // auth, watchlist) touch `Supabase.instance.client` as soon as the shell builds.
+    // Initialization only restores the persisted session from local storage, so it
+    // is fast and works offline. A timeout guards against pathological hangs; if it
+    // fires, initialization keeps running and `supabaseReady` completes later.
+    await _initSupabase(prefs);
+
     runApp(
       const RestartWidget(
         child: ProviderScope(
@@ -129,55 +146,39 @@ Future<void> main() async {
       // Remove native splash smoothly once the first Flutter frame is painted
       FlutterNativeSplash.remove();
 
-      // ── Tier 2 (1.2s delay): Critical Cloud Sync (Auth & Domains) ─────
-      Future.delayed(const Duration(milliseconds: 1200), () async {
+      // ── Tier 2 (right after first frame): services that must catch cold-start
+      // intents (deep links, notification taps) and PiP wiring. These are cheap
+      // channel registrations, so they no longer wait 5 seconds.
+      try {
+        PipController.instance.init();
+      } catch (e) {
+        debugPrint('[Startup:Tier2] PipController init error: $e');
+      }
+      try {
+        DeepLinkService.instance.initialize();
+      } catch (e) {
+        debugPrint('[Startup:Tier2] DeepLinkService init error: $e');
+      }
+      try {
+        NotificationService.instance.initialize();
+      } catch (e) {
+        debugPrint('[Startup:Tier2] NotificationService init error: $e');
+      }
+      supabaseReady.future.then((_) {
         try {
-          await Supabase.initialize(
-            url: Env.supabaseUrl,
-            anonKey: Env.supabaseAnonKey,
-          );
-          if (!supabaseReady.isCompleted) supabaseReady.complete();
-          debugPrint('[Startup:Tier2] ✅ Supabase ready');
-
-          final user = Supabase.instance.client.auth.currentUser;
-          if (user != null) {
-            prefs.setBool('has_session', true);
-          }
-
-          try {
-            DynamicUrls.instance.syncFromSupabase();
-          } catch (e) {
-            debugPrint('[Startup:Tier2] DynamicUrls sync error: $e');
-          }
+          DynamicUrls.instance.syncFromSupabase();
         } catch (e) {
-          debugPrint('[Startup:Tier2] Supabase init error: $e');
-          // Complete to unblock awaiting futures without failing the app process
-          if (!supabaseReady.isCompleted) supabaseReady.complete();
+          debugPrint('[Startup:Tier2] DynamicUrls sync error: $e');
         }
       });
 
-      // ── Tier 3 (5.0s delay): Non-Critical Background Services Idle Queue ─
-      Future.delayed(const Duration(milliseconds: 5000), () async {
+      // ── Tier 3 (2.0s delay): Non-Critical Background Services Idle Queue ─
+      Future.delayed(const Duration(milliseconds: 2000), () async {
         debugPrint('[Startup:Tier3] 🚀 Starting background services idle queue...');
-        try {
-          PipController.instance.init();
-        } catch (e) {
-          debugPrint('[Startup:Tier3] PipController init error: $e');
-        }
         try {
           DownloadManager.instance.initialize();
         } catch (e) {
           debugPrint('[Startup:Tier3] DownloadManager init error: $e');
-        }
-        try {
-          NotificationService.instance.initialize();
-        } catch (e) {
-          debugPrint('[Startup:Tier3] NotificationService init error: $e');
-        }
-        try {
-          DeepLinkService.instance.initialize();
-        } catch (e) {
-          debugPrint('[Startup:Tier3] DeepLinkService init error: $e');
         }
         try {
           AppUpdateService.instance.cleanupIfNeeded();
@@ -211,13 +212,15 @@ Future<void> main() async {
                           fontSize: 24,
                           fontWeight: FontWeight.bold)),
                   const SizedBox(height: 16),
-                  Text(e.toString(),
+                  Text(kDebugMode ? e.toString() : 'Please restart the app. If the problem continues, reinstall the latest version.',
                       style:
                           const TextStyle(color: Colors.white, fontSize: 16)),
-                  const SizedBox(height: 16),
-                  Text(stackTrace.toString(),
-                      style:
-                          const TextStyle(color: Colors.white70, fontSize: 12)),
+                  if (kDebugMode) ...[
+                    const SizedBox(height: 16),
+                    Text(stackTrace.toString(),
+                        style:
+                            const TextStyle(color: Colors.white70, fontSize: 12)),
+                  ],
                 ],
               ),
             ),
@@ -225,5 +228,33 @@ Future<void> main() async {
         ),
       ),
     );
+  }
+}
+
+/// Initializes Supabase before the first frame.
+///
+/// Session restore is local-only, so this normally completes in a few ms.
+/// `supabaseReady` is completed whenever initialization finishes (success or
+/// failure) so code that awaits it never hangs. `hasPersistedSession` is then
+/// corrected from the *real* restored session instead of the cached pref flag.
+Future<void> _initSupabase(SharedPreferences prefs) async {
+  final init = Supabase.initialize(
+    url: Env.supabaseUrl,
+    anonKey: Env.supabaseAnonKey,
+  ).then((_) {
+    final user = Supabase.instance.client.auth.currentUser;
+    hasPersistedSession = user != null;
+    prefs.setBool('has_session', user != null);
+    debugPrint('[Startup] ✅ Supabase ready (session: ${user != null})');
+  }).catchError((Object e) {
+    debugPrint('[Startup] ⚠️ Supabase init error: $e');
+  }).whenComplete(() {
+    if (!supabaseReady.isCompleted) supabaseReady.complete();
+  });
+
+  try {
+    await init.timeout(const Duration(seconds: 4));
+  } on TimeoutException {
+    debugPrint('[Startup] ⚠️ Supabase init still running after 4s — continuing with cached session flag');
   }
 }

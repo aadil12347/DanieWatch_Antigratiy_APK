@@ -44,20 +44,21 @@ function cleanDisplayTitle(raw) {
 function parseCards(html, site) {
   const cards = [];
   const seenUrls = new Set();
+  const cleanHtml = (html || '').replace(/<script[\s\S]*?<\/script>/gi, '').replace(/<style[\s\S]*?<\/style>/gi, '');
   const cardRegex = /<div class="poster-card"[^>]*>([\s\S]*?)(?=<div class="poster-card"|<\/section>|<\/main>|<nav class="pagination"|$)/gi;
   const urlRegex = /<meta itemprop="url" content="([^"]+)"|href="([^"]+)"/i;
   const imgRegex = /<img[^>]+(?:src|data-src)="([^"]+)"/i;
   const altRegex = /alt="([^"]+)"/i;
   const titleTagRegex = /class="poster-title"[^>]*>([\s\S]*?)<\/(?:p|div|h\d)>/i;
-  const rateRegex = /itemprop="ratingValue" content="([^"]+)"|imdb-score[^>]*>[^\d]*(\d+\.?\d*)/i;
+  const rateRegex = /itemprop="ratingValue" content="([^"]+)"|imdb-score[^>]*>[^\d]*(\d+(?:\.\d+)?)/i;
   const timeRegex = /<time[^>]*datetime="([^"]+)"/i;
 
   let match;
-  while ((match = cardRegex.exec(html)) !== null) {
+  while ((match = cardRegex.exec(cleanHtml)) !== null) {
     const block = match[1] || '';
     const urlM = block.match(urlRegex);
     const postUrl = urlM ? (urlM[1] || urlM[2]) : null;
-    if (!postUrl || seenUrls.has(postUrl)) continue;
+    if (!postUrl || postUrl.startsWith('javascript:') || postUrl.includes('${') || seenUrls.has(postUrl)) continue;
 
     const imgM = block.match(imgRegex);
     const altM = block.match(altRegex);
@@ -73,11 +74,13 @@ function parseCards(html, site) {
       rawTitle = altM[1];
     }
     const title = cleanTitle(rawTitle);
-    if (title.length < 2) continue;
+    if (title.length < 2 || title.includes('${')) continue;
 
-    const poster = imgM ? imgM[1] : '';
+    const rawPoster = imgM ? imgM[1] : '';
+    const poster = (rawPoster.includes('${') || rawPoster.startsWith('javascript:')) ? '' : rawPoster;
     const ratingVal = rateM ? (rateM[1] || rateM[2]) : null;
-    const rating = ratingVal ? parseFloat(ratingVal) || 7.2 : 7.2;
+    const parsedRating = ratingVal ? parseFloat(ratingVal) : NaN;
+    const rating = (!Number.isNaN(parsedRating) && parsedRating >= 0 && parsedRating <= 10) ? parsedRating : 0.0;
     const datePublished = timeM ? timeM[1] : null;
 
     seenUrls.add(postUrl);
@@ -112,12 +115,13 @@ function createManifestItem(card, { isTrending = false, trendingRank = null, cat
     year = 2026;
   }
 
-  // Fast deterministic hash ID
-  let hash = 0;
+  // FNV-1a synthetic ID >= 100,000,000 (matches ManifestItem.syntheticIdFromKey)
+  let fnv = 0x811c9dc5;
   for (let i = 0; i < card.postUrl.length; i++) {
-    hash = (hash * 31 + card.postUrl.charCodeAt(i)) & 0x7FFFFFFF;
+    fnv ^= card.postUrl.charCodeAt(i);
+    fnv = Math.imul(fnv, 0x01000193) >>> 0;
   }
-  let id = (hash % 9000000) + 1000000;
+  let id = 100000000 + (fnv % 1900000000);
 
   const langSet = new Set();
   const countrySet = new Set();
@@ -351,23 +355,26 @@ async function main() {
     }
   }
 
-  // B. Carousel: Top 5 featured from Vega homepage
-  const carousel = vegaCards.slice(0, 5).map((card, i) => {
-    return createManifestItem(card, {
-      isTrending: true,
-      trendingRank: i + 1,
-      localDbMap,
+  // B. Carousel: Top 5 featured from Vega homepage (excluding reality shows)
+  const carousel = vegaCards
+    .filter(card => !EXCLUDED_PATTERNS.test(card.title))
+    .slice(0, 5)
+    .map((card, i) => {
+      return createManifestItem(card, {
+        isTrending: true,
+        trendingRank: i + 1,
+        localDbMap,
+      });
     });
-  });
   carousel.forEach(c => usedUrls.add(c.post_url));
 
-  // C. Top 10 Hindi Dub Today: 5 Rog + 5 Vega
+  // C. Top 10 Hindi Dub Today: 5 Rog + 5 Vega (excluding reality shows)
   const top10HindiDub = [];
   let rIdx = 0;
   let vIdx = 0;
 
   for (let i = 0; i < 5; i++) {
-    while (rIdx < rogCards.length && isUsed(rogCards[rIdx])) rIdx++;
+    while (rIdx < rogCards.length && (isUsed(rogCards[rIdx]) || EXCLUDED_PATTERNS.test(rogCards[rIdx].title))) rIdx++;
     if (rIdx < rogCards.length) {
       const card = rogCards[rIdx++];
       markUsed(card);
@@ -378,7 +385,7 @@ async function main() {
       }));
     }
 
-    while (vIdx < vegaCards.length && isUsed(vegaCards[vIdx])) vIdx++;
+    while (vIdx < vegaCards.length && (isUsed(vegaCards[vIdx]) || EXCLUDED_PATTERNS.test(vegaCards[vIdx].title))) vIdx++;
     if (vIdx < vegaCards.length) {
       const card = vegaCards[vIdx++];
       markUsed(card);
@@ -391,7 +398,7 @@ async function main() {
   }
 
   while (top10HindiDub.length < 10 && rIdx < rogCards.length) {
-    if (!isUsed(rogCards[rIdx])) {
+    if (!isUsed(rogCards[rIdx]) && !EXCLUDED_PATTERNS.test(rogCards[rIdx].title)) {
       const card = rogCards[rIdx];
       markUsed(card);
       top10HindiDub.push(createManifestItem(card, {
@@ -404,7 +411,7 @@ async function main() {
   }
 
   while (top10HindiDub.length < 10 && vIdx < vegaCards.length) {
-    if (!isUsed(vegaCards[vIdx])) {
+    if (!isUsed(vegaCards[vIdx]) && !EXCLUDED_PATTERNS.test(vegaCards[vIdx].title)) {
       const card = vegaCards[vIdx];
       markUsed(card);
       top10HindiDub.push(createManifestItem(card, {
@@ -480,16 +487,17 @@ async function main() {
       if (predicate({ id, title, type, origLang, countries: cList, languages: lList, genres: gList, date })) {
         const fakeCard = {
           site: 'vegamovies',
-          postUrl: `https://vegamovies.gallery/?p=${id}`,
-          posterUrl: `https://image.tmdb.org/t/p/w500/${id}.jpg`,
+          postUrl: '',
+          posterUrl: '',
           title,
           rawTitle: title,
-          rating: 7.5,
+          rating: 0.0,
           datePublished: date,
         };
         const item = createManifestItem(fakeCard, { categoryTag: targetSlug, localDbMap });
-        if (!existingUrls.has(item.post_url)) {
-          existingUrls.add(item.post_url);
+        item.id = id;
+        item.post_url = null;
+        if (!existing.some(e => e.id === item.id)) {
           added.push(item);
           if (existing.length + added.length >= 20) break;
         }

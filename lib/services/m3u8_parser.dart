@@ -200,10 +200,12 @@ class PlaylistInfo {
 
 // ── Parser ────────────────────────────────────────────────
 class M3u8Parser {
-  late final Dio _dio;
+  static final Dio _sharedDio = _createSharedDio();
+  static final RegExp _hindiWordRegex =
+      RegExp(r'(?:^|[^a-z])hin(?:di)?(?:[^a-z]|$)', caseSensitive: false);
 
-  M3u8Parser() {
-    _dio = Dio(BaseOptions(
+  static Dio _createSharedDio() {
+    final dio = Dio(BaseOptions(
       connectTimeout: const Duration(seconds: 15),
       receiveTimeout: const Duration(seconds: 15),
       headers: {
@@ -214,7 +216,7 @@ class M3u8Parser {
       },
     ));
     // Bypass expired/invalid SSL certificates from CDN servers
-    _dio.httpClientAdapter = IOHttpClientAdapter(
+    dio.httpClientAdapter = IOHttpClientAdapter(
       createHttpClient: () {
         final client = HttpClient();
         client.badCertificateCallback =
@@ -222,12 +224,17 @@ class M3u8Parser {
         return client;
       },
     );
+    return dio;
   }
+
+  Dio get _dio => _sharedDio;
+
+  M3u8Parser();
 
   /// Fetch and parse a master or media playlist
   Future<PlaylistInfo> parse(String m3u8Url, {Map<String, String>? headers}) async {
     final content = await _fetch(m3u8Url, headers: headers);
-    return _parseContent(content, m3u8Url);
+    return parseContent(content, m3u8Url);
   }
 
   // ── Fetch raw playlist text ────────────────────────────
@@ -280,7 +287,7 @@ class M3u8Parser {
   }
 
   // ── Parse playlist content ─────────────────────────────
-  PlaylistInfo _parseContent(String content, String baseUrl) {
+  PlaylistInfo parseContent(String content, String baseUrl) {
     final lines = content.split('\n').map((l) => l.trim()).toList();
 
     // Check if this is a master playlist
@@ -322,13 +329,21 @@ class M3u8Parser {
         if (sub != null) subtitles.add(sub);
       }
 
-      // ── Parse stream variants ────────────────────────
+      // ── Parse stream variants (skip blank or comment lines before URI) ──
       if (line.startsWith('#EXT-X-STREAM-INF:')) {
-        final nextLine = i + 1 < lines.length ? lines[i + 1] : '';
-        if (nextLine.isNotEmpty && !nextLine.startsWith('#')) {
-          final variant = _parseStreamInf(line, nextLine, baseUrl);
+        int j = i + 1;
+        while (j < lines.length &&
+            (lines[j].isEmpty ||
+                (lines[j].startsWith('#') &&
+                    !lines[j].startsWith('#EXT-X-STREAM-INF:')))) {
+          j++;
+        }
+        if (j < lines.length &&
+            lines[j].isNotEmpty &&
+            !lines[j].startsWith('#')) {
+          final variant = _parseStreamInf(line, lines[j], baseUrl);
           if (variant != null) variants.add(variant);
-          i++; // skip the URL line
+          i = j; // advance past the URL line
         }
       }
     }
@@ -371,14 +386,13 @@ class M3u8Parser {
 
       final uri = uriRaw != null ? _resolveUrl(uriRaw, baseUrl) : null;
 
-      // ── Robust Hindi Detection ──────────────────────────
-      // Some providers mislabel Hindi as English or und but put it in the Name/URI
+      // ── Robust Hindi Detection (word-boundary safe: never matches "behind"/"machine") ──
       final lowerName = name.toLowerCase();
       final lowerUri = uriRaw?.toLowerCase() ?? '';
-      if (lowerName.contains('hindi') || lowerUri.contains('hindi') || lowerUri.contains('hin')) {
+      if (_hindiWordRegex.hasMatch(lowerName) || _hindiWordRegex.hasMatch(lowerUri)) {
         if (language == 'und' || language == 'en') {
           language = 'hi';
-          if (!name.toLowerCase().contains('hindi')) name = 'Hindi';
+          if (!_hindiWordRegex.hasMatch(lowerName)) name = 'Hindi';
         }
       }
 
@@ -454,15 +468,12 @@ class M3u8Parser {
     return regex.firstMatch(line)?.group(1);
   }
 
-  /// Resolve a relative URL against the base playlist URL
+  /// Resolve a relative URL against the base playlist URL (preserving ports & query)
   String _resolveUrl(String url, String baseUrl) {
-    if (url.startsWith('http')) return url;
-    final base = Uri.parse(baseUrl);
-    if (url.startsWith('/')) {
-      return '${base.scheme}://${base.host}$url';
+    final trimmed = url.trim();
+    if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
+      return trimmed;
     }
-    // relative path
-    final pathParts = base.path.split('/')..removeLast();
-    return '${base.scheme}://${base.host}${pathParts.join('/')}/$url';
+    return Uri.parse(baseUrl).resolve(trimmed).toString();
   }
 }

@@ -186,7 +186,7 @@ class _CreateRequestScreenState extends ConsumerState<CreateRequestScreen> {
             dropdownColor: AppColors.surfaceElevated,
             borderRadius: BorderRadius.circular(14),
             padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
-            icon: Icon(
+            icon: const Icon(
               Icons.keyboard_arrow_down_rounded,
               color: AppColors.textSecondary,
             ),
