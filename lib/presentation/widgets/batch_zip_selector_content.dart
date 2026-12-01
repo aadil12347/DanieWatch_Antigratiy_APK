@@ -9,10 +9,10 @@ import '../../domain/models/content_detail.dart';
 import '../../services/extraction/site_post_extractor.dart';
 import '../../services/google_sheets_catalog_service.dart';
 import '../providers/batch_zip_modal_provider.dart';
-import 'pressable_scale.dart';
+import 'liquid_tap_effect.dart';
 
-/// Batch/Zip download selector that transforms the bottom nav bar.
-/// Follows the same pattern as QualitySelectorContent, ConfirmationModalContent, etc.
+/// Flagship dark-cinema Season Batch/Zip download selector that renders inside
+/// AppShell's morphing bottom glass container with zero GPU blur stacking.
 class BatchZipSelectorContent extends ConsumerStatefulWidget {
   final ContentDetail content;
   final int seasonNumber;
@@ -33,6 +33,7 @@ class BatchZipSelectorContent extends ConsumerStatefulWidget {
 class _BatchZipSelectorContentState
     extends ConsumerState<BatchZipSelectorContent> {
   bool _isLoading = true;
+  bool _isCancelled = false;
   String? _resolvingHref;
   List<SitePostButton> _options = [];
   String? _error;
@@ -44,8 +45,70 @@ class _BatchZipSelectorContentState
   }
 
   void _close() {
+    _isCancelled = true;
     ref.read(batchZipModalProvider.notifier).state =
         const BatchZipModalState();
+  }
+
+  static int _qualityScore(String q) {
+    final l = q.toLowerCase();
+    if (l.contains('2160') || l.contains('4k') || l.contains('uhd')) {
+      return 2160;
+    }
+    if (l.contains('1440') || l.contains('2k')) return 1440;
+    if (l.contains('1080') || l.contains('fhd')) return 1080;
+    if (l.contains('720') || l.contains('hd')) return 720;
+    if (l.contains('480') || l.contains('sd')) return 480;
+    if (l.contains('360')) return 360;
+    return int.tryParse(q.replaceAll(RegExp(r'\D'), '')) ?? 500;
+  }
+
+  static String _tierTitle(String q) {
+    final l = q.toLowerCase();
+    if (l.contains('2160') || l.contains('4k') || l.contains('uhd')) {
+      return '4K UHD';
+    }
+    if (l.contains('1440') || l.contains('2k')) return '1440p QHD';
+    if (l.contains('1080') || l.contains('fhd')) return '1080p Full HD';
+    if (l.contains('720')) return '720p HD';
+    if (l.contains('480')) return '480p SD';
+    if (l.contains('360')) return '360p SD';
+    return q.trim().isEmpty ? 'Season Archive' : q.trim();
+  }
+
+  static Color _tierAccent(String q) {
+    final score = _qualityScore(q);
+    if (score >= 2160) return const Color(0xFFFBBF24);
+    if (score >= 1080) return AppColors.primaryOnGlass;
+    if (score >= 720) return AppColors.secondary;
+    return AppColors.textSecondary;
+  }
+
+  static IconData _tierIcon(String q) {
+    final score = _qualityScore(q);
+    if (score >= 2160) return Icons.four_k_rounded;
+    if (score >= 1080) return Icons.high_quality_rounded;
+    if (score >= 720) return Icons.hd_rounded;
+    return Icons.sd_rounded;
+  }
+
+  List<String> _extractTags(SitePostButton opt) {
+    final tags = <String>['ZIP Pack'];
+    final combined =
+        '${opt.text} ${widget.content.language ?? ''}'.toLowerCase();
+    if (combined.contains('hevc') ||
+        combined.contains('x265') ||
+        combined.contains('h265')) {
+      tags.add('HEVC');
+    } else if (combined.contains('10bit') || combined.contains('10-bit')) {
+      tags.add('10-Bit');
+    }
+    if (combined.contains('dual')) {
+      tags.add('Dual Audio');
+    } else if (combined.contains('multi')) {
+      tags.add('Multi Audio');
+    }
+    return tags.take(3).toList();
   }
 
   Future<void> _loadBatchOptions() async {
@@ -55,22 +118,33 @@ class _BatchZipSelectorContentState
     });
 
     try {
-      // 0. Check Google Sheets Catalog first for instant Batch/Zip archives!
-      final catalog = await GoogleSheetsCatalogService.instance.getSeriesData(widget.content.id);
+      final catalog = await GoogleSheetsCatalogService.instance
+          .getSeriesData(widget.content.id);
       if (catalog != null) {
-        var batchButtons = catalog.getBatchButtonsForSeason(widget.seasonNumber);
+        var batchButtons =
+            catalog.getBatchButtonsForSeason(widget.seasonNumber);
         if (batchButtons.isEmpty) {
-          batchButtons = catalog.allBatchZips.map((bz) => SitePostButton(
-            text: bz.label.isNotEmpty ? bz.label : '⚡ Batch/Zip [${bz.size}]',
-            href: bz.vcloudUrl,
-            quality: bz.quality,
-            seasonNumber: bz.season,
-            isBatchZip: true,
-            sizeLabel: bz.size,
-          )).toList();
+          batchButtons = catalog.allBatchZips
+              .map(
+                (bz) => SitePostButton(
+                  text: bz.label.isNotEmpty
+                      ? bz.label
+                      : 'Batch/Zip [${bz.size}]',
+                  href: bz.vcloudUrl,
+                  quality: bz.quality,
+                  seasonNumber: bz.season,
+                  isBatchZip: true,
+                  sizeLabel: bz.size,
+                ),
+              )
+              .toList();
         }
         if (batchButtons.isNotEmpty) {
-          if (mounted) {
+          batchButtons.sort(
+            (a, b) =>
+                _qualityScore(b.quality).compareTo(_qualityScore(a.quality)),
+          );
+          if (mounted && !_isCancelled) {
             setState(() {
               _options = batchButtons;
               _isLoading = false;
@@ -90,7 +164,7 @@ class _BatchZipSelectorContentState
       }
 
       if (postUrl == null || postUrl.isEmpty) {
-        if (mounted) {
+        if (mounted && !_isCancelled) {
           setState(() {
             _isLoading = false;
             _error = 'Could not find source post for batch download.';
@@ -104,12 +178,15 @@ class _BatchZipSelectorContentState
       var batchButtons = SitePostExtractor.instance
           .getBatchZipOptions(buttons, widget.seasonNumber);
 
-      // If no options strictly matching season, check if any batch zip exists
       if (batchButtons.isEmpty) {
         batchButtons = buttons.where((b) => b.isBatchZip).toList();
       }
 
-      if (mounted) {
+      batchButtons.sort(
+        (a, b) => _qualityScore(b.quality).compareTo(_qualityScore(a.quality)),
+      );
+
+      if (mounted && !_isCancelled) {
         setState(() {
           _options = batchButtons;
           _isLoading = false;
@@ -120,10 +197,10 @@ class _BatchZipSelectorContentState
         });
       }
     } catch (e) {
-      if (mounted) {
+      if (mounted && !_isCancelled) {
         setState(() {
           _isLoading = false;
-          _error = 'Failed to load batch options: $e';
+          _error = 'Failed to load batch archives.';
         });
       }
     }
@@ -141,11 +218,15 @@ class _BatchZipSelectorContentState
       final directZipUrl = await SitePostExtractor.instance
           .resolveBatchZipDirectLink(option.href);
 
-      if (!mounted) return;
+      if (!mounted || _isCancelled) return;
 
       if (directZipUrl != null && directZipUrl.isNotEmpty) {
         final seasonStr = widget.seasonNumber.toString().padLeft(2, '0');
-        final batchTitle = '${widget.content.title} Complete S$seasonStr ${option.quality} DanieWatch';
+        final batchTitle =
+            '${widget.content.title} Complete S$seasonStr ${option.quality} DanieWatch';
+        final parsedBytes =
+            SitePostExtractor.parseBytesFromSizeString(option.sizeLabel);
+
         await DownloadManager.instance.startDownload(
           url: directZipUrl,
           title: batchTitle,
@@ -158,13 +239,15 @@ class _BatchZipSelectorContentState
           tmdbId: widget.content.id,
           mediaType: 'tv',
           providerName: 'V-Cloud Batch',
+          originalEmbedUrl: option.href,
+          fileSizeBytes: parsedBytes,
         );
 
-        if (mounted) {
+        if (mounted && !_isCancelled) {
           _close();
           CustomToast.show(
             context,
-            'Download started',
+            'Season archive download started',
             type: ToastType.info,
             icon: Icons.download_done_rounded,
           );
@@ -176,19 +259,19 @@ class _BatchZipSelectorContentState
         if (mounted) {
           CustomToast.show(
             context,
-            'Could not resolve direct zip file link.',
+            'Could not resolve direct archive link.',
             type: ToastType.error,
           );
         }
       }
     } catch (e) {
-      if (mounted) {
+      if (mounted && !_isCancelled) {
         setState(() {
           _resolvingHref = null;
         });
         CustomToast.show(
           context,
-          'Error resolving zip: $e',
+          'Error resolving archive link.',
           type: ToastType.error,
         );
       }
@@ -197,190 +280,397 @@ class _BatchZipSelectorContentState
 
   @override
   Widget build(BuildContext context) {
-    return Container(
+    final screenHeight = MediaQuery.sizeOf(context).height;
+    final maxModalHeight = (screenHeight * 0.72).clamp(260.0, 500.0);
+    final seasonLabel = 'S${widget.seasonNumber.toString().padLeft(2, '0')}';
+
+    return ConstrainedBox(
       key: const ValueKey('batch_zip_modal'),
-      padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 16),
+      constraints: BoxConstraints(maxHeight: maxModalHeight),
       child: Column(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          // Header row with title and close button
-          Row(
+          // Header
+          Padding(
+            padding: const EdgeInsets.fromLTRB(18, 16, 14, 14),
+            child: Row(
+              children: [
+                Container(
+                  width: 38,
+                  height: 38,
+                  decoration: BoxDecoration(
+                    gradient: LinearGradient(
+                      begin: Alignment.topLeft,
+                      end: Alignment.bottomRight,
+                      colors: [
+                        AppColors.primary.withValues(alpha: 0.24),
+                        AppColors.primary.withValues(alpha: 0.08),
+                      ],
+                    ),
+                    borderRadius: BorderRadius.circular(11),
+                    border: Border.all(
+                      color: AppColors.primary.withValues(alpha: 0.36),
+                    ),
+                  ),
+                  child: const Icon(
+                    Icons.folder_zip_rounded,
+                    color: AppColors.primaryOnGlass,
+                    size: 19,
+                  ),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        widget.content.title,
+                        style: GoogleFonts.plusJakartaSans(
+                          color: AppColors.textPrimary,
+                          fontSize: 16,
+                          fontWeight: FontWeight.w700,
+                          letterSpacing: -0.3,
+                        ),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                      const SizedBox(height: 5),
+                      Wrap(
+                        spacing: 6,
+                        runSpacing: 4,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: [
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 7,
+                              vertical: 2,
+                            ),
+                            decoration: BoxDecoration(
+                              color: AppColors.primary.withValues(alpha: 0.15),
+                              borderRadius: BorderRadius.circular(6),
+                              border: Border.all(
+                                color:
+                                    AppColors.primary.withValues(alpha: 0.32),
+                              ),
+                            ),
+                            child: Text(
+                              '$seasonLabel · BATCH ZIP',
+                              style: GoogleFonts.inter(
+                                color: AppColors.primaryOnGlass,
+                                fontSize: 10.5,
+                                fontWeight: FontWeight.w700,
+                                letterSpacing: 0.35,
+                                fontFeatures: AppTheme.tabularNums,
+                              ),
+                            ),
+                          ),
+                          Text(
+                            'Full Season Pack',
+                            style: GoogleFonts.inter(
+                              color: AppColors.textMuted,
+                              fontSize: 11,
+                              fontWeight: FontWeight.w500,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 8),
+                LiquidTapEffect(
+                  onTap: _close,
+                  child: SizedBox(
+                    width: 40,
+                    height: 40,
+                    child: Align(
+                      alignment: Alignment.centerRight,
+                      child: Container(
+                        width: 32,
+                        height: 32,
+                        decoration: BoxDecoration(
+                          color: Colors.white.withValues(alpha: 0.07),
+                          shape: BoxShape.circle,
+                          border: Border.all(color: AppColors.rimMedium),
+                        ),
+                        child: const Icon(
+                          Icons.close_rounded,
+                          color: AppColors.textSecondary,
+                          size: 17,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          Container(height: 1, color: AppColors.rimSubtle),
+
+          // Body
+          Flexible(
+            fit: FlexFit.loose,
+            child: SingleChildScrollView(
+              physics: const BouncingScrollPhysics(),
+              padding: const EdgeInsets.fromLTRB(16, 12, 16, 16),
+              child: _isLoading
+                  ? Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 22),
+                      child: Row(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          const SizedBox(
+                            width: 17,
+                            height: 17,
+                            child: CircularProgressIndicator(
+                              color: AppColors.primaryOnGlass,
+                              strokeWidth: 2,
+                            ),
+                          ),
+                          const SizedBox(width: 12),
+                          Flexible(
+                            child: Text(
+                              'Checking season archives…',
+                              style: GoogleFonts.inter(
+                                color: AppColors.textSecondary,
+                                fontSize: 13,
+                                fontWeight: FontWeight.w500,
+                              ),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                        ],
+                      ),
+                    )
+                  : _error != null
+                      ? Padding(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 8,
+                            vertical: 18,
+                          ),
+                          child: Row(
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            children: [
+                              const Icon(
+                                Icons.inventory_2_outlined,
+                                size: 20,
+                                color: AppColors.textMuted,
+                              ),
+                              const SizedBox(width: 10),
+                              Flexible(
+                                child: Text(
+                                  _error!,
+                                  style: GoogleFonts.inter(
+                                    color: AppColors.textSecondary,
+                                    fontSize: 13,
+                                  ),
+                                  maxLines: 2,
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                              ),
+                            ],
+                          ),
+                        )
+                      : Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Padding(
+                              padding: const EdgeInsets.only(
+                                left: 2,
+                                bottom: 10,
+                              ),
+                              child: Text(
+                                'SELECT ARCHIVE QUALITY',
+                                style: GoogleFonts.inter(
+                                  color: AppColors.textMuted,
+                                  fontSize: 10.5,
+                                  fontWeight: FontWeight.w700,
+                                  letterSpacing: 0.9,
+                                ),
+                              ),
+                            ),
+                            for (var i = 0; i < _options.length; i++) ...[
+                              _buildOptionCard(_options[i]),
+                              if (i < _options.length - 1)
+                                const SizedBox(height: 8),
+                            ],
+                          ],
+                        ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildOptionCard(SitePostButton opt) {
+    final isResolving = _resolvingHref == opt.href;
+    final isLockedByOther = _resolvingHref != null && !isResolving;
+    final accent = _tierAccent(opt.quality);
+    final tags = _extractTags(opt);
+    final hasSize = opt.sizeLabel != null && opt.sizeLabel!.trim().isNotEmpty;
+
+    return AnimatedOpacity(
+      duration: AppMotion.fast,
+      opacity: isLockedByOther ? 0.44 : 1.0,
+      child: LiquidTapEffect(
+        onTap: (isResolving || isLockedByOther)
+            ? null
+            : () => _startBatchDownload(opt),
+        child: AnimatedContainer(
+          duration: AppMotion.fast,
+          curve: AppMotion.easeOut,
+          padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 12),
+          decoration: BoxDecoration(
+            color: isResolving
+                ? AppColors.primary.withValues(alpha: 0.12)
+                : AppColors.surfaceElevated.withValues(alpha: 0.88),
+            borderRadius: BorderRadius.circular(15),
+            border: Border.all(
+              color: isResolving
+                  ? AppColors.primary.withValues(alpha: 0.72)
+                  : AppColors.rimSubtle,
+              width: isResolving ? 1.3 : 1.0,
+            ),
+          ),
+          child: Row(
             children: [
               Container(
-                width: 36,
-                height: 36,
+                width: 38,
+                height: 38,
                 decoration: BoxDecoration(
-                  gradient: const LinearGradient(
-                    colors: [Color(0xFF2EA1CF), Color(0xFFFF19D0)],
-                    begin: Alignment.topLeft,
-                    end: Alignment.bottomRight,
-                  ),
+                  color: accent.withValues(alpha: 0.12),
                   borderRadius: BorderRadius.circular(10),
+                  border: Border.all(color: accent.withValues(alpha: 0.26)),
                 ),
-                child: const Icon(Icons.folder_zip_rounded,
-                    color: Colors.white, size: 18),
+                child: Icon(_tierIcon(opt.quality), color: accent, size: 19),
               ),
               const SizedBox(width: 12),
               Expanded(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
                   children: [
                     Text(
-                      'S${widget.seasonNumber} Batch / Zip',
+                      _tierTitle(opt.quality),
                       style: GoogleFonts.plusJakartaSans(
-                        color: Colors.white,
-                        fontSize: 16,
+                        color: isResolving
+                            ? AppColors.primaryOnGlass
+                            : AppColors.textPrimary,
+                        fontSize: 14.5,
                         fontWeight: FontWeight.w700,
+                        letterSpacing: -0.2,
+                        fontFeatures: AppTheme.tabularNums,
                       ),
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                     ),
-                    Text(
-                      'Download full season archive',
-                      style: TextStyle(
-                        color: Colors.white.withValues(alpha: 0.5),
-                        fontSize: 11,
+                    const SizedBox(height: 4),
+                    if (isResolving)
+                      Text(
+                        'Extracting archive link…',
+                        style: GoogleFonts.inter(
+                          color: AppColors.primaryOnGlass,
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w600,
+                        ),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      )
+                    else
+                      Wrap(
+                        spacing: 5,
+                        runSpacing: 4,
+                        children: tags
+                            .map(
+                              (t) => Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 6,
+                                  vertical: 1.5,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: Colors.white.withValues(alpha: 0.045),
+                                  borderRadius: BorderRadius.circular(5),
+                                  border: Border.all(
+                                    color: AppColors.rimSubtle,
+                                  ),
+                                ),
+                                child: Text(
+                                  t,
+                                  style: GoogleFonts.inter(
+                                    color: AppColors.textSecondary,
+                                    fontSize: 10,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                              ),
+                            )
+                            .toList(),
                       ),
-                    ),
                   ],
                 ),
               ),
-              GestureDetector(
-                onTap: _close,
-                child: Container(
-                  width: 32,
-                  height: 32,
+              if (hasSize) ...[
+                const SizedBox(width: 8),
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 9,
+                    vertical: 5,
+                  ),
                   decoration: BoxDecoration(
                     color: Colors.white.withValues(alpha: 0.08),
-                    shape: BoxShape.circle,
+                    borderRadius: BorderRadius.circular(999),
+                    border: Border.all(color: AppColors.rimMedium),
                   ),
-                  child: const Icon(Icons.close_rounded,
-                      color: Colors.white54, size: 18),
+                  child: Text(
+                    opt.sizeLabel!.trim(),
+                    style: GoogleFonts.inter(
+                      color: AppColors.textPrimary,
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w700,
+                      fontFeatures: AppTheme.tabularNums,
+                    ),
+                  ),
                 ),
+              ],
+              const SizedBox(width: 8),
+              Container(
+                width: 32,
+                height: 32,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: isResolving
+                      ? AppColors.primary.withValues(alpha: 0.18)
+                      : Colors.white.withValues(alpha: 0.06),
+                  border: Border.all(
+                    color: isResolving
+                        ? AppColors.primary.withValues(alpha: 0.45)
+                        : AppColors.rimMedium,
+                  ),
+                ),
+                alignment: Alignment.center,
+                child: isResolving
+                    ? const SizedBox(
+                        width: 15,
+                        height: 15,
+                        child: CircularProgressIndicator(
+                          color: AppColors.primaryOnGlass,
+                          strokeWidth: 2.0,
+                        ),
+                      )
+                    : const Icon(
+                        Icons.arrow_downward_rounded,
+                        color: AppColors.textPrimary,
+                        size: 16,
+                      ),
               ),
             ],
           ),
-          const SizedBox(height: 14),
-
-          // Body: loading, error, or options list
-          if (_isLoading)
-            const Padding(
-              padding: EdgeInsets.symmetric(vertical: 24),
-              child: Center(
-                child: Row(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: [
-                    SizedBox(
-                      width: 18,
-                      height: 18,
-                      child: CircularProgressIndicator(
-                        color: AppColors.primary,
-                        strokeWidth: 2,
-                      ),
-                    ),
-                    SizedBox(width: 12),
-                    Text(
-                      'Checking available archives…',
-                      style: TextStyle(color: Colors.white60, fontSize: 13),
-                    ),
-                  ],
-                ),
-              ),
-            )
-          else if (_error != null)
-            Padding(
-              padding: const EdgeInsets.symmetric(vertical: 16),
-              child: Center(
-                child: Row(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: [
-                    Icon(Icons.inventory_2_outlined,
-                        size: 22,
-                        color: Colors.white.withValues(alpha: 0.3)),
-                    const SizedBox(width: 10),
-                    Flexible(
-                      child: Text(
-                        _error!,
-                        style: const TextStyle(
-                            color: Colors.white70, fontSize: 13),
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            )
-          else
-            ConstrainedBox(
-              constraints: const BoxConstraints(maxHeight: 240),
-              child: SingleChildScrollView(
-                child: Column(
-                  children: _options.map((opt) {
-                    final isResolving = _resolvingHref == opt.href;
-                    return Padding(
-                      padding: const EdgeInsets.only(bottom: 8),
-                      child: PressableScale(
-                        child: InkWell(
-                          borderRadius: BorderRadius.circular(12),
-                          onTap: () => _startBatchDownload(opt),
-                          child: Container(
-                            padding: const EdgeInsets.symmetric(
-                                horizontal: 12, vertical: 10),
-                            decoration: BoxDecoration(
-                              color: Colors.white.withValues(alpha: 0.05),
-                              borderRadius: BorderRadius.circular(12),
-                              border: Border.all(
-                                color: isResolving
-                                    ? AppColors.primary
-                                    : Colors.white.withValues(alpha: 0.08),
-                                width: 1,
-                              ),
-                            ),
-                            child: Row(
-                              children: [
-                                // Resolution + size text
-                                Expanded(
-                                  child: Text(
-                                    opt.sizeLabel != null
-                                        ? '${opt.quality} · ${opt.sizeLabel}'
-                                        : opt.quality,
-                                    style: const TextStyle(
-                                      color: Colors.white,
-                                      fontWeight: FontWeight.w600,
-                                      fontSize: 14,
-                                    ),
-                                  ),
-                                ),
-
-                                // Download icon or spinner
-                                if (isResolving)
-                                  const SizedBox(
-                                    width: 20,
-                                    height: 20,
-                                    child: CircularProgressIndicator(
-                                      color: AppColors.primary,
-                                      strokeWidth: 2,
-                                    ),
-                                  )
-                                else
-                                  const Icon(
-                                    Icons.download_rounded,
-                                    color: Colors.white70,
-                                    size: 20,
-                                  ),
-                              ],
-                            ),
-                          ),
-                        ),
-                      ),
-                    );
-                  }).toList(),
-                ),
-              ),
-            ),
-        ],
+        ),
       ),
     );
   }
