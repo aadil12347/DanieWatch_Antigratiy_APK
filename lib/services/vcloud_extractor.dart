@@ -541,7 +541,8 @@ class VcloudExtractorService {
         resolved['Server 1'] = href;
       } else if (id == 's3' || innerHtml.contains('[FSLv2 Server]')) {
         resolved['Server 2'] = href;
-      } else if (innerHtml.contains('PixelServer') || href.contains('pixeldrain.')) {
+      } else if ((innerHtml.contains('PixelServer') || href.contains('pixeldrain.')) &&
+                 !hrefLower.endsWith('/negn6f')) {
         final pixelUrl = href.replaceFirst('/u/', '/api/file/');
         resolved['PixelServer'] = pixelUrl;
       } else if (innerHtml.contains('[Server : 10Gbps]') || 
@@ -590,8 +591,12 @@ class VcloudExtractorService {
     };
 
     try {
+      final effectiveVcloudUrl = vcloudUrl
+          .replaceFirst('://vcloud.lol/', '://vcloud.my/')
+          .replaceFirst('://vcloud.fit/', '://vcloud.my/');
+
       // Step 1: Fetch base page
-      final req = await client.getUrl(Uri.parse(vcloudUrl));
+      final req = await client.getUrl(Uri.parse(effectiveVcloudUrl));
       headers.forEach((k, v) => req.headers.set(k, v));
       final resp = await req.close();
       if (resp.statusCode != 200) {

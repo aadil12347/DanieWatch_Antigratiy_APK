@@ -265,7 +265,8 @@ class DetailsEpisodeCard extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final epNum = episode.episodeNumber ?? episode.index;
+    final epNum = episode.canonicalEpisodeKey;
+    final repoEpKey = episode.isComplete ? 9999 : epNum;
 
     // Watch ONLY this single episode's saved progress so playback progress updates
     // never rebuild sibling episode cards.
@@ -294,7 +295,7 @@ class DetailsEpisodeCard extends ConsumerWidget {
 
     final vEp = postUrl.isNotEmpty
         ? SeriesVcloudRepository.instance
-            .getEpisode(postUrl, seasonNumber, epNum)
+            .getEpisode(postUrl, seasonNumber, repoEpKey)
         : null;
 
     // Episode Number Badge

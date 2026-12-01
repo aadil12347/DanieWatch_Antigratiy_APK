@@ -6,18 +6,21 @@
 /// Reference: CSX/VegaMovies/src/main/kotlin/com/megix/VegaMoviesProvider.kt
 library;
 
+import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'models.dart';
 import 'extraction_utils.dart';
 import 'dynamic_urls.dart';
 import 'quality_tags.dart';
+import 'site_post_extractor.dart';
 
 class VegaMoviesScraper {
   static const String name = 'VegaMovies';
   static const String _sourceKey = 'vegamovies';
 
   /// Search VegaMovies (or RogMovies) for a title and return matching page URLs.
+  /// Uses TypeSense `/ts-search.php` first for reliable JSON results, with HTML `?s=` fallback.
   static Future<List<Map<String, String>>> search(
     String query, {
     String sourceKey = _sourceKey,
@@ -30,18 +33,76 @@ class VegaMoviesScraper {
           : DynamicUrls.vegaBase;
       final baseUrl = await DynamicUrls()
           .getLatestBaseUrl(sourceKey, fallback: defaultBase);
-      final searchUrl = '$baseUrl/?s=${Uri.encodeComponent(query)}';
 
-      debugPrint('[VegaMovies] Searching: $searchUrl');
+      // 1. Primary: TypeSense JSON search endpoint (/ts-search.php)
+      try {
+        final tsUrl = '$baseUrl/ts-search.php?q=${Uri.encodeComponent(query)}&page=1';
+        debugPrint('[VegaMovies] TypeSense searching: $tsUrl');
+        final tsResp = await http
+            .get(Uri.parse(tsUrl), headers: defaultHeaders)
+            .timeout(const Duration(seconds: 12));
+        if (tsResp.statusCode == 200 && tsResp.body.isNotEmpty) {
+          final decoded = jsonDecode(tsResp.body);
+          if (decoded is Map<String, dynamic> && decoded['hits'] is List) {
+            for (final hit in decoded['hits'] as List) {
+              final doc = (hit as Map?)?['document'] as Map?;
+              if (doc == null) continue;
+              final permalink = doc['permalink']?.toString() ?? '';
+              final postTitle = doc['post_title']?.toString() ?? '';
+              if (permalink.isEmpty || postTitle.isEmpty) continue;
+              final fullUrl = permalink.startsWith('http')
+                  ? DynamicUrls.rewriteSiteUrl(permalink)
+                  : '$baseUrl$permalink';
+              if (fullUrl.contains('/category/') ||
+                  fullUrl.contains('/tag/') ||
+                  fullUrl.contains('/page/')) {
+                continue;
+              }
+              results.add({
+                'url': fullUrl,
+                'title': _stripHtml(postTitle),
+              });
+            }
+          }
+        }
+      } catch (e) {
+        debugPrint('[VegaMovies] TypeSense search fallback triggered: $e');
+      }
+
+      if (results.isNotEmpty) {
+        debugPrint('[VegaMovies] Found ${results.length} TypeSense results');
+        return results;
+      }
+
+      // 2. Fallback: WordPress ?s= HTML search
+      final searchUrl = '$baseUrl/?s=${Uri.encodeComponent(query)}';
+      debugPrint('[VegaMovies] HTML searching: $searchUrl');
 
       final response = await http.get(
         Uri.parse(searchUrl),
         headers: defaultHeaders,
       ).timeout(const Duration(seconds: 15));
 
-      if (response.statusCode != 200) return results;
+      if (response.statusCode != 200 || DynamicUrls.isParkedOrDeadHtml(response.body)) {
+        return results;
+      }
 
       final html = response.body;
+
+      final posterCardRegex = RegExp(
+        r'<div class="poster-card"[^>]*>[\s\S]*?href="([^"]+)"[\s\S]*?(?:class="poster-title"[^>]*>([^<]+)<|alt="([^"]+)")',
+        caseSensitive: false,
+      );
+      for (final match in posterCardRegex.allMatches(html)) {
+        final rawUrl = match.group(1) ?? '';
+        final rawTitle = (match.group(2) ?? match.group(3) ?? '').trim();
+        if (rawUrl.isNotEmpty && rawTitle.isNotEmpty) {
+          results.add({
+            'url': DynamicUrls.rewriteSiteUrl(rawUrl),
+            'title': _stripHtml(rawTitle),
+          });
+        }
+      }
 
       // Parse article titles and links from search results
       final articleRegex = RegExp(
@@ -54,17 +115,19 @@ class VegaMoviesScraper {
           r'<h2[^>]*>\s*<a\s+href="([^"]+)"[^>]*title="([^"]*)"',
           caseSensitive: false);
 
-      for (final match in articleRegex.allMatches(html)) {
-        results.add({
-          'url': match.group(1)!,
-          'title': match.group(2)!.trim(),
-        });
+      if (results.isEmpty) {
+        for (final match in articleRegex.allMatches(html)) {
+          results.add({
+            'url': DynamicUrls.rewriteSiteUrl(match.group(1)!),
+            'title': match.group(2)!.trim(),
+          });
+        }
       }
 
       if (results.isEmpty) {
         for (final match in simpleLinkRegex.allMatches(html)) {
           results.add({
-            'url': match.group(1)!,
+            'url': DynamicUrls.rewriteSiteUrl(match.group(1)!),
             'title': match.group(2)!.trim(),
           });
         }
@@ -227,6 +290,38 @@ class VegaMoviesScraper {
           for (final downloadUrl in groupLinks) {
             if (isAdUrl(downloadUrl)) continue;
 
+            final lowerDl = downloadUrl.toLowerCase();
+            if (lowerDl.contains('nexdrive') ||
+                lowerDl.contains('nextdrive') ||
+                lowerDl.contains('vgmlink') ||
+                lowerDl.contains('mdrive')) {
+              final eps = await SitePostExtractor.instance
+                  .extractNextdriveEpisodes(downloadUrl);
+              final matched = eps.where((e) {
+                if (e.episodeNumber == episode) return true;
+                if (e.rangeStart != null &&
+                    e.rangeEnd != null &&
+                    episode >= e.rangeStart! &&
+                    episode <= e.rangeEnd!) {
+                  return true;
+                }
+                return e.isComplete;
+              }).toList();
+              final targetEps = matched.isNotEmpty ? matched : eps;
+              for (final ep in targetEps) {
+                if (ep.vcloudUrl.isEmpty || isAdUrl(ep.vcloudUrl)) continue;
+                links.add(ExtractorLink(
+                  sourceName: name,
+                  displayName:
+                      '[$name] ${quality > 0 ? '${quality}p' : 'Unknown'} ${ep.title}',
+                  url: ep.vcloudUrl,
+                  quality: quality,
+                  qualityTags: tags.isNotEmpty ? tags : null,
+                ));
+              }
+              continue;
+            }
+
             links.add(ExtractorLink(
               sourceName: name,
               displayName:
@@ -280,9 +375,9 @@ class VegaMoviesScraper {
           i < allHeadings.length - 1 ? allHeadings[i + 1].start : html.length;
       final sectionHtml = html.substring(startPos, endPos);
 
-      // Extract all href links from this section
+      // Extract all href links from this section (including intermediate NexDrive/FastDL wrappers)
       final linkRegex = RegExp(
-          r'href="(https?://[^"]*(?:vcloud|hubcloud|gdflix|gdlink|driveleech|driveseed|gofile)[^"]*)"',
+          r'href="(https?://[^"]*(?:vcloud|v-cloud|hubcloud|nexdrive|nextdrive|vgmlink|mdrive|unilinks|fxlinks|fastdl|vegadrive|filebee|gdflix|gdlink|driveleech|driveseed|gofile)[^"]*)"',
           caseSensitive: false);
       final downloadLinks = <String>[];
       for (final linkMatch in linkRegex.allMatches(sectionHtml)) {
@@ -305,7 +400,7 @@ class VegaMoviesScraper {
     if (sections.isEmpty) {
       final allLinks = <String>[];
       final linkRegex = RegExp(
-          r'href="(https?://[^"]*(?:vcloud|hubcloud|gdflix|gdlink|driveleech|driveseed|gofile)[^"]*)"',
+          r'href="(https?://[^"]*(?:vcloud|v-cloud|hubcloud|nexdrive|nextdrive|vgmlink|mdrive|unilinks|fxlinks|fastdl|vegadrive|filebee|gdflix|gdlink|driveleech|driveseed|gofile)[^"]*)"',
           caseSensitive: false);
       for (final match in linkRegex.allMatches(html)) {
         final href = match.group(1)!;

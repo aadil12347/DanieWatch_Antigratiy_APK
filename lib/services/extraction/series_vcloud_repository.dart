@@ -1,17 +1,20 @@
 import 'dart:async';
 import 'package:flutter/foundation.dart';
+import 'dynamic_urls.dart';
 import 'site_post_extractor.dart';
 
-/// Represents a single episode of a TV series with all its discovered V-Cloud links
-/// across multiple qualities (480p, 720p, 1080p, 2160p/4K).
+/// Represents a single episode (or episode range / complete pack) of a TV series
+/// with all its discovered V-Cloud links across multiple qualities (480p, 720p, 1080p, 2160p/4K).
 class SeriesVcloudEpisode {
   final int seasonNumber;
   final int episodeNumber;
   final String title;
+  final int? rangeStart;
+  final int? rangeEnd;
+  final bool isComplete;
   String? thumbnailUrl;
 
   /// Map of quality -> V-Cloud URL
-  /// e.g. {'480p': 'https://vcloud.fit/...', '720p': 'https://vcloud.fit/...', '1080p': 'https://vcloud.fit/...'}
   final Map<String, String> vcloudUrls;
 
   /// Alternative fallback URLs (e.g. FastDL mirrors if V-Cloud is unreachable)
@@ -27,6 +30,9 @@ class SeriesVcloudEpisode {
     required this.seasonNumber,
     required this.episodeNumber,
     required this.title,
+    this.rangeStart,
+    this.rangeEnd,
+    this.isComplete = false,
     this.thumbnailUrl,
     Map<String, String>? vcloudUrls,
     Map<String, List<String>>? alternativeUrls,
@@ -56,11 +62,15 @@ class SeriesVcloudEpisode {
     final primaryQuality = vcloudUrls.containsKey(defaultQuality.toLowerCase())
         ? defaultQuality.toLowerCase()
         : (bestQuality ?? '720p');
-    final primaryUrl = vcloudUrls[primaryQuality] ?? (vcloudUrls.values.firstOrNull ?? '');
+    final primaryUrl =
+        vcloudUrls[primaryQuality] ?? (vcloudUrls.values.firstOrNull ?? '');
     return NextdriveEpisode(
       index: episodeNumber,
       title: title,
-      episodeNumber: episodeNumber,
+      episodeNumber: (rangeStart == null && !isComplete) ? episodeNumber : null,
+      rangeStart: rangeStart,
+      rangeEnd: rangeEnd,
+      isComplete: isComplete,
       vcloudUrl: primaryUrl,
       alternativeUrls: alternativeUrls[primaryQuality] ?? [],
       thumbnailUrl: thumbnailUrl,
@@ -79,58 +89,83 @@ class SeriesVcloudEpisode {
 /// In-memory repository that manages all discovered seasons and episodes V-Cloud links
 /// across all post button types (G-Direct, Instant, V-Cloud, Episode Links, Download Now, etc.).
 class SeriesVcloudRepository {
-  static final SeriesVcloudRepository instance = SeriesVcloudRepository._internal();
+  static final SeriesVcloudRepository instance =
+      SeriesVcloudRepository._internal();
   SeriesVcloudRepository._internal();
 
   static const int _maxCachedSeries = 30;
 
-  /// Cache: postUrl/tmdbId -> Map<int seasonNumber, Map<int episodeNumber, SeriesVcloudEpisode>>
+  /// Cache: normalized postUrl -> `Map<int seasonNumber, Map<int episodeKey, SeriesVcloudEpisode>>`
   final Map<String, Map<int, Map<int, SeriesVcloudEpisode>>> _seriesCache = {};
 
   /// Tracks ongoing background crawling futures so concurrent callers await the in-flight crawl
   final Map<String, Future<void>> _crawlingFutures = {};
 
   /// Stream controller to notify UI when new seasons or qualities finish crawling
-  final StreamController<String> _updatesController = StreamController<String>.broadcast();
+  final StreamController<String> _updatesController =
+      StreamController<String>.broadcast();
   Stream<String> get updatesStream => _updatesController.stream;
+
+  static String _normKey(String postKey) =>
+      postKey.isEmpty ? postKey : DynamicUrls.rewriteSiteUrl(postKey);
 
   /// Check whether a season has any extracted episodes in memory
   bool hasSeason(String postKey, int seasonNumber) {
-    final epMap = _seriesCache[postKey]?[seasonNumber];
+    final epMap = _seriesCache[_normKey(postKey)]?[seasonNumber] ??
+        _seriesCache[postKey]?[seasonNumber];
     return epMap != null && epMap.isNotEmpty;
   }
 
-  /// Get all episodes for a specific season, sorted by episode number
-  List<SeriesVcloudEpisode> getEpisodesForSeason(String postKey, int seasonNumber) {
-    final seasonsMap = _seriesCache[postKey];
+  /// Get all episodes for a specific season, sorted chronologically
+  List<SeriesVcloudEpisode> getEpisodesForSeason(
+      String postKey, int seasonNumber) {
+    final seasonsMap = _seriesCache[_normKey(postKey)] ?? _seriesCache[postKey];
     if (seasonsMap == null) return [];
     final epMap = seasonsMap[seasonNumber];
     if (epMap == null) return [];
     final sortedEps = epMap.values.toList()
-      ..sort((a, b) => a.episodeNumber.compareTo(b.episodeNumber));
+      ..sort((a, b) {
+        if (a.isComplete != b.isComplete) return a.isComplete ? 1 : -1;
+        return a.episodeNumber.compareTo(b.episodeNumber);
+      });
     return sortedEps;
   }
 
-  /// Get a specific episode by season and episode number
-  SeriesVcloudEpisode? getEpisode(String postKey, int seasonNumber, int episodeNumber) {
-    return _seriesCache[postKey]?[seasonNumber]?[episodeNumber];
+  /// Get a specific episode by season and episode number (or range containing it)
+  SeriesVcloudEpisode? getEpisode(
+      String postKey, int seasonNumber, int episodeNumber) {
+    final epMap = _seriesCache[_normKey(postKey)]?[seasonNumber] ??
+        _seriesCache[postKey]?[seasonNumber];
+    if (epMap == null) return null;
+    final exact = epMap[episodeNumber];
+    if (exact != null) return exact;
+    for (final ep in epMap.values) {
+      if (ep.rangeStart != null &&
+          ep.rangeEnd != null &&
+          episodeNumber >= ep.rangeStart! &&
+          episodeNumber <= ep.rangeEnd!) {
+        return ep;
+      }
+    }
+    return epMap.values.where((e) => e.isComplete).firstOrNull;
   }
 
   /// Check if a URL is a V-Cloud / HubCloud link (domain-agnostic: matches any TLD)
-  /// Checks for 'vcloud', 'v-cloud', or 'hubcloud' in the URL, ignoring changing TLDs (.fit, .lol, .zip, etc.)
   static bool isVcloudLink(String url) {
     if (url.isEmpty) return false;
     final l = url.toLowerCase();
-    // Exclude social media or ad links
     if (l.contains('telegram') ||
         l.contains('t.me') ||
         l.contains('facebook') ||
         l.contains('twitter') ||
         l.contains('.fans') ||
+        l.contains('signup') ||
         l.contains('whatsapp')) {
       return false;
     }
-    return l.contains('vcloud') || l.contains('v-cloud') || l.contains('hubcloud');
+    return l.contains('vcloud') ||
+        l.contains('v-cloud') ||
+        l.contains('hubcloud');
   }
 
   /// Store an extracted episode link for a given quality
@@ -141,40 +176,53 @@ class SeriesVcloudRepository {
     required String title,
     required String quality,
     required String vcloudUrl,
+    int? rangeStart,
+    int? rangeEnd,
+    bool isComplete = false,
     List<String>? alternativeUrls,
     String? thumbnailUrl,
   }) {
+    if (vcloudUrl.isEmpty) return;
+    final normPost = _normKey(postKey);
     final q = quality.toLowerCase().trim();
-    if (!_seriesCache.containsKey(postKey) &&
+    if (!_seriesCache.containsKey(normPost) &&
         _seriesCache.length >= _maxCachedSeries) {
       _seriesCache.remove(_seriesCache.keys.first);
     }
-    final seasons = _seriesCache.putIfAbsent(postKey, () => {});
+    final seasons = _seriesCache.putIfAbsent(normPost, () => {});
     final episodes = seasons.putIfAbsent(seasonNumber, () => {});
 
-    var ep = episodes[episodeNumber];
+    // Use a collision-free canonical key: single episodeNumber > rangeStart > 9999 (complete)
+    final canonicalKey = isComplete ? 9999 : (rangeStart ?? episodeNumber);
+
+    var ep = episodes[canonicalKey];
     if (ep == null) {
       ep = SeriesVcloudEpisode(
         seasonNumber: seasonNumber,
-        episodeNumber: episodeNumber,
+        episodeNumber: canonicalKey,
         title: title,
+        rangeStart: rangeStart,
+        rangeEnd: rangeEnd,
+        isComplete: isComplete,
         thumbnailUrl: thumbnailUrl,
       );
-      episodes[episodeNumber] = ep;
+      episodes[canonicalKey] = ep;
     }
 
     final isNewVcloud = isVcloudLink(vcloudUrl);
     final existingUrl = ep.vcloudUrls[q];
     final isExistingVcloud = existingUrl != null && isVcloudLink(existingUrl);
 
-    // Prioritize V-Cloud / HubCloud over FastDL / other hosts
     if (existingUrl == null || (isNewVcloud && !isExistingVcloud)) {
       ep.vcloudUrls[q] = vcloudUrl;
       if (existingUrl != null && existingUrl != vcloudUrl) {
         ep.alternativeUrls.putIfAbsent(q, () => []).add(existingUrl);
       }
     } else if (existingUrl != vcloudUrl) {
-      ep.alternativeUrls.putIfAbsent(q, () => []).add(vcloudUrl);
+      final altList = ep.alternativeUrls.putIfAbsent(q, () => []);
+      if (!altList.contains(vcloudUrl)) {
+        altList.add(vcloudUrl);
+      }
     }
 
     if (alternativeUrls != null) {
@@ -187,31 +235,33 @@ class SeriesVcloudRepository {
       }
     }
 
-    if (thumbnailUrl != null && (ep.thumbnailUrl == null || ep.thumbnailUrl!.isEmpty)) {
+    if (thumbnailUrl != null &&
+        (ep.thumbnailUrl == null || ep.thumbnailUrl!.isEmpty)) {
       ep.thumbnailUrl = thumbnailUrl;
     }
   }
 
   /// Crawls all non-batch buttons on the post detail page and extracts all episodes'
   /// V-Cloud links for all seasons and all qualities (720p, 480p, 1080p, etc.).
-  /// Prioritizes [prioritySeason] so the active season displays immediately.
   Future<void> crawlAllSeasonsVcloud({
     required String postUrl,
     int? prioritySeason,
     String? posterUrl,
   }) {
     if (postUrl.isEmpty) return Future.value();
-    final existing = _crawlingFutures[postUrl];
+    final normUrl = _normKey(postUrl);
+    final existing = _crawlingFutures[normUrl];
     if (existing != null) {
-      debugPrint('[SeriesVcloudRepository] Joining in-flight crawl for $postUrl');
+      debugPrint(
+          '[SeriesVcloudRepository] Joining in-flight crawl for $normUrl');
       return existing;
     }
     final future = _doCrawlAllSeasonsVcloud(
-      postUrl: postUrl,
+      postUrl: normUrl,
       prioritySeason: prioritySeason,
       posterUrl: posterUrl,
-    ).whenComplete(() => _crawlingFutures.remove(postUrl));
-    _crawlingFutures[postUrl] = future;
+    ).whenComplete(() => _crawlingFutures.remove(normUrl));
+    _crawlingFutures[normUrl] = future;
     return future;
   }
 
@@ -221,86 +271,76 @@ class SeriesVcloudRepository {
     String? posterUrl,
   }) async {
     try {
-      debugPrint('[SeriesVcloudRepository] Starting universal V-Cloud extraction for $postUrl');
+      debugPrint(
+          '[SeriesVcloudRepository] Starting universal V-Cloud extraction for $postUrl');
       final extractor = SitePostExtractor.instance;
       final buttons = await extractor.extractPostButtons(postUrl);
       if (buttons.isEmpty) return;
 
-      // Filter: strictly all buttons EXCEPT batch zip archives
       final nonBatchButtons = buttons.where((b) => !b.isBatchZip).toList();
-      debugPrint('[SeriesVcloudRepository] Found ${nonBatchButtons.length} non-batch buttons across post');
+      if (nonBatchButtons.isEmpty) return;
 
-      // Group buttons by season
-      final seasonsMap = <int, List<SitePostButton>>{};
-      for (final b in nonBatchButtons) {
-        seasonsMap.putIfAbsent(b.seasonNumber, () => []).add(b);
-      }
+      final allSeasonNums = <int>{
+        for (final b in nonBatchButtons)
+          if (b.seasonNumber > 0) b.seasonNumber,
+      }.toList()
+        ..sort();
+      if (allSeasonNums.isEmpty) return;
 
-      final allSeasonNums = seasonsMap.keys.toList()..sort();
-      final pSeason = prioritySeason ?? (allSeasonNums.isNotEmpty ? allSeasonNums.first : 1);
+      final pSeason = (prioritySeason != null &&
+              allSeasonNums.contains(prioritySeason))
+          ? prioritySeason
+          : allSeasonNums.first;
 
-      // Order seasons: active season first, then remaining seasons
       final orderedSeasons = <int>[pSeason];
       for (final s in allSeasonNums) {
         if (s != pSeason) orderedSeasons.add(s);
       }
 
-      // Process priority season first, then remaining seasons
       for (final sNum in orderedSeasons) {
-        final sButtons = seasonsMap[sNum] ?? [];
-        if (sButtons.isEmpty) continue;
+        final groups = extractor.getSeasonQualityButtonGroups(buttons, sNum);
+        if (groups.isEmpty) continue;
 
-        // Deduplicate buttons by href to avoid redundant HTTP requests
-        final uniqueButtons = <String, SitePostButton>{};
-        for (final b in sButtons) {
-          if (b.href.isNotEmpty && !uniqueButtons.containsKey(b.href)) {
-            uniqueButtons[b.href] = b;
-          }
-        }
+        final allForSeason = nonBatchButtons
+            .where((b) => b.seasonNumber == sNum)
+            .toList();
 
-        // Crawl all non-batch buttons for this season in parallel (G-Direct, V-Cloud, Episode Links, etc.)
-        await Future.wait(uniqueButtons.values.map((btn) async {
-          final q = btn.quality.toLowerCase();
+        await Future.wait(groups.entries.map((entry) async {
+          final q = entry.key;
+          final allForQ = allForSeason
+              .where((b) => b.quality.toLowerCase() == q)
+              .toList();
           try {
-            // If the button href itself is already a direct V-Cloud / HubCloud link:
-            if (isVcloudLink(btn.href)) {
-              storeEpisodeLink(
-                postKey: postUrl,
-                seasonNumber: sNum,
-                episodeNumber: 1,
-                title: 'Episode 1',
-                quality: q,
-                vcloudUrl: btn.href,
-                thumbnailUrl: posterUrl,
-              );
-              return;
-            }
-
-            // Otherwise, it's a Nextdrive / episode selector page
-            final episodes = await extractor.extractNextdriveEpisodes(btn.href);
-            debugPrint('[SeriesVcloudRepository] S$sNum [$q] (${btn.text}) -> Extracted ${episodes.length} episodes from ${btn.href}');
-
+            final episodes = await extractor.extractEpisodesForQualityButtons(
+              entry.value,
+              allSeasonButtonsForQuality: allForQ,
+            );
             for (final ep in episodes) {
-              final epNum = ep.episodeNumber ?? ep.index;
               storeEpisodeLink(
                 postKey: postUrl,
                 seasonNumber: sNum,
-                episodeNumber: epNum,
+                episodeNumber: ep.canonicalEpisodeKey,
                 title: ep.title,
                 quality: q,
                 vcloudUrl: ep.vcloudUrl,
+                rangeStart: ep.rangeStart,
+                rangeEnd: ep.rangeEnd,
+                isComplete: ep.isComplete,
                 alternativeUrls: ep.alternativeUrls,
                 thumbnailUrl: ep.thumbnailUrl ?? posterUrl,
               );
             }
           } catch (e) {
-            debugPrint('[SeriesVcloudRepository] Error extracting S$sNum button "${btn.text}": $e');
+            debugPrint(
+                '[SeriesVcloudRepository] Error extracting S$sNum [$q]: $e');
           }
         }));
 
         _updatesController.add(postUrl);
-        debugPrint('[SeriesVcloudRepository] Season $sNum V-Cloud links stored: '
-            '${getEpisodesForSeason(postUrl, sNum).length} episodes');
+        debugPrint(
+          '[SeriesVcloudRepository] Season $sNum V-Cloud links stored: '
+          '${getEpisodesForSeason(postUrl, sNum).length} episodes',
+        );
       }
     } catch (e) {
       debugPrint('[SeriesVcloudRepository] Error in crawlAllSeasonsVcloud: $e');
@@ -317,14 +357,16 @@ class SeriesVcloudRepository {
     final ep = getEpisode(postKey, seasonNumber, episodeNumber);
     if (ep == null || !ep.hasAnyVcloudUrl) return null;
 
-    final quality = (preferredQuality != null && ep.vcloudUrls.containsKey(preferredQuality.toLowerCase()))
+    final quality = (preferredQuality != null &&
+            ep.vcloudUrls.containsKey(preferredQuality.toLowerCase()))
         ? preferredQuality.toLowerCase()
         : ep.bestQuality!;
 
-    // Check if already resolved in memory
     final cachedStream = ep.resolvedStreams[quality];
-    if (cachedStream?.canStreamOnline == true && cachedStream?.onlineStreamUrl != null) {
-      debugPrint('[SeriesVcloudRepository] Returning cached online stream for S$seasonNumber E$episodeNumber [$quality]');
+    if (cachedStream?.canStreamOnline == true &&
+        cachedStream?.onlineStreamUrl != null) {
+      debugPrint(
+          '[SeriesVcloudRepository] Returning cached online stream for S$seasonNumber E$episodeNumber [$quality]');
       return cachedStream!.onlineStreamUrl!;
     }
 

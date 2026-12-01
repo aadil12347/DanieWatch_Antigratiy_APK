@@ -4,7 +4,9 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
 import 'package:daniewatch_app/core/theme/app_theme.dart';
+import '../../../services/extraction/movie_site_scraper_service.dart';
 import '../../providers/detail_provider.dart';
+import '../../providers/manifest_provider.dart';
 import 'details_styles.dart';
 
 /// Builds a virtualized 3-column SliverGrid of "More Like This" recommendations.
@@ -141,17 +143,27 @@ class DetailsMoreLikeThisRail extends ConsumerWidget {
   }
 }
 
-class _MoreLikeThisPosterCard extends StatelessWidget {
+class _MoreLikeThisPosterCard extends ConsumerWidget {
   final MoreLikeThisCardData item;
 
   const _MoreLikeThisPosterCard({required this.item});
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
+    final directPoster = item.posterUrl;
+    final resolvedPoster = (directPoster != null && directPoster.isNotEmpty)
+        ? directPoster
+        : ref
+            .watch(posterUrlProvider('${item.id}_${item.mediaType}'))
+            .valueOrNull;
+
     return RepaintBoundary(
       child: DetailPressable(
         scaleDown: 0.96,
         onTap: () {
+          if (item.postUrl != null && item.postUrl!.isNotEmpty) {
+            MovieSiteScraperService.instance.setPostUrl(item.id, item.postUrl!);
+          }
           context.push('/details/${item.mediaType}/${item.id}');
         },
         child: Column(
@@ -172,9 +184,9 @@ class _MoreLikeThisPosterCard extends StatelessWidget {
                 child: Stack(
                   fit: StackFit.expand,
                   children: [
-                    if (item.posterUrl != null && item.posterUrl!.isNotEmpty)
+                    if (resolvedPoster != null && resolvedPoster.isNotEmpty)
                       CachedNetworkImage(
-                        imageUrl: item.posterUrl!,
+                        imageUrl: resolvedPoster,
                         fit: BoxFit.cover,
                         memCacheWidth: 260,
                         fadeInDuration: const Duration(milliseconds: 160),
