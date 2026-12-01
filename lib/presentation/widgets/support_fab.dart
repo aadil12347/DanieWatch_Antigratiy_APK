@@ -189,10 +189,15 @@ class _SupportFABState extends ConsumerState<SupportFAB>
       valueListenable: _position,
       builder: (context, pos, child) {
         // Clamp display position
+        // Guard against tiny windows (PiP / split-screen) where the max bound
+        // would fall below the min bound and make `clamp` throw.
         final minY = padding.top + _edgePadding;
-        final maxY = screenSize.height - padding.bottom - _fabSize - 120;
+        final rawMaxY = screenSize.height - padding.bottom - _fabSize - 120;
+        final maxY = rawMaxY < minY ? minY : rawMaxY;
+        final rawMaxX = screenSize.width - _fabSize - _edgePadding;
+        final maxX = rawMaxX < _edgePadding ? _edgePadding : rawMaxX;
         final clampedY = pos.dy.clamp(minY, maxY);
-        final clampedX = pos.dx.clamp(_edgePadding, screenSize.width - _fabSize - _edgePadding);
+        final clampedX = pos.dx.clamp(_edgePadding, maxX);
 
         return Positioned(
           left: clampedX,
