@@ -394,24 +394,28 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
               final isAdminVal = isAdmin;
               if (isAdminVal) {
                 final adminUnread = ref.watch(adminUnreadCountProvider);
+                final blockedCount = ref.watch(bannedUserIdsProvider).length;
                 return SettingsTile(
-                  icon: Icons.inbox_rounded,
+                  icon: Icons.support_agent_rounded,
                   title: 'Support Inbox',
-                  infoText: 'View & manage user support requests',
-                  accentColor: const Color(0xFF059669),
+                  infoText: blockedCount > 0
+                      ? 'Manage user chats · $blockedCount blocked'
+                      : 'View & manage user support requests',
+                  accentColor: AppColors.primary,
                   trailing: adminUnread > 0
                       ? Container(
                           padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
                           decoration: BoxDecoration(
-                            color: const Color(0xFF059669).withValues(alpha: 0.2),
+                            color: AppColors.primary.withValues(alpha: 0.18),
                             borderRadius: BorderRadius.circular(10),
+                            border: Border.all(color: AppColors.glassBorderRed),
                           ),
                           child: Text(
                             '$adminUnread',
                             style: GoogleFonts.inter(
                               fontSize: 11,
                               fontWeight: FontWeight.w700,
-                              color: const Color(0xFF059669),
+                              color: AppColors.primaryOnGlass,
                             ),
                           ),
                         )
@@ -422,22 +426,23 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
               final unreadCount = ref.watch(userUnreadCountProvider);
               return SettingsTile(
                 icon: Icons.support_agent_rounded,
-                title: 'Requests',
+                title: 'Support Chat',
                 infoText: 'Submit content requests or report issues',
-                accentColor: const Color(0xFF059669),
+                accentColor: AppColors.primary,
                 trailing: unreadCount > 0
                     ? Container(
                         padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
                         decoration: BoxDecoration(
-                          color: const Color(0xFF059669).withValues(alpha: 0.2),
+                          color: AppColors.primary.withValues(alpha: 0.18),
                           borderRadius: BorderRadius.circular(10),
+                          border: Border.all(color: AppColors.glassBorderRed),
                         ),
                         child: Text(
                           '$unreadCount',
                           style: GoogleFonts.inter(
                             fontSize: 11,
                             fontWeight: FontWeight.w700,
-                            color: const Color(0xFF059669),
+                            color: AppColors.primaryOnGlass,
                           ),
                         ),
                       )

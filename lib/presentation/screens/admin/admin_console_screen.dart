@@ -4,8 +4,9 @@ import 'package:google_fonts/google_fonts.dart';
 import 'package:go_router/go_router.dart';
 import 'package:daniewatch_app/core/theme/app_theme.dart';
 import '../../providers/admin_provider.dart';
+import '../../providers/support_provider.dart';
 
-/// Admin Controls Hub — redesigned with 3 main action cards.
+/// Admin Controls Hub — redesigned with main action cards.
 class AdminConsoleScreen extends ConsumerWidget {
   const AdminConsoleScreen({super.key});
 
@@ -13,6 +14,8 @@ class AdminConsoleScreen extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final latestCountAsync = ref.watch(notificationEntriesProvider('newly_added'));
     final recentCountAsync = ref.watch(notificationEntriesProvider('recently_released'));
+    final unreadSupportCount = ref.watch(adminUnreadCountProvider);
+    final blockedCount = ref.watch(bannedUserIdsProvider).length;
 
     return Scaffold(
       backgroundColor: AppColors.background,
@@ -132,6 +135,22 @@ class AdminConsoleScreen extends ConsumerWidget {
 
             const SizedBox(height: 32),
 
+            // ── Support & Moderation ─────────────────────────────
+            _buildSectionTitle('SUPPORT & MODERATION'),
+            const SizedBox(height: 12),
+
+            _ActionCard(
+              icon: Icons.support_agent_rounded,
+              title: 'Support Inbox',
+              subtitle: blockedCount > 0
+                  ? 'Reply to users · $blockedCount blocked'
+                  : 'Reply to users & manage blocked accounts',
+              gradient: const [AppColors.primary, AppColors.primaryHover],
+              badge: unreadSupportCount > 0 ? '$unreadSupportCount new' : null,
+              onTap: () => context.push('/support-inbox'),
+            ),
+
+            const SizedBox(height: 32),
 
             // ── Admin Settings ───────────────────────────────────
             _buildSectionTitle('SETTINGS'),

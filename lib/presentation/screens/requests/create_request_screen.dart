@@ -1,28 +1,55 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:go_router/go_router.dart';
 import '../../../core/theme/app_theme.dart';
 import '../../../core/utils/toast_utils.dart';
+import '../../../domain/models/support_ban.dart';
 import '../../providers/support_provider.dart';
 
 class CreateRequestScreen extends ConsumerStatefulWidget {
   const CreateRequestScreen({super.key});
 
   @override
-  ConsumerState<CreateRequestScreen> createState() => _CreateRequestScreenState();
+  ConsumerState<CreateRequestScreen> createState() =>
+      _CreateRequestScreenState();
 }
 
 class _CreateRequestScreenState extends ConsumerState<CreateRequestScreen> {
   final _messageController = TextEditingController();
-  String _selectedCategory = 'add_movie_series'; // Default category
+  String _selectedCategory = 'add_movie_series';
   bool _isSubmitting = false;
 
   static const _categories = [
-    {'value': 'add_movie_series', 'label': 'Add Movie or Series', 'icon': Icons.movie_filter_rounded, 'color': Color(0xFF7C3AED)},
-    {'value': 'bug_report', 'label': 'Bug Report', 'icon': Icons.bug_report_rounded, 'color': Color(0xFFEF4444)},
-    {'value': 'feature_request', 'label': 'Feature Request', 'icon': Icons.lightbulb_rounded, 'color': Color(0xFFF59E0B)},
-    {'value': 'other', 'label': 'Other', 'icon': Icons.chat_bubble_rounded, 'color': Color(0xFF6B7280)},
+    (
+      value: 'add_movie_series',
+      label: 'Movie / Series',
+      subtitle: 'Request new title',
+      icon: Icons.movie_filter_rounded,
+      color: AppColors.primaryOnGlass,
+    ),
+    (
+      value: 'bug_report',
+      label: 'Bug Report',
+      subtitle: 'Playback or app issue',
+      icon: Icons.bug_report_rounded,
+      color: AppColors.error,
+    ),
+    (
+      value: 'feature_request',
+      label: 'Feature Idea',
+      subtitle: 'Suggest improvement',
+      icon: Icons.lightbulb_rounded,
+      color: AppColors.warning,
+    ),
+    (
+      value: 'other',
+      label: 'Other Help',
+      subtitle: 'General question',
+      icon: Icons.chat_bubble_rounded,
+      color: Color(0xFF38BDF8),
+    ),
   ];
 
   @override
@@ -32,18 +59,33 @@ class _CreateRequestScreenState extends ConsumerState<CreateRequestScreen> {
   }
 
   Future<void> _submit() async {
-    // Validate message
-    if (_messageController.text.trim().isEmpty) {
-      CustomToast.show(context, 'Please enter a message', type: ToastType.error);
+    final ban = ref.read(currentUserBanProvider).valueOrNull;
+    if (ban != null) {
+      CustomToast.show(
+        context,
+        'You are blocked from creating support requests.',
+        type: ToastType.error,
+      );
       return;
     }
 
+    final message = _messageController.text.trim();
+    if (message.isEmpty) {
+      CustomToast.show(
+        context,
+        'Please write a message first',
+        type: ToastType.error,
+      );
+      return;
+    }
+
+    HapticFeedback.lightImpact();
     setState(() => _isSubmitting = true);
 
-    final message = _messageController.text.trim();
-    // Use first line or first 80 chars as subject
-    final firstLine = message.contains('\n') ? message.split('\n').first : message;
-    final subject = firstLine.length > 80 ? '${firstLine.substring(0, 80)}...' : firstLine;
+    final firstLine =
+        message.contains('\n') ? message.split('\n').first : message;
+    final subject =
+        firstLine.length > 80 ? '${firstLine.substring(0, 80)}...' : firstLine;
 
     final service = ref.read(supportServiceProvider);
     final ticket = await service.createTicket(
@@ -55,210 +97,313 @@ class _CreateRequestScreenState extends ConsumerState<CreateRequestScreen> {
     if (!mounted) return;
 
     if (ticket != null) {
-      CustomToast.show(context, 'Request submitted!', type: ToastType.success);
-      context.push('/requests/chat/${ticket.id}');
+      CustomToast.show(context, 'Request sent!', type: ToastType.success);
+      context.pushReplacement('/requests/chat/${ticket.id}');
     } else {
       setState(() => _isSubmitting = false);
-      CustomToast.show(context, 'Failed to submit request', type: ToastType.error);
+      ref.read(banRefreshTickProvider.notifier).state++;
+      CustomToast.show(
+        context,
+        'Could not submit request. Please try again.',
+        type: ToastType.error,
+      );
+    }
+  }
+
+  void _navigateBack() {
+    if (context.canPop()) {
+      context.pop();
+    } else {
+      context.go('/requests');
     }
   }
 
   @override
   Widget build(BuildContext context) {
+    final currentBan = ref.watch(currentUserBanProvider).valueOrNull;
+
     return PopScope(
       canPop: false,
       onPopInvokedWithResult: (didPop, _) {
         if (didPop) return;
-        if (context.canPop()) {
-          context.pop();
-        } else {
-          context.go('/requests');
-        }
+        _navigateBack();
       },
       child: Scaffold(
         backgroundColor: AppColors.background,
         appBar: AppBar(
+          backgroundColor: AppColors.surface,
+          surfaceTintColor: Colors.transparent,
+          elevation: 0,
           leading: IconButton(
-            icon: const Icon(Icons.arrow_back_ios_new_rounded),
-            onPressed: () {
-              if (context.canPop()) {
-                context.pop();
-              } else {
-                context.go('/requests');
-              }
-            },
+            icon: const Icon(Icons.arrow_back_ios_new_rounded, size: 19),
+            onPressed: _navigateBack,
           ),
           title: Text(
-            'New Request',
-            style: GoogleFonts.plusJakartaSans(fontWeight: FontWeight.w800),
-          ),
-          backgroundColor: Colors.transparent,
-          elevation: 0,
-        ),
-      body: SingleChildScrollView(
-        padding: const EdgeInsets.symmetric(horizontal: 20),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            const SizedBox(height: 16),
-
-            // ── Category Selection ─────────────────────────────────
-            _buildLabel('Category', required: true),
-            const SizedBox(height: 10),
-            _buildCategorySelector(),
-            const SizedBox(height: 24),
-
-            // ── Message ────────────────────────────────────────────
-            _buildLabel('Message', required: true),
-            const SizedBox(height: 10),
-            _buildTextField(
-              controller: _messageController,
-              hint: _getHintForCategory(_selectedCategory),
-              maxLines: 6,
+            'New Support Request',
+            style: GoogleFonts.plusJakartaSans(
+              fontSize: 17.5,
+              fontWeight: FontWeight.w800,
+              letterSpacing: -0.3,
             ),
-            const SizedBox(height: 32),
+          ),
+          bottom: const PreferredSize(
+            preferredSize: Size.fromHeight(1),
+            child: Divider(height: 1, thickness: 1, color: AppColors.divider),
+          ),
+        ),
+        body: currentBan != null
+            ? _buildBlockedState(currentBan)
+            : SingleChildScrollView(
+                padding: const EdgeInsets.fromLTRB(18, 18, 18, 36),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'WHAT DO YOU NEED HELP WITH?',
+                      style: GoogleFonts.inter(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w700,
+                        color: AppColors.textMuted,
+                        letterSpacing: 0.8,
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    _buildCategoryGrid(),
+                    const SizedBox(height: 24),
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        Text(
+                          'YOUR MESSAGE',
+                          style: GoogleFonts.inter(
+                            fontSize: 11,
+                            fontWeight: FontWeight.w700,
+                            color: AppColors.textMuted,
+                            letterSpacing: 0.8,
+                          ),
+                        ),
+                        ValueListenableBuilder<TextEditingValue>(
+                          valueListenable: _messageController,
+                          builder: (_, val, __) => Text(
+                            '${val.text.trim().length} chars',
+                            style: GoogleFonts.inter(
+                              fontSize: 11,
+                              color: AppColors.textHint,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 10),
+                    _buildMessageInput(),
+                    const SizedBox(height: 24),
+                    _buildSubmitButton(),
+                  ],
+                ),
+              ),
+      ),
+    );
+  }
 
-            // ── Submit Button ──────────────────────────────────────
-            _buildSubmitButton(),
-            const SizedBox(height: 40),
-          ],
+  Widget _buildBlockedState(SupportBan ban) {
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(32),
+        child: Container(
+          padding: const EdgeInsets.all(24),
+          decoration: BoxDecoration(
+            color: AppColors.surface,
+            borderRadius: BorderRadius.circular(20),
+            border: Border.all(color: AppColors.glassBorderRed),
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Container(
+                width: 64,
+                height: 64,
+                decoration: BoxDecoration(
+                  color: AppColors.errorBg,
+                  shape: BoxShape.circle,
+                  border: Border.all(color: AppColors.glassBorderRed),
+                ),
+                child: const Icon(
+                  Icons.block_rounded,
+                  size: 32,
+                  color: AppColors.primaryOnGlass,
+                ),
+              ),
+              const SizedBox(height: 16),
+              Text(
+                'Support Access Restricted',
+                style: GoogleFonts.plusJakartaSans(
+                  fontSize: 18,
+                  fontWeight: FontWeight.w800,
+                  color: AppColors.textPrimary,
+                ),
+              ),
+              const SizedBox(height: 8),
+              Text(
+                ban.reason.isNotEmpty
+                    ? 'You have been blocked from contacting support.\nReason: ${ban.reason}'
+                    : 'You have been blocked from creating new support requests or sending messages.',
+                textAlign: TextAlign.center,
+                style: GoogleFonts.inter(
+                  fontSize: 13.5,
+                  color: AppColors.textSecondary,
+                  height: 1.5,
+                ),
+              ),
+              const SizedBox(height: 20),
+              OutlinedButton(
+                onPressed: _navigateBack,
+                style: OutlinedButton.styleFrom(
+                  foregroundColor: AppColors.textPrimary,
+                  side: const BorderSide(color: AppColors.rimMedium),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 24,
+                    vertical: 12,
+                  ),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                ),
+                child: Text(
+                  'Go Back',
+                  style: GoogleFonts.inter(fontWeight: FontWeight.w600),
+                ),
+              ),
+            ],
+          ),
         ),
       ),
+    );
+  }
+
+  Widget _buildCategoryGrid() {
+    return GridView.builder(
+      shrinkWrap: true,
+      physics: const NeverScrollableScrollPhysics(),
+      gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+        crossAxisCount: 2,
+        mainAxisSpacing: 10,
+        crossAxisSpacing: 10,
+        childAspectRatio: 2.05,
       ),
+      itemCount: _categories.length,
+      itemBuilder: (_, idx) {
+        final cat = _categories[idx];
+        final active = _selectedCategory == cat.value;
+        return GestureDetector(
+          onTap: () {
+            HapticFeedback.selectionClick();
+            setState(() => _selectedCategory = cat.value);
+          },
+          child: AnimatedContainer(
+            duration: AppMotion.fast,
+            curve: AppMotion.easeOut,
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+            decoration: BoxDecoration(
+              color: active
+                  ? cat.color.withValues(alpha: 0.12)
+                  : AppColors.surfaceElevated,
+              borderRadius: BorderRadius.circular(15),
+              border: Border.all(
+                color: active
+                    ? cat.color.withValues(alpha: 0.6)
+                    : AppColors.rimSubtle,
+                width: active ? 1.4 : 1,
+              ),
+            ),
+            child: Row(
+              children: [
+                Container(
+                  width: 34,
+                  height: 34,
+                  decoration: BoxDecoration(
+                    color: cat.color.withValues(alpha: active ? 0.2 : 0.12),
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  child: Icon(cat.icon, size: 18, color: cat.color),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      Text(
+                        cat.label,
+                        style: GoogleFonts.plusJakartaSans(
+                          fontSize: 13,
+                          fontWeight: FontWeight.w700,
+                          color: AppColors.textPrimary,
+                        ),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                      const SizedBox(height: 1),
+                      Text(
+                        cat.subtitle,
+                        style: GoogleFonts.inter(
+                          fontSize: 10.5,
+                          color: AppColors.textMuted,
+                        ),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+        );
+      },
     );
   }
 
   String _getHintForCategory(String category) {
     switch (category) {
       case 'add_movie_series':
-        return 'e.g. Please add "The Dark Knight" or "Breaking Bad Season 5"';
+        return 'Example: Please add "Interstellar (2014)" or "Breaking Bad Season 5"...';
       case 'bug_report':
-        return 'Describe the bug you encountered...';
+        return 'Tell us what happened, which movie/screen, and any error shown...';
       case 'feature_request':
-        return 'Describe the feature you\'d like to see...';
+        return 'Share the feature or improvement you would love to see...';
       default:
-        return 'Describe your request in detail...';
+        return 'Write your question or message for the DanieWatch team...';
     }
   }
 
-  Widget _buildLabel(String text, {bool required = false}) {
-    return Row(
-      children: [
-        Text(
-          text,
-          style: GoogleFonts.plusJakartaSans(
-            fontSize: 13,
-            fontWeight: FontWeight.w700,
-            color: AppColors.textSecondary,
-            letterSpacing: 0.5,
-          ),
-        ),
-        if (required)
-          Text(
-            ' *',
-            style: GoogleFonts.inter(
-              fontSize: 13,
-              fontWeight: FontWeight.w700,
-              color: AppColors.error,
-            ),
-          ),
-      ],
-    );
-  }
-
-  Widget _buildCategorySelector() {
-    return AnimatedContainer(
-      duration: const Duration(milliseconds: 300),
-      decoration: BoxDecoration(
-        color: AppColors.surfaceElevated,
-        borderRadius: BorderRadius.circular(14),
-        border: Border.all(
-          color: Colors.white.withValues(alpha: 0.04),
-          width: 1,
-        ),
-      ),
-      child: DropdownButtonHideUnderline(
-        child: ButtonTheme(
-          alignedDropdown: true,
-          child: DropdownButton<String>(
-            value: _selectedCategory,
-            isExpanded: true,
-            dropdownColor: AppColors.surfaceElevated,
-            borderRadius: BorderRadius.circular(14),
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
-            icon: const Icon(
-              Icons.keyboard_arrow_down_rounded,
-              color: AppColors.textSecondary,
-            ),
-            items: _categories.map((cat) {
-              final color = cat['color'] as Color;
-              return DropdownMenuItem<String>(
-                value: cat['value'] as String,
-                child: Row(
-                  children: [
-                    Container(
-                      padding: const EdgeInsets.all(6),
-                      decoration: BoxDecoration(
-                        color: color.withValues(alpha: 0.15),
-                        borderRadius: BorderRadius.circular(8),
-                      ),
-                      child: Icon(
-                        cat['icon'] as IconData,
-                        size: 16,
-                        color: color,
-                      ),
-                    ),
-                    const SizedBox(width: 12),
-                    Text(
-                      cat['label'] as String,
-                      style: GoogleFonts.inter(
-                        fontSize: 14,
-                        fontWeight: FontWeight.w500,
-                        color: AppColors.textPrimary,
-                      ),
-                    ),
-                  ],
-                ),
-              );
-            }).toList(),
-            onChanged: (value) {
-              if (value != null) {
-                setState(() {
-                  _selectedCategory = value;
-                });
-              }
-            },
-          ),
-        ),
-      ),
-    );
-  }
-
-  Widget _buildTextField({
-    required TextEditingController controller,
-    required String hint,
-    int maxLines = 1,
-  }) {
+  Widget _buildMessageInput() {
     return Container(
       decoration: BoxDecoration(
         color: AppColors.surfaceElevated,
-        borderRadius: BorderRadius.circular(14),
-        border: Border.all(color: Colors.white.withValues(alpha: 0.04)),
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: AppColors.rimSubtle),
       ),
       child: TextField(
-        controller: controller,
-        maxLines: maxLines,
+        controller: _messageController,
+        maxLines: 6,
+        minLines: 5,
+        textCapitalization: TextCapitalization.sentences,
         style: GoogleFonts.inter(
-          fontSize: 14,
+          fontSize: 14.5,
           color: AppColors.textPrimary,
+          height: 1.5,
         ),
         decoration: InputDecoration(
-          hintText: hint,
+          hintText: _getHintForCategory(_selectedCategory),
           hintStyle: GoogleFonts.inter(
-            fontSize: 14,
+            fontSize: 13.5,
             color: AppColors.textHint,
+            height: 1.45,
           ),
           border: InputBorder.none,
+          enabledBorder: InputBorder.none,
+          focusedBorder: InputBorder.none,
+          filled: false,
           contentPadding: const EdgeInsets.all(16),
         ),
       ),
@@ -266,58 +411,75 @@ class _CreateRequestScreenState extends ConsumerState<CreateRequestScreen> {
   }
 
   Widget _buildSubmitButton() {
-    return GestureDetector(
-      onTap: _isSubmitting ? null : _submit,
-      child: AnimatedContainer(
-        duration: const Duration(milliseconds: 200),
-        width: double.infinity,
-        padding: const EdgeInsets.symmetric(vertical: 16),
-        decoration: BoxDecoration(
-          gradient: LinearGradient(
-            colors: _isSubmitting
-                ? [AppColors.textMuted, AppColors.textHint]
-                : [const Color(0xFF059669), const Color(0xFF047857)],
-            begin: Alignment.topLeft,
-            end: Alignment.bottomRight,
-          ),
-          borderRadius: BorderRadius.circular(14),
-          boxShadow: _isSubmitting
-              ? []
-              : [
-                  BoxShadow(
-                    color: const Color(0xFF059669).withValues(alpha: 0.3),
-                    blurRadius: 12,
-                    offset: const Offset(0, 4),
-                  ),
-                ],
-        ),
-        child: Center(
-          child: _isSubmitting
-              ? const SizedBox(
-                  width: 20,
-                  height: 20,
-                  child: CircularProgressIndicator(
-                    color: Colors.white,
-                    strokeWidth: 2,
-                  ),
-                )
-              : Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    const Icon(Icons.send_rounded, color: Colors.white, size: 18),
-                    const SizedBox(width: 8),
-                    Text(
-                      'Submit Request',
-                      style: GoogleFonts.inter(
-                        fontSize: 15,
-                        fontWeight: FontWeight.w600,
-                        color: Colors.white,
+    return ValueListenableBuilder<TextEditingValue>(
+      valueListenable: _messageController,
+      builder: (_, value, __) {
+        final canSubmit = value.text.trim().isNotEmpty && !_isSubmitting;
+        return GestureDetector(
+          onTap: canSubmit ? _submit : null,
+          child: AnimatedContainer(
+            duration: AppMotion.fast,
+            width: double.infinity,
+            padding: const EdgeInsets.symmetric(vertical: 15),
+            decoration: BoxDecoration(
+              gradient: canSubmit
+                  ? const LinearGradient(
+                      colors: [AppColors.primary, AppColors.primaryHover],
+                      begin: Alignment.topLeft,
+                      end: Alignment.bottomRight,
+                    )
+                  : null,
+              color: canSubmit ? null : AppColors.surfaceElevated,
+              borderRadius: BorderRadius.circular(15),
+              border: Border.all(
+                color: canSubmit
+                    ? AppColors.glassHighlightRed
+                    : AppColors.rimSubtle,
+              ),
+              boxShadow: canSubmit
+                  ? const [
+                      BoxShadow(
+                        color: AppColors.primaryGlow,
+                        blurRadius: 16,
+                        offset: Offset(0, 4),
                       ),
+                    ]
+                  : null,
+            ),
+            child: Center(
+              child: _isSubmitting
+                  ? const SizedBox(
+                      width: 20,
+                      height: 20,
+                      child: CircularProgressIndicator(
+                        color: Colors.white,
+                        strokeWidth: 2.2,
+                      ),
+                    )
+                  : Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          Icons.send_rounded,
+                          color: canSubmit ? Colors.white : AppColors.textHint,
+                          size: 18,
+                        ),
+                        const SizedBox(width: 8),
+                        Text(
+                          'Start Conversation',
+                          style: GoogleFonts.plusJakartaSans(
+                            fontSize: 15,
+                            fontWeight: FontWeight.w700,
+                            color:
+                                canSubmit ? Colors.white : AppColors.textHint,
+                          ),
+                        ),
+                      ],
                     ),
-                  ],
-                ),
-        ),
-      ),
+            ),
+          ),
+        );
+      },
     );
   }
 }

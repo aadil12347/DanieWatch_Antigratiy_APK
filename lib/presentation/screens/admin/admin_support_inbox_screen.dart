@@ -6,6 +6,7 @@ import 'package:go_router/go_router.dart';
 import 'package:cached_network_image/cached_network_image.dart';
 import '../../../core/theme/app_theme.dart';
 import '../../../core/utils/toast_utils.dart';
+import '../../../domain/models/support_ban.dart';
 import '../../../domain/models/support_ticket.dart';
 import '../../providers/support_provider.dart';
 
@@ -19,10 +20,30 @@ class AdminSupportInboxScreen extends ConsumerStatefulWidget {
 
 class _AdminSupportInboxScreenState
     extends ConsumerState<AdminSupportInboxScreen> {
-  String _categoryFilter = 'all';
+  final _searchController = TextEditingController();
+  String _searchQuery = '';
   String _statusFilter = 'all';
+  String _categoryFilter = 'all';
   bool _selectionMode = false;
   final Set<String> _selectedIds = {};
+
+  static const _statusTabs = [
+    ('all', 'All'),
+    ('unread', 'Unread'),
+    ('new', 'New'),
+    ('pending', 'Pending'),
+    ('completed', 'Completed'),
+    ('rejected', 'Rejected'),
+    ('blocked', 'Blocked'),
+  ];
+
+  static const _categoryOptions = [
+    ('all', 'All Types'),
+    ('add_movie_series', 'Movie / Series'),
+    ('bug_report', 'Bug'),
+    ('feature_request', 'Feature'),
+    ('other', 'Other'),
+  ];
 
   @override
   void initState() {
@@ -32,29 +53,52 @@ class _AdminSupportInboxScreenState
     });
   }
 
-  static const _categoryFilters = [
-    {'value': 'all', 'label': 'All Categories'},
-    {'value': 'add_movie_series', 'label': 'Movie / Series'},
-    {'value': 'add_movie', 'label': 'Movie'},
-    {'value': 'add_tv_show', 'label': 'TV Show'},
-    {'value': 'bug_report', 'label': 'Bug'},
-    {'value': 'feature_request', 'label': 'Feature'},
-    {'value': 'other', 'label': 'Other'},
-  ];
+  @override
+  void dispose() {
+    _searchController.dispose();
+    super.dispose();
+  }
 
-  static const _statusFilters = [
-    {'value': 'all', 'label': 'All Status'},
-    {'value': 'new', 'label': 'New'},
-    {'value': 'open', 'label': 'Open'},
-    {'value': 'pending', 'label': 'Pending'},
-    {'value': 'completed', 'label': 'Completed'},
-    {'value': 'rejected', 'label': 'Rejected'},
-  ];
-
-  List<SupportTicket> _applyFilters(List<SupportTicket> tickets) {
+  List<SupportTicket> _applyFilters(
+    List<SupportTicket> tickets,
+    Set<String> bannedIds,
+  ) {
+    final q = _searchQuery.trim().toLowerCase();
     return tickets.where((t) {
-      if (_categoryFilter != 'all' && t.category != _categoryFilter) return false;
-      if (_statusFilter != 'all' && t.status != _statusFilter) return false;
+      if (_categoryFilter != 'all') {
+        if (_categoryFilter == 'add_movie_series') {
+          if (t.category != 'add_movie_series' &&
+              t.category != 'add_movie' &&
+              t.category != 'add_tv_show') {
+            return false;
+          }
+        } else if (t.category != _categoryFilter) {
+          return false;
+        }
+      }
+
+      switch (_statusFilter) {
+        case 'unread':
+          if (!t.unreadByAdmin) return false;
+          break;
+        case 'blocked':
+          if (!bannedIds.contains(t.userId)) return false;
+          break;
+        case 'all':
+          break;
+        default:
+          if (t.status != _statusFilter) return false;
+      }
+
+      if (q.isNotEmpty) {
+        final inSubject = t.subject.toLowerCase().contains(q);
+        final inPreview =
+            (t.lastMessagePreview ?? '').toLowerCase().contains(q);
+        final inUser = (t.username ?? '').toLowerCase().contains(q);
+        final inEmail = (t.userEmail ?? '').toLowerCase().contains(q);
+        if (!inSubject && !inPreview && !inUser && !inEmail) return false;
+      }
+
       return true;
     }).toList();
   }
@@ -72,36 +116,36 @@ class _AdminSupportInboxScreenState
 
   void _selectAll(List<SupportTicket> tickets) {
     setState(() {
-      if (_selectedIds.length == tickets.length) {
+      if (_selectedIds.length == tickets.length && tickets.isNotEmpty) {
         _selectedIds.clear();
         _selectionMode = false;
       } else {
-        _selectedIds.addAll(tickets.map((t) => t.id));
+        _selectedIds
+          ..clear()
+          ..addAll(tickets.map((t) => t.id));
       }
     });
   }
 
   Future<void> _bulkChangeStatus(String newStatus) async {
     if (_selectedIds.isEmpty) return;
-    final service = ref.read(supportServiceProvider);
-    final success = await service.bulkUpdateStatus(
-      _selectedIds.toList(),
-      newStatus,
-    );
-    if (mounted) {
-      if (success) {
-        CustomToast.show(
-          context,
-          'Updated ${_selectedIds.length} request(s)',
-          type: ToastType.success,
-        );
-        setState(() {
-          _selectedIds.clear();
-          _selectionMode = false;
-        });
-      } else {
-        CustomToast.show(context, 'Failed to update', type: ToastType.error);
-      }
+    final count = _selectedIds.length;
+    final success = await ref
+        .read(supportServiceProvider)
+        .bulkUpdateStatus(_selectedIds.toList(), newStatus);
+    if (!mounted) return;
+    if (success) {
+      CustomToast.show(
+        context,
+        'Updated $count conversation${count > 1 ? 's' : ''}',
+        type: ToastType.success,
+      );
+      setState(() {
+        _selectedIds.clear();
+        _selectionMode = false;
+      });
+    } else {
+      CustomToast.show(context, 'Failed to update', type: ToastType.error);
     }
   }
 
@@ -112,13 +156,16 @@ class _AdminSupportInboxScreenState
       context: context,
       builder: (context) => AlertDialog(
         backgroundColor: AppColors.surfaceElevated,
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(20),
+          side: const BorderSide(color: AppColors.rimMedium),
+        ),
         title: Text(
-          'Bulk Reply (${_selectedIds.length} requests)',
+          'Bulk Reply (${_selectedIds.length})',
           style: GoogleFonts.plusJakartaSans(
             fontWeight: FontWeight.w700,
             color: AppColors.textPrimary,
-            fontSize: 18,
+            fontSize: 17,
           ),
         ),
         content: TextField(
@@ -126,29 +173,46 @@ class _AdminSupportInboxScreenState
           maxLines: 4,
           style: GoogleFonts.inter(color: AppColors.textPrimary, fontSize: 14),
           decoration: InputDecoration(
-            hintText: 'Type your reply...',
+            hintText: 'Write reply to send to all selected chats...',
             hintStyle: GoogleFonts.inter(color: AppColors.textHint),
             filled: true,
-            fillColor: AppColors.surface,
+            fillColor: AppColors.input,
             border: OutlineInputBorder(
-              borderRadius: BorderRadius.circular(12),
-              borderSide: BorderSide.none,
+              borderRadius: BorderRadius.circular(14),
+              borderSide: const BorderSide(color: AppColors.rimSubtle),
+            ),
+            enabledBorder: OutlineInputBorder(
+              borderRadius: BorderRadius.circular(14),
+              borderSide: const BorderSide(color: AppColors.rimSubtle),
+            ),
+            focusedBorder: OutlineInputBorder(
+              borderRadius: BorderRadius.circular(14),
+              borderSide: const BorderSide(color: AppColors.primary),
             ),
           ),
         ),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(context),
-            child: Text('Cancel', style: GoogleFonts.inter(color: AppColors.textMuted)),
-          ),
-          TextButton(
-            onPressed: () => Navigator.pop(context, controller.text.trim()),
             child: Text(
-              'Send',
-              style: GoogleFonts.inter(
-                color: const Color(0xFF059669),
-                fontWeight: FontWeight.w600,
+              'Cancel',
+              style: GoogleFonts.inter(color: AppColors.textSecondary),
+            ),
+          ),
+          ElevatedButton(
+            onPressed: () => Navigator.pop(context, controller.text.trim()),
+            style: ElevatedButton.styleFrom(
+              backgroundColor: AppColors.primary,
+              foregroundColor: Colors.white,
+              minimumSize: const Size(0, 40),
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(12),
               ),
+            ),
+            child: Text(
+              'Send All',
+              style: GoogleFonts.inter(fontWeight: FontWeight.w700),
             ),
           ),
         ],
@@ -157,22 +221,23 @@ class _AdminSupportInboxScreenState
     controller.dispose();
 
     if (result != null && result.isNotEmpty) {
-      final service = ref.read(supportServiceProvider);
-      final success = await service.bulkReply(_selectedIds.toList(), result);
-      if (mounted) {
-        if (success) {
-          CustomToast.show(
-            context,
-            'Replied to ${_selectedIds.length} request(s)',
-            type: ToastType.success,
-          );
-          setState(() {
-            _selectedIds.clear();
-            _selectionMode = false;
-          });
-        } else {
-          CustomToast.show(context, 'Failed to send', type: ToastType.error);
-        }
+      final count = _selectedIds.length;
+      final success = await ref
+          .read(supportServiceProvider)
+          .bulkReply(_selectedIds.toList(), result);
+      if (!mounted) return;
+      if (success) {
+        CustomToast.show(
+          context,
+          'Replied to $count conversation${count > 1 ? 's' : ''}',
+          type: ToastType.success,
+        );
+        setState(() {
+          _selectedIds.clear();
+          _selectionMode = false;
+        });
+      } else {
+        CustomToast.show(context, 'Failed to send', type: ToastType.error);
       }
     }
   }
@@ -185,33 +250,48 @@ class _AdminSupportInboxScreenState
       context: context,
       builder: (context) => AlertDialog(
         backgroundColor: AppColors.surfaceElevated,
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(20),
+          side: const BorderSide(color: AppColors.rimMedium),
+        ),
         title: Text(
-          'Delete $count request${count > 1 ? 's' : ''}?',
+          'Delete $count conversation${count > 1 ? 's' : ''}?',
           style: GoogleFonts.plusJakartaSans(
             fontWeight: FontWeight.w700,
             color: AppColors.textPrimary,
           ),
         ),
         content: Text(
-          'These requests will be removed from your admin view only.',
+          'This permanently deletes ${count > 1 ? 'these conversations' : 'this conversation'} and all messages.',
           style: GoogleFonts.inter(
-            fontSize: 14,
-            color: AppColors.textMuted,
-            height: 1.5,
+            fontSize: 13.5,
+            color: AppColors.textSecondary,
+            height: 1.45,
           ),
         ),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(context, false),
-            child: Text('Cancel', style: GoogleFonts.inter(color: AppColors.textMuted)),
+            child: Text(
+              'Cancel',
+              style: GoogleFonts.inter(color: AppColors.textSecondary),
+            ),
           ),
-          TextButton(
+          ElevatedButton(
             onPressed: () => Navigator.pop(context, true),
-            child: Text('Delete', style: GoogleFonts.inter(
-              color: const Color(0xFFEF4444),
-              fontWeight: FontWeight.w600,
-            )),
+            style: ElevatedButton.styleFrom(
+              backgroundColor: AppColors.primary,
+              foregroundColor: Colors.white,
+              minimumSize: const Size(0, 40),
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(12),
+              ),
+            ),
+            child: Text(
+              'Delete',
+              style: GoogleFonts.inter(fontWeight: FontWeight.w700),
+            ),
           ),
         ],
       ),
@@ -219,23 +299,184 @@ class _AdminSupportInboxScreenState
 
     if (confirmed != true || !mounted) return;
 
-    final idsToHide = _selectedIds.toList();
-    final service = ref.read(supportServiceProvider);
-    await service.hideTickets(idsToHide, isAdmin: true);
-    await loadHiddenTicketIds(ref, isAdmin: true);
+    final ok = await ref
+        .read(supportServiceProvider)
+        .deleteTickets(_selectedIds.toList());
+    ref.invalidate(allTicketsProvider);
 
-    if (mounted) {
-      CustomToast.show(context, 'Removed $count request${count > 1 ? 's' : ''} from admin view', type: ToastType.success);
+    if (!mounted) return;
+    if (ok) {
+      CustomToast.show(
+        context,
+        'Deleted $count conversation${count > 1 ? 's' : ''}',
+        type: ToastType.success,
+      );
       setState(() {
         _selectedIds.clear();
         _selectionMode = false;
       });
+    } else {
+      CustomToast.show(
+        context,
+        'Failed to delete conversation(s)',
+        type: ToastType.error,
+      );
     }
+  }
+
+  Future<void> _quickBlockOrUnblockTicketOwner(
+    SupportTicket ticket,
+    bool isCurrentlyBlocked,
+  ) async {
+    final targetName = ticket.username != null && ticket.username!.isNotEmpty
+        ? '@${ticket.username}'
+        : (ticket.userEmail ?? 'this user');
+
+    if (isCurrentlyBlocked) {
+      final res = await ref.read(supportServiceProvider).unbanUser(
+            userId: ticket.userId,
+            ticketId: ticket.id,
+          );
+      if (!mounted) return;
+      if (res.success) {
+        ref.read(banRefreshTickProvider.notifier).state++;
+        CustomToast.show(
+          context,
+          '$targetName unblocked',
+          type: ToastType.success,
+        );
+      } else {
+        CustomToast.show(
+          context,
+          res.errorMessage ?? 'Could not unblock user.',
+          type: ToastType.error,
+        );
+      }
+      return;
+    }
+
+    final reasonCtrl = TextEditingController();
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: AppColors.surfaceElevated,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(20),
+          side: const BorderSide(color: AppColors.rimMedium),
+        ),
+        title: Text(
+          'Block $targetName?',
+          style: GoogleFonts.plusJakartaSans(
+            fontSize: 16.5,
+            fontWeight: FontWeight.w700,
+            color: AppColors.textPrimary,
+          ),
+        ),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              'They will be unable to send messages or open new support requests until unblocked.',
+              style: GoogleFonts.inter(
+                fontSize: 13,
+                color: AppColors.textSecondary,
+                height: 1.4,
+              ),
+            ),
+            const SizedBox(height: 14),
+            TextField(
+              controller: reasonCtrl,
+              style: GoogleFonts.inter(
+                fontSize: 13.5,
+                color: AppColors.textPrimary,
+              ),
+              decoration: InputDecoration(
+                hintText: 'Reason (optional)...',
+                hintStyle: GoogleFonts.inter(color: AppColors.textHint),
+                filled: true,
+                fillColor: AppColors.input,
+                contentPadding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 10,
+                ),
+                border: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(12),
+                  borderSide: const BorderSide(color: AppColors.rimSubtle),
+                ),
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: Text(
+              'Cancel',
+              style: GoogleFonts.inter(color: AppColors.textSecondary),
+            ),
+          ),
+          ElevatedButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            style: ElevatedButton.styleFrom(
+              backgroundColor: AppColors.primary,
+              foregroundColor: Colors.white,
+              minimumSize: const Size(0, 40),
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(12),
+              ),
+            ),
+            child: Text(
+              'Block User',
+              style: GoogleFonts.inter(fontWeight: FontWeight.w700),
+            ),
+          ),
+        ],
+      ),
+    );
+    final reason = reasonCtrl.text.trim();
+    reasonCtrl.dispose();
+
+    if (confirmed != true || !mounted) return;
+    final res = await ref.read(supportServiceProvider).banUser(
+          userId: ticket.userId,
+          reason: reason,
+          ticketId: ticket.id,
+          username: ticket.username,
+          email: ticket.userEmail,
+          avatarUrl: ticket.userAvatarUrl,
+        );
+    if (!mounted) return;
+    if (res.success) {
+      ref.read(banRefreshTickProvider.notifier).state++;
+      CustomToast.show(
+        context,
+        '$targetName blocked from support chat',
+        type: ToastType.success,
+      );
+    } else {
+      CustomToast.show(
+        context,
+        res.errorMessage ?? 'Could not block user.',
+        type: ToastType.error,
+      );
+    }
+  }
+
+  void _showBlockedUsersSheet() {
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (_) => const _BlockedUsersManagerSheet(),
+    );
   }
 
   @override
   Widget build(BuildContext context) {
     final ticketsAsync = ref.watch(allTicketsProvider);
+    final bannedIds = ref.watch(bannedUserIdsProvider);
 
     return PopScope(
       canPop: false,
@@ -254,188 +495,429 @@ class _AdminSupportInboxScreenState
       },
       child: Scaffold(
         backgroundColor: AppColors.background,
-        appBar: _buildAppBar(ticketsAsync),
+        appBar: _buildAppBar(ticketsAsync, bannedIds.length),
         body: Column(
           children: [
-            // Filter bar
-            _buildFilterBar(),
-
-            // Ticket list
+            _buildSearchAndFilters(
+              ticketsAsync.valueOrNull ?? const [],
+              bannedIds,
+            ),
             Expanded(
               child: ticketsAsync.when(
                 loading: () => const Center(
-                  child: CircularProgressIndicator(color: AppColors.primary),
+                  child: CircularProgressIndicator(
+                    color: AppColors.primary,
+                    strokeWidth: 2.5,
+                  ),
                 ),
                 error: (e, _) => Center(
-                  child: Text('Error: $e', style: const TextStyle(color: AppColors.textMuted)),
+                  child: Text(
+                    'Error: $e',
+                    style: const TextStyle(color: AppColors.textMuted),
+                  ),
                 ),
                 data: (tickets) {
-                  final filtered = _applyFilters(tickets);
+                  final filtered = _applyFilters(tickets, bannedIds);
                   if (filtered.isEmpty) {
                     return _buildEmptyState();
                   }
                   return ListView.builder(
-                    padding: const EdgeInsets.fromLTRB(16, 8, 16, 100),
+                    padding: const EdgeInsets.fromLTRB(16, 6, 16, 100),
                     itemCount: filtered.length,
-                    itemBuilder: (context, index) => _AdminTicketCard(
-                      ticket: filtered[index],
-                      isSelected: _selectedIds.contains(filtered[index].id),
-                      selectionMode: _selectionMode,
-                      onTap: () {
-                        if (_selectionMode) {
-                          _toggleSelection(filtered[index].id);
-                        } else {
-                          context.push('/requests/chat/${filtered[index].id}');
-                        }
-                      },
-                      onLongPress: () {
-                        if (!_selectionMode) {
-                          HapticFeedback.mediumImpact();
-                          setState(() => _selectionMode = true);
-                        }
-                        _toggleSelection(filtered[index].id);
-                      },
-                    ),
+                    itemBuilder: (context, index) {
+                      final ticket = filtered[index];
+                      final isBlocked = bannedIds.contains(ticket.userId);
+                      return _AdminTicketCard(
+                        ticket: ticket,
+                        isSelected: _selectedIds.contains(ticket.id),
+                        selectionMode: _selectionMode,
+                        isUserBlocked: isBlocked,
+                        onTap: () {
+                          if (_selectionMode) {
+                            _toggleSelection(ticket.id);
+                          } else {
+                            context.push('/requests/chat/${ticket.id}');
+                          }
+                        },
+                        onLongPress: () {
+                          if (!_selectionMode) {
+                            HapticFeedback.mediumImpact();
+                            setState(() => _selectionMode = true);
+                          }
+                          _toggleSelection(ticket.id);
+                        },
+                        onQuickBlockToggle: () =>
+                            _quickBlockOrUnblockTicketOwner(ticket, isBlocked),
+                      );
+                    },
                   );
                 },
               ),
             ),
-
-            // Bulk action bar
-            if (_selectionMode && _selectedIds.isNotEmpty) _buildBulkActionBar(),
+            if (_selectionMode && _selectedIds.isNotEmpty)
+              _buildBulkActionBar(),
           ],
         ),
       ),
     );
   }
 
-  PreferredSizeWidget _buildAppBar(AsyncValue<List<SupportTicket>> ticketsAsync) {
-    final totalCount = ticketsAsync.whenOrNull(data: (t) => t.length) ?? 0;
+  PreferredSizeWidget _buildAppBar(
+    AsyncValue<List<SupportTicket>> ticketsAsync,
+    int blockedCount,
+  ) {
+    final tickets = ticketsAsync.valueOrNull ?? const [];
+    final totalCount = tickets.length;
+    final unreadCount = tickets.where((t) => t.unreadByAdmin).length;
 
     return AppBar(
+      backgroundColor: AppColors.surface,
+      surfaceTintColor: Colors.transparent,
+      elevation: 0,
       leading: IconButton(
-        icon: const Icon(Icons.arrow_back_ios_new_rounded),
+        icon: Icon(
+          _selectionMode ? Icons.close_rounded : Icons.arrow_back_ios_new_rounded,
+          size: _selectionMode ? 22 : 19,
+        ),
         onPressed: () {
           if (_selectionMode) {
             setState(() {
               _selectionMode = false;
               _selectedIds.clear();
             });
+          } else if (context.canPop()) {
+            context.pop();
           } else {
-            if (context.canPop()) {
-              context.pop();
-            } else {
-              context.go('/profile');
-            }
+            context.go('/profile');
           }
         },
       ),
       title: _selectionMode
           ? Text(
               '${_selectedIds.length} selected',
-              style: GoogleFonts.plusJakartaSans(fontWeight: FontWeight.w700),
+              style: GoogleFonts.plusJakartaSans(
+                fontSize: 17,
+                fontWeight: FontWeight.w800,
+              ),
             )
           : Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text(
                   'Support Inbox',
-                  style: GoogleFonts.plusJakartaSans(fontWeight: FontWeight.w800),
+                  style: GoogleFonts.plusJakartaSans(
+                    fontSize: 17.5,
+                    fontWeight: FontWeight.w800,
+                    letterSpacing: -0.3,
+                  ),
                 ),
                 Text(
-                  '$totalCount request${totalCount == 1 ? '' : 's'}',
+                  unreadCount > 0
+                      ? '$totalCount chats · $unreadCount unread'
+                      : '$totalCount conversation${totalCount == 1 ? '' : 's'}',
                   style: GoogleFonts.inter(
-                    fontSize: 12,
+                    fontSize: 11.5,
                     color: AppColors.textMuted,
                   ),
                 ),
               ],
             ),
-      actions: [
-        if (_selectionMode)
-          IconButton(
-            icon: const Icon(Icons.select_all_rounded),
-            onPressed: () {
-              final tickets = ref.read(allTicketsProvider).valueOrNull ?? [];
-              _selectAll(_applyFilters(tickets));
-            },
-            tooltip: 'Select All',
-          ),
-        if (_selectionMode)
-          IconButton(
-            icon: const Icon(Icons.close_rounded),
-            onPressed: () {
-              setState(() {
-                _selectionMode = false;
-                _selectedIds.clear();
-              });
-            },
-          ),
-      ],
-      backgroundColor: Colors.transparent,
-      elevation: 0,
-    );
-  }
-
-  Widget _buildFilterBar() {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-      child: Row(
-        children: [
-          Expanded(child: _buildDropdown(_categoryFilter, _categoryFilters, (v) {
-            setState(() => _categoryFilter = v);
-          })),
-          const SizedBox(width: 10),
-          Expanded(child: _buildDropdown(_statusFilter, _statusFilters, (v) {
-            setState(() => _statusFilter = v);
-          })),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildDropdown(
-    String value,
-    List<Map<String, String>> items,
-    ValueChanged<String> onChanged,
-  ) {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 12),
-      decoration: BoxDecoration(
-        color: AppColors.surfaceElevated,
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: Colors.white.withValues(alpha: 0.04)),
-      ),
-      child: DropdownButtonHideUnderline(
-        child: DropdownButton<String>(
-          value: value,
-          isExpanded: true,
-          dropdownColor: AppColors.surfaceElevated,
-          borderRadius: BorderRadius.circular(12),
-          style: GoogleFonts.inter(
-            fontSize: 12,
-            fontWeight: FontWeight.w500,
-            color: AppColors.textPrimary,
-          ),
-          icon: const Icon(Icons.keyboard_arrow_down_rounded,
-              color: AppColors.textMuted, size: 18),
-          items: items.map((item) {
-            return DropdownMenuItem<String>(
-              value: item['value'],
-              child: Text(
-                item['label']!,
-                style: GoogleFonts.inter(
-                  fontSize: 12,
-                  fontWeight: FontWeight.w500,
-                  color: AppColors.textPrimary,
+      actions: _selectionMode
+          ? [
+              IconButton(
+                icon: const Icon(Icons.select_all_rounded),
+                tooltip: 'Select All',
+                onPressed: () {
+                  final list = ref.read(allTicketsProvider).valueOrNull ?? [];
+                  final bannedIds = ref.read(bannedUserIdsProvider);
+                  _selectAll(_applyFilters(list, bannedIds));
+                },
+              ),
+            ]
+          : [
+              Padding(
+                padding: const EdgeInsets.only(right: 12),
+                child: GestureDetector(
+                  onTap: _showBlockedUsersSheet,
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 11,
+                      vertical: 7,
+                    ),
+                    decoration: BoxDecoration(
+                      color: blockedCount > 0
+                          ? AppColors.errorBg
+                          : AppColors.surfaceElevated,
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(
+                        color: blockedCount > 0
+                            ? AppColors.glassBorderRed
+                            : AppColors.rimSubtle,
+                      ),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          Icons.block_rounded,
+                          size: 15,
+                          color: blockedCount > 0
+                              ? AppColors.primaryOnGlass
+                              : AppColors.textSecondary,
+                        ),
+                        const SizedBox(width: 5),
+                        Text(
+                          'Blocked',
+                          style: GoogleFonts.inter(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w700,
+                            color: blockedCount > 0
+                                ? AppColors.primaryOnGlass
+                                : AppColors.textSecondary,
+                          ),
+                        ),
+                        if (blockedCount > 0) ...[
+                          const SizedBox(width: 5),
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 5.5,
+                              vertical: 1,
+                            ),
+                            decoration: BoxDecoration(
+                              color: AppColors.primary,
+                              borderRadius: BorderRadius.circular(10),
+                            ),
+                            child: Text(
+                              '$blockedCount',
+                              style: GoogleFonts.inter(
+                                fontSize: 10,
+                                fontWeight: FontWeight.w800,
+                                color: Colors.white,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
                 ),
               ),
-            );
-          }).toList(),
-          onChanged: (v) {
-            if (v != null) onChanged(v);
-          },
-        ),
+            ],
+      bottom: const PreferredSize(
+        preferredSize: Size.fromHeight(1),
+        child: Divider(height: 1, thickness: 1, color: AppColors.divider),
+      ),
+    );
+  }
+
+  Widget _buildSearchAndFilters(
+    List<SupportTicket> allTickets,
+    Set<String> bannedIds,
+  ) {
+    int countFor(String key) {
+      switch (key) {
+        case 'all':
+          return allTickets.length;
+        case 'unread':
+          return allTickets.where((t) => t.unreadByAdmin).length;
+        case 'blocked':
+          return allTickets.where((t) => bannedIds.contains(t.userId)).length;
+        default:
+          return allTickets.where((t) => t.status == key).length;
+      }
+    }
+
+    return Container(
+      color: AppColors.background,
+      padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
+      child: Column(
+        children: [
+          // Search field + Category dropdown chip
+          Row(
+            children: [
+              Expanded(
+                child: Container(
+                  height: 42,
+                  decoration: BoxDecoration(
+                    color: AppColors.surfaceElevated,
+                    borderRadius: BorderRadius.circular(13),
+                    border: Border.all(color: AppColors.rimSubtle),
+                  ),
+                  child: TextField(
+                    controller: _searchController,
+                    onChanged: (v) => setState(() => _searchQuery = v),
+                    style: GoogleFonts.inter(
+                      fontSize: 13.5,
+                      color: AppColors.textPrimary,
+                    ),
+                    decoration: InputDecoration(
+                      hintText: 'Search @user, email, or topic...',
+                      hintStyle: GoogleFonts.inter(
+                        fontSize: 13,
+                        color: AppColors.textHint,
+                      ),
+                      prefixIcon: const Icon(
+                        Icons.search_rounded,
+                        size: 18,
+                        color: AppColors.textMuted,
+                      ),
+                      suffixIcon: _searchQuery.isNotEmpty
+                          ? IconButton(
+                              icon: const Icon(
+                                Icons.close_rounded,
+                                size: 16,
+                                color: AppColors.textMuted,
+                              ),
+                              onPressed: () {
+                                _searchController.clear();
+                                setState(() => _searchQuery = '');
+                              },
+                            )
+                          : null,
+                      border: InputBorder.none,
+                      enabledBorder: InputBorder.none,
+                      focusedBorder: InputBorder.none,
+                      filled: false,
+                      contentPadding: const EdgeInsets.symmetric(vertical: 10),
+                      isDense: true,
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              PopupMenuButton<String>(
+                tooltip: 'Filter by category',
+                color: AppColors.surfaceElevated,
+                surfaceTintColor: Colors.transparent,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(14),
+                  side: const BorderSide(color: AppColors.rimMedium),
+                ),
+                onSelected: (v) => setState(() => _categoryFilter = v),
+                itemBuilder: (_) => _categoryOptions
+                    .map(
+                      (opt) => PopupMenuItem<String>(
+                        value: opt.$1,
+                        child: Row(
+                          children: [
+                            Expanded(
+                              child: Text(
+                                opt.$2,
+                                style: GoogleFonts.inter(
+                                  fontSize: 13.5,
+                                  fontWeight: _categoryFilter == opt.$1
+                                      ? FontWeight.w700
+                                      : FontWeight.w500,
+                                  color: _categoryFilter == opt.$1
+                                      ? AppColors.primaryOnGlass
+                                      : AppColors.textPrimary,
+                                ),
+                              ),
+                            ),
+                            if (_categoryFilter == opt.$1)
+                              const Icon(
+                                Icons.check_rounded,
+                                size: 16,
+                                color: AppColors.primaryOnGlass,
+                              ),
+                          ],
+                        ),
+                      ),
+                    )
+                    .toList(),
+                child: Container(
+                  height: 42,
+                  padding: const EdgeInsets.symmetric(horizontal: 11),
+                  decoration: BoxDecoration(
+                    color: _categoryFilter != 'all'
+                        ? AppColors.primary.withValues(alpha: 0.14)
+                        : AppColors.surfaceElevated,
+                    borderRadius: BorderRadius.circular(13),
+                    border: Border.all(
+                      color: _categoryFilter != 'all'
+                          ? AppColors.glassBorderRed
+                          : AppColors.rimSubtle,
+                    ),
+                  ),
+                  child: Icon(
+                    Icons.tune_rounded,
+                    size: 18,
+                    color: _categoryFilter != 'all'
+                        ? AppColors.primaryOnGlass
+                        : AppColors.textSecondary,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          // Status pill strip
+          SizedBox(
+            height: 34,
+            child: ListView.separated(
+              scrollDirection: Axis.horizontal,
+              itemCount: _statusTabs.length,
+              separatorBuilder: (_, __) => const SizedBox(width: 7),
+              itemBuilder: (_, idx) {
+                final (key, label) = _statusTabs[idx];
+                final active = _statusFilter == key;
+                final count = countFor(key);
+                final isBlockedTab = key == 'blocked';
+
+                return GestureDetector(
+                  onTap: () => setState(() => _statusFilter = key),
+                  child: AnimatedContainer(
+                    duration: AppMotion.fast,
+                    padding: const EdgeInsets.symmetric(horizontal: 11),
+                    alignment: Alignment.center,
+                    decoration: BoxDecoration(
+                      color: active
+                          ? (isBlockedTab
+                              ? AppColors.errorBg
+                              : AppColors.primary.withValues(alpha: 0.16))
+                          : AppColors.surfaceElevated,
+                      borderRadius: BorderRadius.circular(20),
+                      border: Border.all(
+                        color: active
+                            ? AppColors.glassBorderRed
+                            : AppColors.rimSubtle,
+                      ),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          label,
+                          style: GoogleFonts.inter(
+                            fontSize: 12,
+                            fontWeight:
+                                active ? FontWeight.w700 : FontWeight.w500,
+                            color: active
+                                ? AppColors.primaryOnGlass
+                                : AppColors.textSecondary,
+                          ),
+                        ),
+                        if (count > 0) ...[
+                          const SizedBox(width: 5),
+                          Text(
+                            '$count',
+                            style: GoogleFonts.inter(
+                              fontSize: 10.5,
+                              fontWeight: FontWeight.w700,
+                              color: active
+                                  ? AppColors.primaryOnGlass
+                                  : AppColors.textMuted,
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                );
+              },
+            ),
+          ),
+        ],
       ),
     );
   }
@@ -443,40 +925,42 @@ class _AdminSupportInboxScreenState
   Widget _buildBulkActionBar() {
     return Container(
       padding: EdgeInsets.fromLTRB(
-        12, 10, 12,
+        12,
+        10,
+        12,
         MediaQuery.of(context).padding.bottom + 10,
       ),
-      decoration: BoxDecoration(
-        color: AppColors.surfaceElevated,
-        border: Border(top: BorderSide(color: Colors.white.withValues(alpha: 0.06))),
+      decoration: const BoxDecoration(
+        color: AppColors.surface,
+        border: Border(top: BorderSide(color: AppColors.divider)),
       ),
       child: Row(
         children: [
           _BulkActionButton(
             icon: Icons.swap_horiz_rounded,
             label: 'Status',
-            color: const Color(0xFF3B82F6),
-            onTap: () => _showStatusPicker(),
+            color: const Color(0xFF38BDF8),
+            onTap: _showStatusPicker,
           ),
           const SizedBox(width: 8),
           _BulkActionButton(
             icon: Icons.reply_all_rounded,
             label: 'Reply',
-            color: const Color(0xFF059669),
+            color: AppColors.success,
             onTap: _showBulkReplyDialog,
           ),
           const SizedBox(width: 8),
           _BulkActionButton(
             icon: Icons.delete_outline_rounded,
             label: 'Delete',
-            color: const Color(0xFFEF4444),
+            color: AppColors.primaryOnGlass,
             onTap: _deleteSelected,
           ),
           const SizedBox(width: 8),
           _BulkActionButton(
             icon: Icons.deselect_rounded,
             label: 'Clear',
-            color: AppColors.textMuted,
+            color: AppColors.textSecondary,
             onTap: () {
               setState(() {
                 _selectedIds.clear();
@@ -492,41 +976,45 @@ class _AdminSupportInboxScreenState
   void _showStatusPicker() {
     showModalBottomSheet(
       context: context,
-      backgroundColor: AppColors.surfaceElevated,
+      backgroundColor: AppColors.surface,
       shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+        borderRadius: BorderRadius.vertical(top: Radius.circular(22)),
       ),
       builder: (context) => Padding(
-        padding: const EdgeInsets.all(20),
+        padding: EdgeInsets.fromLTRB(
+          20,
+          12,
+          20,
+          MediaQuery.of(context).padding.bottom + 16,
+        ),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Center(
               child: Container(
-                width: 40,
+                width: 36,
                 height: 4,
                 decoration: BoxDecoration(
-                  color: AppColors.textHint,
+                  color: AppColors.rimBright,
                   borderRadius: BorderRadius.circular(2),
                 ),
               ),
             ),
             const SizedBox(height: 16),
             Text(
-              'Change Status (${_selectedIds.length} requests)',
+              'Change Status (${_selectedIds.length})',
               style: GoogleFonts.plusJakartaSans(
                 fontSize: 16,
                 fontWeight: FontWeight.w700,
                 color: AppColors.textPrimary,
               ),
             ),
-            const SizedBox(height: 16),
-            _statusOption('new', 'New', const Color(0xFF3B82F6)),
-            _statusOption('pending', 'Pending', const Color(0xFFF59E0B)),
-            _statusOption('completed', 'Completed', const Color(0xFF10B981)),
-            _statusOption('rejected', 'Rejected', const Color(0xFFEF4444)),
-            SizedBox(height: MediaQuery.of(context).padding.bottom),
+            const SizedBox(height: 12),
+            _statusOption('new', 'New', const Color(0xFF38BDF8)),
+            _statusOption('pending', 'Pending', AppColors.warning),
+            _statusOption('completed', 'Completed', AppColors.success),
+            _statusOption('rejected', 'Rejected', AppColors.error),
           ],
         ),
       ),
@@ -536,15 +1024,15 @@ class _AdminSupportInboxScreenState
   Widget _statusOption(String value, String label, Color color) {
     return ListTile(
       leading: Container(
-        width: 12,
-        height: 12,
+        width: 11,
+        height: 11,
         decoration: BoxDecoration(color: color, shape: BoxShape.circle),
       ),
       title: Text(
         label,
         style: GoogleFonts.inter(
-          fontSize: 15,
-          fontWeight: FontWeight.w500,
+          fontSize: 14.5,
+          fontWeight: FontWeight.w600,
           color: AppColors.textPrimary,
         ),
       ),
@@ -558,25 +1046,44 @@ class _AdminSupportInboxScreenState
 
   Widget _buildEmptyState() {
     return Center(
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          const Icon(Icons.inbox_rounded, size: 48, color: AppColors.textHint),
-          const SizedBox(height: 16),
-          Text(
-            'No requests found',
-            style: GoogleFonts.plusJakartaSans(
-              fontSize: 16,
-              fontWeight: FontWeight.w600,
-              color: AppColors.textMuted,
+      child: Padding(
+        padding: const EdgeInsets.all(32),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Container(
+              width: 68,
+              height: 68,
+              decoration: BoxDecoration(
+                color: AppColors.surfaceElevated,
+                shape: BoxShape.circle,
+                border: Border.all(color: AppColors.rimSubtle),
+              ),
+              child: const Icon(
+                Icons.inbox_rounded,
+                size: 32,
+                color: AppColors.textMuted,
+              ),
             ),
-          ),
-          const SizedBox(height: 4),
-          Text(
-            'Try adjusting your filters',
-            style: GoogleFonts.inter(fontSize: 13, color: AppColors.textHint),
-          ),
-        ],
+            const SizedBox(height: 14),
+            Text(
+              'No matching conversations',
+              style: GoogleFonts.plusJakartaSans(
+                fontSize: 16,
+                fontWeight: FontWeight.w700,
+                color: AppColors.textPrimary,
+              ),
+            ),
+            const SizedBox(height: 4),
+            Text(
+              'Try clearing your search or switching filters',
+              style: GoogleFonts.inter(
+                fontSize: 13,
+                color: AppColors.textMuted,
+              ),
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -588,21 +1095,29 @@ class _AdminTicketCard extends StatelessWidget {
   final SupportTicket ticket;
   final bool isSelected;
   final bool selectionMode;
+  final bool isUserBlocked;
   final VoidCallback onTap;
   final VoidCallback onLongPress;
+  final VoidCallback onQuickBlockToggle;
 
   const _AdminTicketCard({
     required this.ticket,
     required this.isSelected,
     required this.selectionMode,
+    required this.isUserBlocked,
     required this.onTap,
     required this.onLongPress,
+    required this.onQuickBlockToggle,
   });
 
   @override
   Widget build(BuildContext context) {
+    final initial = (ticket.username != null && ticket.username!.isNotEmpty)
+        ? ticket.username![0].toUpperCase()
+        : '?';
+
     return Container(
-      margin: const EdgeInsets.only(bottom: 10),
+      margin: const EdgeInsets.only(bottom: 9),
       child: Material(
         color: Colors.transparent,
         borderRadius: BorderRadius.circular(16),
@@ -610,108 +1125,110 @@ class _AdminTicketCard extends StatelessWidget {
           onTap: onTap,
           onLongPress: onLongPress,
           borderRadius: BorderRadius.circular(16),
-          splashColor: ticket.categoryColor.withValues(alpha: 0.08),
+          splashColor: AppColors.primary.withValues(alpha: 0.08),
           child: AnimatedContainer(
-            duration: const Duration(milliseconds: 200),
+            duration: AppMotion.fast,
             padding: const EdgeInsets.all(14),
             decoration: BoxDecoration(
               color: isSelected
-                  ? ticket.categoryColor.withValues(alpha: 0.08)
+                  ? AppColors.primary.withValues(alpha: 0.1)
                   : AppColors.surfaceElevated,
               borderRadius: BorderRadius.circular(16),
               border: Border.all(
                 color: isSelected
-                    ? ticket.categoryColor.withValues(alpha: 0.4)
-                    : ticket.unreadByAdmin
-                        ? const Color(0xFF059669).withValues(alpha: 0.3)
-                        : Colors.white.withValues(alpha: 0.04),
+                    ? AppColors.primary.withValues(alpha: 0.55)
+                    : isUserBlocked
+                        ? AppColors.glassBorderRed
+                        : ticket.unreadByAdmin
+                            ? AppColors.primary.withValues(alpha: 0.35)
+                            : AppColors.rimSubtle,
+                width: isSelected ? 1.4 : 1,
               ),
             ),
             child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                // Selection checkbox or avatar
                 if (selectionMode)
                   Padding(
-                    padding: const EdgeInsets.only(right: 12),
+                    padding: const EdgeInsets.only(right: 12, top: 8),
                     child: AnimatedContainer(
-                      duration: const Duration(milliseconds: 200),
+                      duration: AppMotion.fast,
                       width: 22,
                       height: 22,
                       decoration: BoxDecoration(
-                        color: isSelected
-                            ? ticket.categoryColor
-                            : Colors.transparent,
-                        borderRadius: BorderRadius.circular(6),
+                        color:
+                            isSelected ? AppColors.primary : Colors.transparent,
+                        borderRadius: BorderRadius.circular(7),
                         border: Border.all(
                           color: isSelected
-                              ? ticket.categoryColor
-                              : AppColors.textHint,
-                          width: 1.5,
+                              ? AppColors.primary
+                              : AppColors.textMuted,
+                          width: 1.6,
                         ),
                       ),
                       child: isSelected
-                          ? const Icon(Icons.check_rounded, size: 14, color: Colors.white)
+                          ? const Icon(
+                              Icons.check_rounded,
+                              size: 14,
+                              color: Colors.white,
+                            )
                           : null,
                     ),
                   )
                 else
-                  // User avatar
-                  Container(
-                    width: 36,
-                    height: 36,
-                    margin: const EdgeInsets.only(right: 12),
-                    decoration: BoxDecoration(
-                      gradient: LinearGradient(
-                        colors: [
-                          ticket.categoryColor.withValues(alpha: 0.3),
-                          ticket.categoryColor.withValues(alpha: 0.1),
-                        ],
-                        begin: Alignment.topLeft,
-                        end: Alignment.bottomRight,
-                      ),
-                      borderRadius: BorderRadius.circular(10),
-                    ),
-                    child: ticket.userAvatarUrl != null && ticket.userAvatarUrl!.isNotEmpty
-                        ? ClipRRect(
-                            borderRadius: BorderRadius.circular(10),
-                            child: CachedNetworkImage(
-                              imageUrl: ticket.userAvatarUrl!,
-                              fit: BoxFit.cover,
-                              placeholder: (_, __) => Center(
-                                child: Text(
-                                  (ticket.username != null && ticket.username!.isNotEmpty ? ticket.username![0] : '?').toUpperCase(),
-                                  style: GoogleFonts.plusJakartaSans(
-                                    fontSize: 14,
-                                    fontWeight: FontWeight.w700,
-                                    color: ticket.categoryColor,
-                                  ),
-                                ),
-                              ),
-                              errorWidget: (_, __, ___) => Center(
-                                child: Text(
-                                  (ticket.username != null && ticket.username!.isNotEmpty ? ticket.username![0] : '?').toUpperCase(),
-                                  style: GoogleFonts.plusJakartaSans(
-                                    fontSize: 14,
-                                    fontWeight: FontWeight.w700,
-                                    color: ticket.categoryColor,
-                                  ),
-                                ),
-                              ),
+                  Padding(
+                    padding: const EdgeInsets.only(right: 12, top: 2),
+                    child: Stack(
+                      clipBehavior: Clip.none,
+                      children: [
+                        Container(
+                          width: 40,
+                          height: 40,
+                          decoration: BoxDecoration(
+                            color: AppColors.card,
+                            borderRadius: BorderRadius.circular(12),
+                            border: Border.all(
+                              color: isUserBlocked
+                                  ? AppColors.glassBorderRed
+                                  : AppColors.rimSubtle,
                             ),
-                          )
-                        : Center(
-                            child: Text(
-                              (ticket.username != null && ticket.username!.isNotEmpty ? ticket.username![0] : '?').toUpperCase(),
-                              style: GoogleFonts.plusJakartaSans(
-                                fontSize: 14,
-                                fontWeight: FontWeight.w700,
-                                color: ticket.categoryColor,
+                          ),
+                          clipBehavior: Clip.antiAlias,
+                          child: ticket.userAvatarUrl != null &&
+                                  ticket.userAvatarUrl!.isNotEmpty
+                              ? CachedNetworkImage(
+                                  imageUrl: ticket.userAvatarUrl!,
+                                  fit: BoxFit.cover,
+                                  errorWidget: (_, __, ___) =>
+                                      _initialText(initial),
+                                )
+                              : _initialText(initial),
+                        ),
+                        if (isUserBlocked)
+                          Positioned(
+                            right: -3,
+                            bottom: -3,
+                            child: Container(
+                              width: 16,
+                              height: 16,
+                              decoration: BoxDecoration(
+                                color: AppColors.primary,
+                                shape: BoxShape.circle,
+                                border: Border.all(
+                                  color: AppColors.surfaceElevated,
+                                  width: 1.5,
+                                ),
+                              ),
+                              child: const Icon(
+                                Icons.block_rounded,
+                                size: 9.5,
+                                color: Colors.white,
                               ),
                             ),
                           ),
+                      ],
+                    ),
                   ),
-
-                // Content
                 Expanded(
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
@@ -719,20 +1236,61 @@ class _AdminTicketCard extends StatelessWidget {
                       Row(
                         children: [
                           if (ticket.username != null)
-                            Text(
-                              '@${ticket.username}',
-                              style: GoogleFonts.inter(
-                                fontSize: 11,
-                                fontWeight: FontWeight.w600,
-                                color: ticket.categoryColor,
+                            Flexible(
+                              child: Text(
+                                '@${ticket.username}',
+                                style: GoogleFonts.inter(
+                                  fontSize: 11.5,
+                                  fontWeight: FontWeight.w700,
+                                  color: AppColors.primaryOnGlass,
+                                ),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                            )
+                          else if (ticket.userEmail != null)
+                            Flexible(
+                              child: Text(
+                                ticket.userEmail!,
+                                style: GoogleFonts.inter(
+                                  fontSize: 11.5,
+                                  fontWeight: FontWeight.w600,
+                                  color: AppColors.textSecondary,
+                                ),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
                               ),
                             ),
+                          if (isUserBlocked) ...[
+                            const SizedBox(width: 6),
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 6,
+                                vertical: 1.5,
+                              ),
+                              decoration: BoxDecoration(
+                                color: AppColors.errorBg,
+                                borderRadius: BorderRadius.circular(5),
+                                border: Border.all(
+                                  color: AppColors.glassBorderRed,
+                                ),
+                              ),
+                              child: Text(
+                                'Blocked',
+                                style: GoogleFonts.inter(
+                                  fontSize: 9.5,
+                                  fontWeight: FontWeight.w700,
+                                  color: AppColors.primaryOnGlass,
+                                ),
+                              ),
+                            ),
+                          ],
                           const Spacer(),
                           Text(
                             ticket.timeAgo,
                             style: GoogleFonts.inter(
-                              fontSize: 10,
-                              color: AppColors.textHint,
+                              fontSize: 10.5,
+                              color: AppColors.textMuted,
                             ),
                           ),
                         ],
@@ -741,7 +1299,7 @@ class _AdminTicketCard extends StatelessWidget {
                       Text(
                         ticket.subject,
                         style: GoogleFonts.plusJakartaSans(
-                          fontSize: 13,
+                          fontSize: 14,
                           fontWeight: ticket.unreadByAdmin
                               ? FontWeight.w700
                               : FontWeight.w600,
@@ -750,83 +1308,137 @@ class _AdminTicketCard extends StatelessWidget {
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                       ),
-                      const SizedBox(height: 3),
-                      if (ticket.lastMessagePreview != null)
+                      if (ticket.lastMessagePreview != null) ...[
+                        const SizedBox(height: 3),
                         Text(
                           ticket.lastMessagePreview!,
                           style: GoogleFonts.inter(
-                            fontSize: 11,
-                            color: AppColors.textMuted,
+                            fontSize: 12,
+                            color: AppColors.textSecondary,
+                            height: 1.3,
                           ),
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                         ),
-                      const SizedBox(height: 6),
+                      ],
+                      const SizedBox(height: 8),
                       Row(
                         children: [
-                          // Category chip
                           Container(
                             padding: const EdgeInsets.symmetric(
-                              horizontal: 6,
-                              vertical: 2,
+                              horizontal: 6.5,
+                              vertical: 2.5,
                             ),
                             decoration: BoxDecoration(
-                              color: ticket.categoryColor.withValues(alpha: 0.12),
-                              borderRadius: BorderRadius.circular(5),
+                              color:
+                                  ticket.categoryColor.withValues(alpha: 0.13),
+                              borderRadius: BorderRadius.circular(6),
                             ),
                             child: Row(
                               mainAxisSize: MainAxisSize.min,
                               children: [
-                                Icon(ticket.categoryIcon,
-                                    size: 10, color: ticket.categoryColor),
-                                const SizedBox(width: 3),
+                                Icon(
+                                  ticket.categoryIcon,
+                                  size: 10.5,
+                                  color: ticket.categoryColor,
+                                ),
+                                const SizedBox(width: 4),
                                 Text(
                                   ticket.categoryLabel,
                                   style: GoogleFonts.inter(
-                                    fontSize: 9,
-                                    fontWeight: FontWeight.w600,
+                                    fontSize: 9.5,
+                                    fontWeight: FontWeight.w700,
                                     color: ticket.categoryColor,
                                   ),
                                 ),
                               ],
                             ),
                           ),
-                          const SizedBox(width: 6),
-                          // Status badge (only show for meaningful statuses)
-                          if (ticket.showStatusBadge)
+                          if (ticket.showStatusBadge) ...[
+                            const SizedBox(width: 6),
                             Container(
                               padding: const EdgeInsets.symmetric(
-                                horizontal: 6,
-                                vertical: 2,
+                                horizontal: 6.5,
+                                vertical: 2.5,
                               ),
                               decoration: BoxDecoration(
-                                color: ticket.statusColor.withValues(alpha: 0.12),
-                                borderRadius: BorderRadius.circular(5),
+                                color:
+                                    ticket.statusColor.withValues(alpha: 0.14),
+                                borderRadius: BorderRadius.circular(6),
                               ),
                               child: Text(
                                 ticket.statusLabel,
                                 style: GoogleFonts.inter(
-                                  fontSize: 9,
-                                  fontWeight: FontWeight.w600,
+                                  fontSize: 9.5,
+                                  fontWeight: FontWeight.w700,
                                   color: ticket.statusColor,
                                 ),
                               ),
                             ),
+                          ],
                           const Spacer(),
-                          // Unread dot
                           if (ticket.unreadByAdmin)
                             Container(
                               width: 8,
                               height: 8,
-                              decoration: BoxDecoration(
-                                color: const Color(0xFF059669),
+                              margin: const EdgeInsets.only(right: 8),
+                              decoration: const BoxDecoration(
+                                color: AppColors.primary,
                                 shape: BoxShape.circle,
                                 boxShadow: [
                                   BoxShadow(
-                                    color: const Color(0xFF059669).withValues(alpha: 0.5),
+                                    color: AppColors.primaryGlow,
                                     blurRadius: 6,
                                   ),
                                 ],
+                              ),
+                            ),
+                          if (!selectionMode)
+                            GestureDetector(
+                              onTap: onQuickBlockToggle,
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 8,
+                                  vertical: 3.5,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: isUserBlocked
+                                      ? AppColors.success
+                                          .withValues(alpha: 0.14)
+                                      : AppColors.card,
+                                  borderRadius: BorderRadius.circular(8),
+                                  border: Border.all(
+                                    color: isUserBlocked
+                                        ? AppColors.success
+                                            .withValues(alpha: 0.35)
+                                        : AppColors.rimSubtle,
+                                  ),
+                                ),
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Icon(
+                                      isUserBlocked
+                                          ? Icons.lock_open_rounded
+                                          : Icons.block_rounded,
+                                      size: 11.5,
+                                      color: isUserBlocked
+                                          ? AppColors.success
+                                          : AppColors.textMuted,
+                                    ),
+                                    const SizedBox(width: 4),
+                                    Text(
+                                      isUserBlocked ? 'Unblock' : 'Block',
+                                      style: GoogleFonts.inter(
+                                        fontSize: 10.5,
+                                        fontWeight: FontWeight.w600,
+                                        color: isUserBlocked
+                                            ? AppColors.success
+                                            : AppColors.textSecondary,
+                                      ),
+                                    ),
+                                  ],
+                                ),
                               ),
                             ),
                         ],
@@ -837,6 +1449,19 @@ class _AdminTicketCard extends StatelessWidget {
               ],
             ),
           ),
+        ),
+      ),
+    );
+  }
+
+  Widget _initialText(String initial) {
+    return Center(
+      child: Text(
+        initial,
+        style: GoogleFonts.plusJakartaSans(
+          fontSize: 15,
+          fontWeight: FontWeight.w700,
+          color: AppColors.textPrimary,
         ),
       ),
     );
@@ -861,36 +1486,551 @@ class _BulkActionButton extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Expanded(
-      child: Material(
-        color: color.withValues(alpha: 0.1),
-        borderRadius: BorderRadius.circular(12),
-        child: InkWell(
-          onTap: onTap,
-          borderRadius: BorderRadius.circular(12),
-          splashColor: color.withValues(alpha: 0.2),
-          child: Container(
-            padding: const EdgeInsets.symmetric(vertical: 10),
-            decoration: BoxDecoration(
-              borderRadius: BorderRadius.circular(12),
-              border: Border.all(color: color.withValues(alpha: 0.2)),
+      child: GestureDetector(
+        onTap: onTap,
+        child: Container(
+          padding: const EdgeInsets.symmetric(vertical: 10),
+          decoration: BoxDecoration(
+            color: color.withValues(alpha: 0.12),
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(color: color.withValues(alpha: 0.25)),
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(icon, size: 18, color: color),
+              const SizedBox(height: 4),
+              Text(
+                label,
+                style: GoogleFonts.inter(
+                  fontSize: 11,
+                  fontWeight: FontWeight.w700,
+                  color: color,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+// ─── Blocked Users Manager Sheet ──────────────────────────────────────────
+
+class _BlockedUsersManagerSheet extends ConsumerStatefulWidget {
+  const _BlockedUsersManagerSheet();
+
+  @override
+  ConsumerState<_BlockedUsersManagerSheet> createState() =>
+      _BlockedUsersManagerSheetState();
+}
+
+class _BlockedUsersManagerSheetState
+    extends ConsumerState<_BlockedUsersManagerSheet> {
+  final _identifierController = TextEditingController();
+  final _reasonController = TextEditingController();
+  bool _isAdding = false;
+  bool _showManualBlockForm = false;
+  final Set<String> _unblockingIds = {};
+
+  @override
+  void dispose() {
+    _identifierController.dispose();
+    _reasonController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _handleManualBlock() async {
+    final id = _identifierController.text.trim();
+    if (id.isEmpty || _isAdding) return;
+
+    setState(() => _isAdding = true);
+    final res = await ref.read(supportServiceProvider).banUserByIdentifier(
+          identifier: id,
+          reason: _reasonController.text.trim(),
+        );
+    if (!mounted) return;
+    setState(() => _isAdding = false);
+
+    if (res.success) {
+      ref.read(banRefreshTickProvider.notifier).state++;
+      _identifierController.clear();
+      _reasonController.clear();
+      setState(() => _showManualBlockForm = false);
+      CustomToast.show(
+        context,
+        'User blocked from support chat',
+        type: ToastType.success,
+      );
+    } else {
+      CustomToast.show(
+        context,
+        res.errorMessage ?? 'Could not block user.',
+        type: ToastType.error,
+      );
+    }
+  }
+
+  Future<void> _handleUnblock(SupportBan ban) async {
+    setState(() => _unblockingIds.add(ban.userId));
+    final res = await ref
+        .read(supportServiceProvider)
+        .unbanUser(userId: ban.userId);
+    if (!mounted) return;
+    setState(() => _unblockingIds.remove(ban.userId));
+
+    if (res.success) {
+      ref.read(banRefreshTickProvider.notifier).state++;
+      CustomToast.show(
+        context,
+        '${ban.displayName} unblocked',
+        type: ToastType.success,
+      );
+    } else {
+      CustomToast.show(
+        context,
+        res.errorMessage ?? 'Could not unblock user.',
+        type: ToastType.error,
+      );
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final bansAsync = ref.watch(bannedUsersProvider);
+    final maxHeight = MediaQuery.sizeOf(context).height * 0.82;
+
+    return Padding(
+      padding: EdgeInsets.only(bottom: MediaQuery.of(context).viewInsets.bottom),
+      child: Container(
+        constraints: BoxConstraints(maxHeight: maxHeight),
+        decoration: const BoxDecoration(
+          color: AppColors.surface,
+          borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+          border: Border(
+            top: BorderSide(color: AppColors.rimMedium, width: 1),
+          ),
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const SizedBox(height: 10),
+            Container(
+              width: 36,
+              height: 4,
+              decoration: BoxDecoration(
+                color: AppColors.rimBright,
+                borderRadius: BorderRadius.circular(2),
+              ),
             ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(18, 14, 14, 12),
+              child: Row(
+                children: [
+                  Container(
+                    width: 38,
+                    height: 38,
+                    decoration: BoxDecoration(
+                      color: AppColors.errorBg,
+                      borderRadius: BorderRadius.circular(11),
+                      border: Border.all(color: AppColors.glassBorderRed),
+                    ),
+                    child: const Icon(
+                      Icons.block_rounded,
+                      color: AppColors.primaryOnGlass,
+                      size: 19,
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          'Blocked Users',
+                          style: GoogleFonts.plusJakartaSans(
+                            fontSize: 17,
+                            fontWeight: FontWeight.w800,
+                            color: AppColors.textPrimary,
+                          ),
+                        ),
+                        Text(
+                          'Blocked users cannot send support messages',
+                          style: GoogleFonts.inter(
+                            fontSize: 11.5,
+                            color: AppColors.textMuted,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  GestureDetector(
+                    onTap: () => setState(
+                      () => _showManualBlockForm = !_showManualBlockForm,
+                    ),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 7,
+                      ),
+                      decoration: BoxDecoration(
+                        color: _showManualBlockForm
+                            ? AppColors.card
+                            : AppColors.primary,
+                        borderRadius: BorderRadius.circular(10),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            _showManualBlockForm
+                                ? Icons.close_rounded
+                                : Icons.person_add_disabled_rounded,
+                            size: 15,
+                            color: Colors.white,
+                          ),
+                          const SizedBox(width: 5),
+                          Text(
+                            _showManualBlockForm ? 'Close' : 'Block User',
+                            style: GoogleFonts.inter(
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w700,
+                              color: Colors.white,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const Divider(color: AppColors.divider, height: 1),
+            if (_showManualBlockForm) _buildManualBlockCard(),
+            Flexible(
+              child: bansAsync.when(
+                loading: () => const Padding(
+                  padding: EdgeInsets.all(40),
+                  child: Center(
+                    child: CircularProgressIndicator(
+                      color: AppColors.primary,
+                      strokeWidth: 2.2,
+                    ),
+                  ),
+                ),
+                error: (e, _) => Padding(
+                  padding: const EdgeInsets.all(24),
+                  child: Text(
+                    'Error loading blocked users: $e',
+                    style: GoogleFonts.inter(
+                      color: AppColors.textMuted,
+                      fontSize: 13,
+                    ),
+                  ),
+                ),
+                data: (bans) {
+                  if (bans.isEmpty) {
+                    return Padding(
+                      padding: EdgeInsets.fromLTRB(
+                        24,
+                        36,
+                        24,
+                        MediaQuery.of(context).padding.bottom + 36,
+                      ),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Container(
+                            width: 60,
+                            height: 60,
+                            decoration: BoxDecoration(
+                              color: AppColors.surfaceElevated,
+                              shape: BoxShape.circle,
+                              border: Border.all(color: AppColors.rimSubtle),
+                            ),
+                            child: const Icon(
+                              Icons.verified_user_outlined,
+                              color: AppColors.success,
+                              size: 28,
+                            ),
+                          ),
+                          const SizedBox(height: 14),
+                          Text(
+                            'No blocked users',
+                            style: GoogleFonts.plusJakartaSans(
+                              fontSize: 15.5,
+                              fontWeight: FontWeight.w700,
+                              color: AppColors.textPrimary,
+                            ),
+                          ),
+                          const SizedBox(height: 4),
+                          Text(
+                            'You can block users from any chat or tap "Block User" above.',
+                            textAlign: TextAlign.center,
+                            style: GoogleFonts.inter(
+                              fontSize: 12.5,
+                              color: AppColors.textMuted,
+                            ),
+                          ),
+                        ],
+                      ),
+                    );
+                  }
+
+                  return ListView.separated(
+                    shrinkWrap: true,
+                    padding: EdgeInsets.fromLTRB(
+                      16,
+                      12,
+                      16,
+                      MediaQuery.of(context).padding.bottom + 20,
+                    ),
+                    itemCount: bans.length,
+                    separatorBuilder: (_, __) => const SizedBox(height: 8),
+                    itemBuilder: (_, idx) {
+                      final ban = bans[idx];
+                      final isBusy = _unblockingIds.contains(ban.userId);
+                      return _BlockedUserRow(
+                        ban: ban,
+                        isBusy: isBusy,
+                        onUnblock: () => _handleUnblock(ban),
+                      );
+                    },
+                  );
+                },
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildManualBlockCard() {
+    return Container(
+      margin: const EdgeInsets.fromLTRB(16, 12, 16, 4),
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: AppColors.surfaceElevated,
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: AppColors.glassBorderRed),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            'Block by username or email',
+            style: GoogleFonts.plusJakartaSans(
+              fontSize: 13.5,
+              fontWeight: FontWeight.w700,
+              color: AppColors.textPrimary,
+            ),
+          ),
+          const SizedBox(height: 10),
+          TextField(
+            controller: _identifierController,
+            style: GoogleFonts.inter(fontSize: 13.5, color: AppColors.textPrimary),
+            decoration: InputDecoration(
+              hintText: '@username or email@example.com',
+              hintStyle: GoogleFonts.inter(color: AppColors.textHint, fontSize: 13),
+              filled: true,
+              fillColor: AppColors.input,
+              isDense: true,
+              contentPadding: const EdgeInsets.symmetric(
+                horizontal: 12,
+                vertical: 11,
+              ),
+              border: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(12),
+                borderSide: const BorderSide(color: AppColors.rimSubtle),
+              ),
+            ),
+          ),
+          const SizedBox(height: 8),
+          TextField(
+            controller: _reasonController,
+            style: GoogleFonts.inter(fontSize: 13.5, color: AppColors.textPrimary),
+            decoration: InputDecoration(
+              hintText: 'Reason (optional)',
+              hintStyle: GoogleFonts.inter(color: AppColors.textHint, fontSize: 13),
+              filled: true,
+              fillColor: AppColors.input,
+              isDense: true,
+              contentPadding: const EdgeInsets.symmetric(
+                horizontal: 12,
+                vertical: 11,
+              ),
+              border: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(12),
+                borderSide: const BorderSide(color: AppColors.rimSubtle),
+              ),
+            ),
+          ),
+          const SizedBox(height: 10),
+          SizedBox(
+            width: double.infinity,
+            child: ElevatedButton(
+              onPressed: _isAdding ? null : _handleManualBlock,
+              style: ElevatedButton.styleFrom(
+                backgroundColor: AppColors.primary,
+                foregroundColor: Colors.white,
+                minimumSize: const Size(0, 42),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(12),
+                ),
+              ),
+              child: _isAdding
+                  ? const SizedBox(
+                      width: 18,
+                      height: 18,
+                      child: CircularProgressIndicator(
+                        color: Colors.white,
+                        strokeWidth: 2,
+                      ),
+                    )
+                  : const Text('Confirm Block'),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _BlockedUserRow extends StatelessWidget {
+  final SupportBan ban;
+  final bool isBusy;
+  final VoidCallback onUnblock;
+
+  const _BlockedUserRow({
+    required this.ban,
+    required this.isBusy,
+    required this.onUnblock,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final initial = ban.displayName.replaceFirst('@', '').isNotEmpty
+        ? ban.displayName.replaceFirst('@', '')[0].toUpperCase()
+        : 'U';
+
+    return Container(
+      padding: const EdgeInsets.all(13),
+      decoration: BoxDecoration(
+        color: AppColors.surfaceElevated,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: AppColors.rimSubtle),
+      ),
+      child: Row(
+        children: [
+          Container(
+            width: 40,
+            height: 40,
+            decoration: BoxDecoration(
+              color: AppColors.card,
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(color: AppColors.glassBorderRed),
+            ),
+            clipBehavior: Clip.antiAlias,
+            child: ban.avatarUrl != null && ban.avatarUrl!.isNotEmpty
+                ? CachedNetworkImage(
+                    imageUrl: ban.avatarUrl!,
+                    fit: BoxFit.cover,
+                    errorWidget: (_, __, ___) => Center(
+                      child: Text(
+                        initial,
+                        style: GoogleFonts.plusJakartaSans(
+                          fontWeight: FontWeight.w700,
+                          color: AppColors.textPrimary,
+                        ),
+                      ),
+                    ),
+                  )
+                : Center(
+                    child: Text(
+                      initial,
+                      style: GoogleFonts.plusJakartaSans(
+                        fontWeight: FontWeight.w700,
+                        color: AppColors.textPrimary,
+                      ),
+                    ),
+                  ),
+          ),
+          const SizedBox(width: 12),
+          Expanded(
             child: Column(
-              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Icon(icon, size: 18, color: color),
+                Text(
+                  ban.displayName,
+                  style: GoogleFonts.plusJakartaSans(
+                    fontSize: 14,
+                    fontWeight: FontWeight.w700,
+                    color: AppColors.textPrimary,
+                  ),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+                if (ban.email != null &&
+                    ban.email!.isNotEmpty &&
+                    ban.displayName != ban.email)
+                  Text(
+                    ban.email!,
+                    style: GoogleFonts.inter(
+                      fontSize: 11.5,
+                      color: AppColors.textMuted,
+                    ),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
                 const SizedBox(height: 3),
                 Text(
-                  label,
+                  ban.reason.isNotEmpty
+                      ? '${ban.reason} · ${ban.timeAgo}'
+                      : 'Blocked ${ban.timeAgo}',
                   style: GoogleFonts.inter(
-                    fontSize: 10,
-                    fontWeight: FontWeight.w600,
-                    color: color,
+                    fontSize: 11.5,
+                    color: AppColors.textSecondary,
                   ),
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
                 ),
               ],
             ),
           ),
-        ),
+          const SizedBox(width: 10),
+          GestureDetector(
+            onTap: isBusy ? null : onUnblock,
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              decoration: BoxDecoration(
+                color: AppColors.success.withValues(alpha: 0.14),
+                borderRadius: BorderRadius.circular(11),
+                border: Border.all(
+                  color: AppColors.success.withValues(alpha: 0.4),
+                ),
+              ),
+              child: isBusy
+                  ? const SizedBox(
+                      width: 14,
+                      height: 14,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2,
+                        color: AppColors.success,
+                      ),
+                    )
+                  : Text(
+                      'Unblock',
+                      style: GoogleFonts.inter(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w700,
+                        color: AppColors.success,
+                      ),
+                    ),
+            ),
+          ),
+        ],
       ),
     );
   }

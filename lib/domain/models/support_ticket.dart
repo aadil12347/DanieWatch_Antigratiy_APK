@@ -135,17 +135,17 @@ class SupportTicket {
   Color get categoryColor {
     switch (category) {
       case 'add_movie_series':
-        return const Color(0xFF7C3AED);
+        return const Color(0xFFFF6B74);
       case 'add_movie':
-        return const Color(0xFF7C3AED);
+        return const Color(0xFFFF6B74);
       case 'add_tv_show':
-        return const Color(0xFF0891B2);
+        return const Color(0xFF38BDF8);
       case 'bug_report':
-        return const Color(0xFFEF4444);
+        return const Color(0xFFF87171);
       case 'feature_request':
-        return const Color(0xFFF59E0B);
+        return const Color(0xFFFBBF24);
       default:
-        return const Color(0xFF6B7280);
+        return const Color(0xFFA1A1AC);
     }
   }
 
@@ -173,17 +173,17 @@ class SupportTicket {
   Color get statusColor {
     switch (status) {
       case 'new':
-        return const Color(0xFF3B82F6);
+        return const Color(0xFF38BDF8);
       case 'open':
-        return const Color(0xFF6B7280);
+        return const Color(0xFF94A3B8);
       case 'pending':
-        return const Color(0xFFF59E0B);
+        return const Color(0xFFFBBF24);
       case 'completed':
-        return const Color(0xFF10B981);
+        return const Color(0xFF34D399);
       case 'rejected':
-        return const Color(0xFFEF4444);
+        return const Color(0xFFF87171);
       default:
-        return const Color(0xFF6B7280);
+        return const Color(0xFF94A3B8);
     }
   }
 

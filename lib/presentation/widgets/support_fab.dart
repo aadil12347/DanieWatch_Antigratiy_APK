@@ -212,7 +212,7 @@ class _SupportFABState extends ConsumerState<SupportFAB>
         );
       },
       child: AnimatedScale(
-        scale: _isDragging ? 1.12 : 1.0,
+        scale: _isDragging ? 1.1 : 1.0,
         duration: const Duration(milliseconds: 120),
         curve: Curves.easeOutCubic,
         child: Container(
@@ -221,19 +221,23 @@ class _SupportFABState extends ConsumerState<SupportFAB>
           decoration: BoxDecoration(
             shape: BoxShape.circle,
             gradient: const LinearGradient(
-              colors: [Color(0xFF059669), Color(0xFF047857)],
+              colors: [AppColors.primary, AppColors.primaryHover],
               begin: Alignment.topLeft,
               end: Alignment.bottomRight,
             ),
+            border: Border.all(
+              color: AppColors.glassHighlightRed,
+              width: 1.1,
+            ),
             boxShadow: [
               BoxShadow(
-                color: const Color(0xFF059669).withValues(alpha: _isDragging ? 0.5 : 0.35),
+                color: AppColors.primary.withValues(alpha: _isDragging ? 0.5 : 0.36),
                 blurRadius: _isDragging ? 20 : 14,
                 offset: const Offset(0, 4),
               ),
               BoxShadow(
-                color: Colors.black.withValues(alpha: 0.2),
-                blurRadius: 8,
+                color: Colors.black.withValues(alpha: 0.35),
+                blurRadius: 10,
                 offset: const Offset(0, 2),
               ),
             ],
@@ -242,25 +246,31 @@ class _SupportFABState extends ConsumerState<SupportFAB>
             clipBehavior: Clip.none,
             children: [
               const Center(
-                child: Icon(Icons.support_agent_rounded, color: Colors.white, size: 24),
+                child: Icon(
+                  Icons.support_agent_rounded,
+                  color: Colors.white,
+                  size: 23,
+                ),
               ),
               if (unreadCount > 0)
                 Positioned(
-                  top: -2,
-                  right: -2,
+                  top: -3,
+                  right: -3,
                   child: Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+                    padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1.5),
                     decoration: BoxDecoration(
-                      color: AppColors.primary,
+                      color: Colors.white,
                       borderRadius: BorderRadius.circular(10),
-                      border: Border.all(color: AppColors.background, width: 1.5),
+                      border: Border.all(color: AppColors.background, width: 1.6),
                     ),
-                    constraints: const BoxConstraints(minWidth: 18, minHeight: 16),
+                    constraints: const BoxConstraints(minWidth: 19, minHeight: 17),
                     child: Center(
                       child: Text(
                         unreadCount > 9 ? '9+' : '$unreadCount',
                         style: GoogleFonts.inter(
-                          color: Colors.white, fontSize: 9, fontWeight: FontWeight.w800,
+                          color: AppColors.primary,
+                          fontSize: 9.5,
+                          fontWeight: FontWeight.w800,
                         ),
                       ),
                     ),
