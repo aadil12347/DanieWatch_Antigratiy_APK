@@ -1266,6 +1266,10 @@ class PlayerController extends ChangeNotifier {
           alignment: Alignment.bottomCenter,
         ),
         allowedScreenSleep: false,
+        // Lifecycle is handled by VideoPlayerScreen. BetterPlayer's built-in
+        // handling pauses on PiP entry and ignores play() while the activity
+        // is not `resumed`, which breaks all PiP window actions.
+        handleLifecycle: false,
         startAt: startPosition != null && startPosition > 0
             ? Duration(milliseconds: (startPosition * 1000).round())
             : null,

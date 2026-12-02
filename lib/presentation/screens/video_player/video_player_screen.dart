@@ -86,6 +86,8 @@ class _VideoPlayerScreenState extends ConsumerState<VideoPlayerScreen>
   String? _resolvedLogoUrl;
   Timer? _progressSaveTimer;
   Timer? _bgPauseTimer;
+  Timer? _pipExitCheckTimer;
+  bool _pausedByBackground = false;
   Timer? _initialFrameCaptureTimer;
 
   bool _hasStartedPlaying = false;
@@ -314,6 +316,20 @@ class _VideoPlayerScreenState extends ConsumerState<VideoPlayerScreen>
         _isInPipMode = inPip;
       });
       _controller.setPipMode(inPip);
+      _pipExitCheckTimer?.cancel();
+      if (!inPip) {
+        // If the PiP window was dismissed (not expanded), the app stays in the
+        // background: stop playback instead of leaving audio running.
+        _pipExitCheckTimer = Timer(const Duration(milliseconds: 700), () {
+          if (!mounted || _isInPipMode) return;
+          if (WidgetsBinding.instance.lifecycleState !=
+                  AppLifecycleState.resumed &&
+              _controller.isPlaying) {
+            _pausedByBackground = true;
+            _controller.pause();
+          }
+        });
+      }
     };
 
     PipController.instance.onUserLeaveHint = () {
@@ -428,17 +444,25 @@ class _VideoPlayerScreenState extends ConsumerState<VideoPlayerScreen>
         if (!_isInPipMode &&
             !PipController.instance.isInPipMode &&
             _controller.isPlaying) {
+          _pausedByBackground = true;
           _controller.pause();
         }
       });
     } else if (state == AppLifecycleState.resumed) {
       _bgPauseTimer?.cancel();
+      _pipExitCheckTimer?.cancel();
+      // Keep the previous behaviour: resume if we auto-paused on background.
+      if (_pausedByBackground) {
+        _pausedByBackground = false;
+        if (mounted && !_controller.isPlaying) _controller.play();
+      }
     }
   }
 
   @override
   void dispose() {
     _bgPauseTimer?.cancel();
+    _pipExitCheckTimer?.cancel();
     _progressSaveTimer?.cancel();
     _initialFrameCaptureTimer?.cancel();
     WidgetsBinding.instance.removeObserver(this);
