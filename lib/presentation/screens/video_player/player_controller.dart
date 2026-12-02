@@ -308,6 +308,8 @@ class PlayerController extends ChangeNotifier {
   Timer? _positionTimer;
   Timer? _startupStallTimer;
   Timer? _hlsTrackSyncTimer;
+  Timer? _resumePlayVerifyTimer;
+  DateTime? _lastAutoPlayHealAt;
 
   // ─── Episode Navigation ────────────────────────────────────────────────
   int? get season => _season;
@@ -979,6 +981,7 @@ class PlayerController extends ChangeNotifier {
     final int gen = ++_playGeneration;
     _startupStallTimer?.cancel();
     _hlsTrackSyncTimer?.cancel();
+    _resumePlayVerifyTimer?.cancel();
     _ambientPauseTimer?.cancel();
     _isAmbientPauseVisible = false;
     _appliedPreferredHlsTrackForSource = false;
@@ -1774,15 +1777,11 @@ class PlayerController extends ChangeNotifier {
         }
         if (_targetSeekPosition != null &&
             _targetSeekPosition! > Duration.zero) {
-          final currentPos =
-              _betterPlayerController?.videoPlayerController?.value.position ??
-                  Duration.zero;
-          if ((currentPos - _targetSeekPosition!).abs() >
-              const Duration(seconds: 2)) {
-            _betterPlayerController?.seekTo(_targetSeekPosition!);
-          }
+          // Reflect the resumed timestamp immediately in the UI scrubber, while
+          // letting BetterPlayerConfiguration.startAt execute `seekTo` BEFORE
+          // `autoPlay` calls `play()` (never issuing a competing unawaited seekTo
+          // here while `videoPlayerController.value.isPlaying` is still false).
           _position = _targetSeekPosition!;
-          _targetSeekPosition = null;
         }
         timelineNotifier.value = (
           position: _position,
@@ -1791,6 +1790,7 @@ class PlayerController extends ChangeNotifier {
         );
         _updateTracksAndSubtitles();
         _scheduleDelayedHlsTrackCheck();
+        _scheduleResumePlaybackVerification();
         _resetControlsTimer();
         _safeNotify();
         break;
@@ -1802,6 +1802,18 @@ class PlayerController extends ChangeNotifier {
         _ambientPauseTimer?.cancel();
         _syncWakelockAndPip();
         _betterPlayerController?.setVolume(1.0);
+        if (_targetSeekPosition != null &&
+            _targetSeekPosition! > Duration.zero) {
+          final target = _targetSeekPosition!;
+          _targetSeekPosition = null;
+          final currentPos =
+              _betterPlayerController?.videoPlayerController?.value.position ??
+                  Duration.zero;
+          if ((currentPos - target).abs() > const Duration(seconds: 3)) {
+            unawaited(_seekAndEnsurePlaying(target));
+          }
+        }
+        _scheduleResumePlaybackVerification();
         if (_audioTracks.isEmpty || _hlsTracks.isEmpty) {
           _updateTracksAndSubtitles();
         }
@@ -1809,6 +1821,7 @@ class PlayerController extends ChangeNotifier {
         _safeNotify();
         break;
       case BetterPlayerEventType.pause:
+        _resumePlayVerifyTimer?.cancel();
         _state = PlaybackState.paused;
         _isPlaying = false;
         _syncWakelockAndPip();
@@ -1824,6 +1837,9 @@ class PlayerController extends ChangeNotifier {
         break;
       case BetterPlayerEventType.bufferingEnd:
         _state = _isPlaying ? PlaybackState.playing : PlaybackState.paused;
+        if (_isPlaying) {
+          _scheduleResumePlaybackVerification();
+        }
         if (_audioTracks.isEmpty || _hlsTracks.isEmpty) {
           _updateTracksAndSubtitles();
         }
@@ -2396,6 +2412,37 @@ class PlayerController extends ChangeNotifier {
     }
   }
 
+  Future<void> _seekAndEnsurePlaying(Duration target) async {
+    final bp = _betterPlayerController;
+    if (_isDisposed || bp == null) return;
+    try {
+      await bp.seekTo(target);
+      if (!_isDisposed && _isPlaying && bp == _betterPlayerController) {
+        await bp.play();
+      }
+    } catch (e) {
+      debugPrint('[PlayerController] _seekAndEnsurePlaying error: $e');
+    }
+  }
+
+  /// Safety net after resume/play: ensures native ExoPlayer `playWhenReady` is
+  /// truly active whenever our controller state is playing.
+  void _scheduleResumePlaybackVerification() {
+    _resumePlayVerifyTimer?.cancel();
+    _resumePlayVerifyTimer = Timer(const Duration(milliseconds: 350), () {
+      if (_isDisposed || !_isPlaying || _isScrubbing) return;
+      final bp = _betterPlayerController;
+      final vp = bp?.videoPlayerController;
+      if (bp == null || vp == null || !vp.value.initialized) return;
+      if (!vp.value.isPlaying && _state == PlaybackState.playing) {
+        debugPrint(
+          '[PlayerController] Resyncing native play() after resume seek',
+        );
+        bp.play();
+      }
+    });
+  }
+
   void _startPositionTracking() {
     _positionTimer?.cancel();
     _positionTimer = Timer.periodic(const Duration(milliseconds: 500), (_) {
@@ -2414,6 +2461,24 @@ class PlayerController extends ChangeNotifier {
         Duration newBuffered = Duration.zero;
         if (bufferedRanges.isNotEmpty) {
           newBuffered = bufferedRanges.last.end;
+        }
+
+        // Self-healing guard: if UI state is playing (not completed, not
+        // scrubbing, not buffering) yet native ExoPlayer is paused, nudge play().
+        final notAtEnd = newDuration == Duration.zero ||
+            newPosition < newDuration - const Duration(seconds: 1);
+        if (_isPlaying &&
+            _state == PlaybackState.playing &&
+            !_isScrubbing &&
+            !controller.value.isPlaying &&
+            !controller.value.isBuffering &&
+            notAtEnd) {
+          final now = DateTime.now();
+          if (_lastAutoPlayHealAt == null ||
+              now.difference(_lastAutoPlayHealAt!).inMilliseconds >= 900) {
+            _lastAutoPlayHealAt = now;
+            _betterPlayerController?.play();
+          }
         }
         if (newPosition != _position ||
             newDuration != _duration ||
@@ -2457,6 +2522,7 @@ class PlayerController extends ChangeNotifier {
   }
 
   void pause() {
+    _resumePlayVerifyTimer?.cancel();
     _isPlaying = false;
     _state = PlaybackState.paused;
     _syncWakelockAndPip();
@@ -2950,6 +3016,7 @@ class PlayerController extends ChangeNotifier {
     _positionTimer?.cancel();
     _startupStallTimer?.cancel();
     _hlsTrackSyncTimer?.cancel();
+    _resumePlayVerifyTimer?.cancel();
     _toastTimer?.cancel();
     try {
       WakelockPlus.disable();

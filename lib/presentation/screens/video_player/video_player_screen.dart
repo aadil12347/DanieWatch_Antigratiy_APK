@@ -99,6 +99,7 @@ class _VideoPlayerScreenState extends ConsumerState<VideoPlayerScreen>
   Timer? _initialFrameCaptureTimer;
 
   bool _hasStartedPlaying = false;
+  bool _loadingOverlayDismissed = false;
   bool _isInPipMode = false;
   bool _isExiting = false;
   bool _isCapturingFrame = false;
@@ -639,10 +640,27 @@ class _VideoPlayerScreenState extends ConsumerState<VideoPlayerScreen>
               }
             }
 
+            final reduceMotion = MediaQuery.disableAnimationsOf(context);
             final isReady = _hasStartedPlaying &&
                 bp != null &&
                 _controller.state != PlaybackState.extracting &&
                 _controller.state != PlaybackState.idle;
+
+            if (!isReady && _loadingOverlayDismissed) {
+              _loadingOverlayDismissed = false;
+            }
+            if (isReady && reduceMotion && !_loadingOverlayDismissed) {
+              _loadingOverlayDismissed = true;
+            }
+
+            final revealDuration = reduceMotion
+                ? Duration.zero
+                : const Duration(milliseconds: 460);
+            final targetVideoScale = !isReady && !reduceMotion
+                ? 1.028
+                : (_controller.resizeMode == VideoResizeMode.fill
+                    ? 1.02
+                    : 1.0);
 
             return Stack(
               fit: StackFit.expand,
@@ -655,15 +673,17 @@ class _VideoPlayerScreenState extends ConsumerState<VideoPlayerScreen>
                       child: ColoredBox(
                         color: Colors.black,
                         child: Center(
-                          child: AnimatedScale(
-                            scale:
-                                _controller.resizeMode == VideoResizeMode.fill
-                                    ? 1.02
-                                    : 1.0,
-                            duration: const Duration(milliseconds: 220),
-                            curve: Curves.easeOutCubic,
-                            child: BetterPlayer(
-                              controller: bp,
+                          child: AnimatedOpacity(
+                            opacity: isReady ? 1.0 : 0.0,
+                            duration: revealDuration,
+                            curve: AppMotion.easeOut,
+                            child: AnimatedScale(
+                              scale: targetVideoScale,
+                              duration: revealDuration,
+                              curve: AppMotion.springOut,
+                              child: BetterPlayer(
+                                controller: bp,
+                              ),
                             ),
                           ),
                         ),
@@ -674,13 +694,30 @@ class _VideoPlayerScreenState extends ConsumerState<VideoPlayerScreen>
                 // 2. Gesture Controls + Pro Vidstack Player Overlay
                 if (isReady && !_isInPipMode)
                   Positioned.fill(
-                    child: RepaintBoundary(
-                      child: PlayerGestures(
-                        controller: _controller,
-                        child: VidstackPlayerOverlay(
+                    child: TweenAnimationBuilder<double>(
+                      tween: Tween<double>(
+                        begin: reduceMotion ? 1.0 : 0.0,
+                        end: 1.0,
+                      ),
+                      duration: reduceMotion
+                          ? Duration.zero
+                          : const Duration(milliseconds: 360),
+                      curve: AppMotion.springOut,
+                      builder: (context, t, child) => Opacity(
+                        opacity: t,
+                        child: Transform.translate(
+                          offset: Offset(0, (1.0 - t) * 10.0),
+                          child: child,
+                        ),
+                      ),
+                      child: RepaintBoundary(
+                        child: PlayerGestures(
                           controller: _controller,
-                          onBack: _handleBack,
-                          onPipTap: _handlePip,
+                          child: VidstackPlayerOverlay(
+                            controller: _controller,
+                            onBack: _handleBack,
+                            onPipTap: _handlePip,
+                          ),
                         ),
                       ),
                     ),
@@ -709,12 +746,32 @@ class _VideoPlayerScreenState extends ConsumerState<VideoPlayerScreen>
                     !_controller.isAmbientPauseVisible)
                   _buildSubtitleOverlay(context),
 
-                // 5. Cinematic Landscape Loading / Pre-play Error Screen
-                if (!isReady && !_isInPipMode)
-                  _buildCinematicLoadingScreen(
-                    logoUrl: effectiveLogo,
-                    year: effectiveYear,
-                    description: effectiveDescription,
+                // 5. Cinematic Landscape Loading / Pre-play Error Screen (cross-dissolves out smoothly)
+                if ((!isReady || !_loadingOverlayDismissed) && !_isInPipMode)
+                  Positioned.fill(
+                    child: IgnorePointer(
+                      ignoring: isReady,
+                      child: AnimatedOpacity(
+                        opacity: isReady ? 0.0 : 1.0,
+                        duration: revealDuration,
+                        curve: AppMotion.easeOut,
+                        onEnd: () {
+                          if (isReady && mounted && !_loadingOverlayDismissed) {
+                            setState(() => _loadingOverlayDismissed = true);
+                          }
+                        },
+                        child: AnimatedScale(
+                          scale: (isReady && !reduceMotion) ? 1.04 : 1.0,
+                          duration: revealDuration,
+                          curve: AppMotion.easeOut,
+                          child: _buildCinematicLoadingScreen(
+                            logoUrl: effectiveLogo,
+                            year: effectiveYear,
+                            description: effectiveDescription,
+                          ),
+                        ),
+                      ),
+                    ),
                   ),
               ],
             );
@@ -733,11 +790,14 @@ class _VideoPlayerScreenState extends ConsumerState<VideoPlayerScreen>
   }) {
     final backdrop = widget.backdropUrl ?? widget.posterUrl;
     final statusDetail = _controller.statusDetailMessage;
+    final statusText = statusDetail ??
+        (_controller.state == PlaybackState.extracting
+            ? 'Preparing ${_controller.selectedResolution} stream…'
+            : 'Connecting to ${_controller.selectedResolution} video…');
 
-    return Positioned.fill(
-      child: Container(
-        color: Colors.black,
-        child: Stack(
+    return Container(
+      color: Colors.black,
+      child: Stack(
           fit: StackFit.expand,
           children: [
             // 1. Fullscreen Backdrop (local cached file or network URL)
@@ -1032,20 +1092,22 @@ class _VideoPlayerScreenState extends ConsumerState<VideoPlayerScreen>
                                   ),
                                   const SizedBox(width: 10),
                                   Flexible(
-                                    child: Text(
-                                      statusDetail ??
-                                          (_controller.state ==
-                                                  PlaybackState.extracting
-                                              ? 'Preparing ${_controller.selectedResolution} stream…'
-                                              : 'Connecting to ${_controller.selectedResolution} video…'),
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: GoogleFonts.inter(
-                                        color: Colors.white
-                                            .withValues(alpha: 0.92),
-                                        fontSize: 12.5,
-                                        fontWeight: FontWeight.w600,
-                                        letterSpacing: -0.1,
+                                    child: AnimatedSwitcher(
+                                      duration: AppMotion.normal,
+                                      switchInCurve: AppMotion.easeOut,
+                                      switchOutCurve: AppMotion.easeIn,
+                                      child: Text(
+                                        statusText,
+                                        key: ValueKey(statusText),
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: GoogleFonts.inter(
+                                          color: Colors.white
+                                              .withValues(alpha: 0.92),
+                                          fontSize: 12.5,
+                                          fontWeight: FontWeight.w600,
+                                          letterSpacing: -0.1,
+                                        ),
                                       ),
                                     ),
                                   ),
@@ -1059,8 +1121,7 @@ class _VideoPlayerScreenState extends ConsumerState<VideoPlayerScreen>
             ),
           ],
         ),
-      ),
-    );
+      );
   }
 
   Widget _buildTitleFallback() {

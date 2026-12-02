@@ -164,7 +164,10 @@ class QualitySelectorContent extends ConsumerStatefulWidget {
 }
 
 class _QualitySelectorContentState
-    extends ConsumerState<QualitySelectorContent> {
+    extends ConsumerState<QualitySelectorContent>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _entranceController;
+
   PeachifyStream? _selectedStream;
   PlaylistInfo? _playlist;
   bool _internalLoading = true;
@@ -188,6 +191,10 @@ class _QualitySelectorContentState
   @override
   void initState() {
     super.initState();
+    _entranceController = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 420),
+    )..forward();
     if (widget.m3u8Url.isNotEmpty) {
       _internalLoading = true;
       _loadPlaylistFromUrl(widget.m3u8Url);
@@ -229,7 +236,42 @@ class _QualitySelectorContentState
   @override
   void dispose() {
     _isDisposed = true;
+    _entranceController.dispose();
     super.dispose();
+  }
+
+  void _replayEntrance() {
+    if (!mounted || _isDisposed) return;
+    if (MediaQuery.disableAnimationsOf(context)) return;
+    _entranceController.forward(from: 0.0);
+  }
+
+  Widget _buildStaggeredCard(int index, Widget child, bool reduceMotion) {
+    if (reduceMotion) return child;
+    final start = (index * 0.10).clamp(0.0, 0.52);
+    final end = (start + 0.48).clamp(0.0, 1.0);
+    final curve = CurvedAnimation(
+      parent: _entranceController,
+      curve: Interval(start, end, curve: AppMotion.springOut),
+    );
+    return AnimatedBuilder(
+      animation: curve,
+      builder: (_, itemChild) {
+        final t = curve.value;
+        return Opacity(
+          opacity: t.clamp(0.0, 1.0),
+          child: Transform.translate(
+            offset: Offset(0, (1.0 - t) * 14.0),
+            child: Transform.scale(
+              scale: 0.97 + 0.03 * t,
+              alignment: Alignment.center,
+              child: itemChild,
+            ),
+          ),
+        );
+      },
+      child: child,
+    );
   }
 
   void _handleCancel() {
@@ -1196,6 +1238,16 @@ class _QualitySelectorContentState
 
   @override
   Widget build(BuildContext context) {
+    ref.listen<DownloadModalState>(downloadModalProvider, (prev, next) {
+      final wasLoading = prev?.isLoading ?? true;
+      final prevCount = prev?.availableResolutions?.length ?? 0;
+      final nextCount = next.availableResolutions?.length ?? 0;
+      if ((wasLoading && !next.isLoading) ||
+          (prevCount == 0 && nextCount > 0)) {
+        _replayEntrance();
+      }
+    });
+
     final modalState = ref.watch(downloadModalProvider);
     final isLoading = modalState.isLoading || _internalLoading;
     final streams = modalState.streams ?? const [];
@@ -1206,8 +1258,45 @@ class _QualitySelectorContentState
         !hasDirectResolutions &&
         _playlist != null;
 
+    final reduceMotion = MediaQuery.disableAnimationsOf(context);
     final screenHeight = MediaQuery.sizeOf(context).height;
     final maxModalHeight = (screenHeight * 0.78).clamp(280.0, 560.0);
+
+    final String bodyStageKey = isLoading
+        ? 'loading'
+        : _error != null
+            ? 'error'
+            : hasDirectResolutions
+                ? 'resolutions_${modalState.availableResolutions!.length}'
+                : (_selectedStream == null && _playlist == null)
+                    ? 'streams_${streams.length}'
+                    : _playlist != null
+                        ? 'm3u8'
+                        : 'empty';
+
+    final Widget bodyContent = isLoading
+        ? const _ModalLoadingSkeleton(key: ValueKey('loading'))
+        : _error != null
+            ? KeyedSubtree(
+                key: const ValueKey('error'),
+                child: _buildError(modalState),
+              )
+            : hasDirectResolutions
+                ? KeyedSubtree(
+                    key: ValueKey(bodyStageKey),
+                    child: _buildResolutionList(modalState, reduceMotion),
+                  )
+                : (_selectedStream == null && _playlist == null)
+                    ? KeyedSubtree(
+                        key: ValueKey(bodyStageKey),
+                        child: _buildStreamsList(streams, reduceMotion),
+                      )
+                    : _playlist != null
+                        ? KeyedSubtree(
+                            key: const ValueKey('m3u8'),
+                            child: _buildM3u8Selectors(modalState),
+                          )
+                        : const SizedBox.shrink(key: ValueKey('empty'));
 
     return ConstrainedBox(
       constraints: BoxConstraints(maxHeight: maxModalHeight),
@@ -1221,17 +1310,14 @@ class _QualitySelectorContentState
             child: SingleChildScrollView(
               physics: const BouncingScrollPhysics(),
               padding: EdgeInsets.only(bottom: showM3u8Selector ? 8 : 16),
-              child: isLoading
-                  ? const _ModalLoadingSkeleton()
-                  : _error != null
-                      ? _buildError(modalState)
-                      : hasDirectResolutions
-                          ? _buildResolutionList(modalState)
-                          : (_selectedStream == null && _playlist == null)
-                              ? _buildStreamsList(streams)
-                              : _playlist != null
-                                  ? _buildM3u8Selectors(modalState)
-                                  : const SizedBox.shrink(),
+              child: AnimatedSwitcher(
+                duration: reduceMotion
+                    ? Duration.zero
+                    : const Duration(milliseconds: 220),
+                switchInCurve: AppMotion.easeOut,
+                switchOutCurve: AppMotion.easeIn,
+                child: bodyContent,
+              ),
             ),
           ),
           if (showM3u8Selector) ...[
@@ -1467,7 +1553,10 @@ class _QualitySelectorContentState
     );
   }
 
-  Widget _buildResolutionList(DownloadModalState modalState) {
+  Widget _buildResolutionList(
+    DownloadModalState modalState,
+    bool reduceMotion,
+  ) {
     final rawList = modalState.availableResolutions ?? const [];
     if (rawList.isEmpty) {
       return _buildEmptyMessage(
@@ -1503,7 +1592,11 @@ class _QualitySelectorContentState
             ),
           ),
           for (var i = 0; i < sortedResolutions.length; i++) ...[
-            _buildResolutionCard(sortedResolutions[i], modalState),
+            _buildStaggeredCard(
+              i,
+              _buildResolutionCard(sortedResolutions[i], modalState),
+              reduceMotion,
+            ),
             if (i < sortedResolutions.length - 1) const SizedBox(height: 8),
           ],
         ],
@@ -1675,7 +1768,7 @@ class _QualitySelectorContentState
     );
   }
 
-  Widget _buildStreamsList(List<PeachifyStream> streams) {
+  Widget _buildStreamsList(List<PeachifyStream> streams, bool reduceMotion) {
     if (streams.isEmpty) {
       return _buildEmptyMessage(
         icon: Icons.dns_outlined,
@@ -1703,66 +1796,70 @@ class _QualitySelectorContentState
             ),
           ),
           for (var i = 0; i < streams.length; i++) ...[
-            LiquidTapEffect(
-              onTap: () {
-                setState(() {
-                  _selectedStream = streams[i];
-                  _internalLoading = true;
-                  _playlist = null;
-                  _error = null;
-                });
-                _loadPlaylist(streams[i]);
-              },
-              child: Container(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 14,
-                  vertical: 13,
-                ),
-                decoration: BoxDecoration(
-                  color: AppColors.surfaceElevated.withValues(alpha: 0.88),
-                  borderRadius: BorderRadius.circular(14),
-                  border: Border.all(color: AppColors.rimSubtle),
-                ),
-                child: Row(
-                  children: [
-                    Container(
-                      width: 34,
-                      height: 34,
-                      decoration: BoxDecoration(
-                        color: AppColors.primary.withValues(alpha: 0.12),
-                        borderRadius: BorderRadius.circular(9),
-                        border: Border.all(
-                          color: AppColors.primary.withValues(alpha: 0.28),
+            _buildStaggeredCard(
+              i,
+              LiquidTapEffect(
+                onTap: () {
+                  setState(() {
+                    _selectedStream = streams[i];
+                    _internalLoading = true;
+                    _playlist = null;
+                    _error = null;
+                  });
+                  _loadPlaylist(streams[i]);
+                },
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 14,
+                    vertical: 13,
+                  ),
+                  decoration: BoxDecoration(
+                    color: AppColors.surfaceElevated.withValues(alpha: 0.88),
+                    borderRadius: BorderRadius.circular(14),
+                    border: Border.all(color: AppColors.rimSubtle),
+                  ),
+                  child: Row(
+                    children: [
+                      Container(
+                        width: 34,
+                        height: 34,
+                        decoration: BoxDecoration(
+                          color: AppColors.primary.withValues(alpha: 0.12),
+                          borderRadius: BorderRadius.circular(9),
+                          border: Border.all(
+                            color: AppColors.primary.withValues(alpha: 0.28),
+                          ),
+                        ),
+                        child: const Icon(
+                          Icons.dns_rounded,
+                          color: AppColors.primaryOnGlass,
+                          size: 17,
                         ),
                       ),
-                      child: const Icon(
-                        Icons.dns_rounded,
-                        color: AppColors.primaryOnGlass,
-                        size: 17,
-                      ),
-                    ),
-                    const SizedBox(width: 12),
-                    Expanded(
-                      child: Text(
-                        streams[i].providerName,
-                        style: GoogleFonts.plusJakartaSans(
-                          color: AppColors.textPrimary,
-                          fontWeight: FontWeight.w600,
-                          fontSize: 14.5,
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: Text(
+                          streams[i].providerName,
+                          style: GoogleFonts.plusJakartaSans(
+                            color: AppColors.textPrimary,
+                            fontWeight: FontWeight.w600,
+                            fontSize: 14.5,
+                          ),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
                         ),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
                       ),
-                    ),
-                    const SizedBox(width: 8),
-                    const Icon(
-                      Icons.chevron_right_rounded,
-                      color: AppColors.textMuted,
-                      size: 20,
-                    ),
-                  ],
+                      const SizedBox(width: 8),
+                      const Icon(
+                        Icons.chevron_right_rounded,
+                        color: AppColors.textMuted,
+                        size: 20,
+                      ),
+                    ],
+                  ),
                 ),
               ),
+              reduceMotion,
             ),
             if (i < streams.length - 1) const SizedBox(height: 8),
           ],
@@ -2333,7 +2430,7 @@ class _ModalCloseButton extends StatelessWidget {
 /// Ultra-lightweight single-controller opacity pulse skeleton (zero ShaderMask
 /// or BackdropFilter passes so low-end Android GPUs maintain locked 60fps).
 class _ModalLoadingSkeleton extends StatefulWidget {
-  const _ModalLoadingSkeleton();
+  const _ModalLoadingSkeleton({super.key});
 
   @override
   State<_ModalLoadingSkeleton> createState() => _ModalLoadingSkeletonState();

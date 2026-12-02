@@ -31,7 +31,10 @@ class BatchZipSelectorContent extends ConsumerStatefulWidget {
 }
 
 class _BatchZipSelectorContentState
-    extends ConsumerState<BatchZipSelectorContent> {
+    extends ConsumerState<BatchZipSelectorContent>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _entranceController;
+
   bool _isLoading = true;
   bool _isCancelled = false;
   String? _resolvingHref;
@@ -41,7 +44,52 @@ class _BatchZipSelectorContentState
   @override
   void initState() {
     super.initState();
+    _entranceController = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 420),
+    )..forward();
     _loadBatchOptions();
+  }
+
+  @override
+  void dispose() {
+    _isCancelled = true;
+    _entranceController.dispose();
+    super.dispose();
+  }
+
+  void _replayEntrance() {
+    if (!mounted || _isCancelled) return;
+    if (MediaQuery.disableAnimationsOf(context)) return;
+    _entranceController.forward(from: 0.0);
+  }
+
+  Widget _buildStaggeredOption(int index, Widget child, bool reduceMotion) {
+    if (reduceMotion) return child;
+    final start = (index * 0.11).clamp(0.0, 0.52);
+    final end = (start + 0.48).clamp(0.0, 1.0);
+    final curve = CurvedAnimation(
+      parent: _entranceController,
+      curve: Interval(start, end, curve: AppMotion.springOut),
+    );
+    return AnimatedBuilder(
+      animation: curve,
+      builder: (_, itemChild) {
+        final t = curve.value;
+        return Opacity(
+          opacity: t.clamp(0.0, 1.0),
+          child: Transform.translate(
+            offset: Offset(0, (1.0 - t) * 14.0),
+            child: Transform.scale(
+              scale: 0.97 + 0.03 * t,
+              alignment: Alignment.center,
+              child: itemChild,
+            ),
+          ),
+        );
+      },
+      child: child,
+    );
   }
 
   void _close() {
@@ -149,6 +197,7 @@ class _BatchZipSelectorContentState
               _options = batchButtons;
               _isLoading = false;
             });
+            _replayEntrance();
           }
           return;
         }
@@ -195,6 +244,9 @@ class _BatchZipSelectorContentState
                 'No Batch/Zip archives available for Season ${widget.seasonNumber}.';
           }
         });
+        if (batchButtons.isNotEmpty) {
+          _replayEntrance();
+        }
       }
     } catch (e) {
       if (mounted && !_isCancelled) {
@@ -294,9 +346,16 @@ class _BatchZipSelectorContentState
 
   @override
   Widget build(BuildContext context) {
+    final reduceMotion = MediaQuery.disableAnimationsOf(context);
     final screenHeight = MediaQuery.sizeOf(context).height;
     final maxModalHeight = (screenHeight * 0.72).clamp(260.0, 500.0);
     final seasonLabel = 'S${widget.seasonNumber.toString().padLeft(2, '0')}';
+
+    final stageKey = _isLoading
+        ? 'loading'
+        : _error != null
+            ? 'error'
+            : 'options_${_options.length}';
 
     return ConstrainedBox(
       key: const ValueKey('batch_zip_modal'),
@@ -429,91 +488,105 @@ class _BatchZipSelectorContentState
             child: SingleChildScrollView(
               physics: const BouncingScrollPhysics(),
               padding: const EdgeInsets.fromLTRB(16, 12, 16, 16),
-              child: _isLoading
-                  ? Padding(
-                      padding: const EdgeInsets.symmetric(vertical: 22),
-                      child: Row(
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        children: [
-                          const SizedBox(
-                            width: 17,
-                            height: 17,
-                            child: CircularProgressIndicator(
-                              color: AppColors.primaryOnGlass,
-                              strokeWidth: 2,
-                            ),
-                          ),
-                          const SizedBox(width: 12),
-                          Flexible(
-                            child: Text(
-                              'Checking season archives…',
-                              style: GoogleFonts.inter(
-                                color: AppColors.textSecondary,
-                                fontSize: 13,
-                                fontWeight: FontWeight.w500,
-                              ),
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                            ),
-                          ),
-                        ],
-                      ),
-                    )
-                  : _error != null
-                      ? Padding(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 8,
-                            vertical: 18,
-                          ),
-                          child: Row(
-                            mainAxisAlignment: MainAxisAlignment.center,
-                            children: [
-                              const Icon(
-                                Icons.inventory_2_outlined,
-                                size: 20,
-                                color: AppColors.textMuted,
-                              ),
-                              const SizedBox(width: 10),
-                              Flexible(
-                                child: Text(
-                                  _error!,
-                                  style: GoogleFonts.inter(
-                                    color: AppColors.textSecondary,
-                                    fontSize: 13,
-                                  ),
-                                  maxLines: 2,
-                                  overflow: TextOverflow.ellipsis,
-                                ),
-                              ),
-                            ],
-                          ),
-                        )
-                      : Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          mainAxisSize: MainAxisSize.min,
+              child: AnimatedSwitcher(
+                duration: reduceMotion
+                    ? Duration.zero
+                    : const Duration(milliseconds: 220),
+                switchInCurve: AppMotion.easeOut,
+                switchOutCurve: AppMotion.easeIn,
+                child: _isLoading
+                    ? Padding(
+                        key: const ValueKey('loading'),
+                        padding: const EdgeInsets.symmetric(vertical: 22),
+                        child: Row(
+                          mainAxisAlignment: MainAxisAlignment.center,
                           children: [
-                            Padding(
-                              padding: const EdgeInsets.only(
-                                left: 2,
-                                bottom: 10,
-                              ),
-                              child: Text(
-                                'SELECT ARCHIVE QUALITY',
-                                style: GoogleFonts.inter(
-                                  color: AppColors.textMuted,
-                                  fontSize: 10.5,
-                                  fontWeight: FontWeight.w700,
-                                  letterSpacing: 0.9,
-                                ),
+                            const SizedBox(
+                              width: 17,
+                              height: 17,
+                              child: CircularProgressIndicator(
+                                color: AppColors.primaryOnGlass,
+                                strokeWidth: 2,
                               ),
                             ),
-                            for (var i = 0; i < _options.length; i++) ...[
-                              _buildOptionCard(_options[i]),
-                              if (i < _options.length - 1)
-                                const SizedBox(height: 8),
-                            ],
+                            const SizedBox(width: 12),
+                            Flexible(
+                              child: Text(
+                                'Checking season archives…',
+                                style: GoogleFonts.inter(
+                                  color: AppColors.textSecondary,
+                                  fontSize: 13,
+                                  fontWeight: FontWeight.w500,
+                                ),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                            ),
                           ],
                         ),
+                      )
+                    : _error != null
+                        ? Padding(
+                            key: const ValueKey('error'),
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 8,
+                              vertical: 18,
+                            ),
+                            child: Row(
+                              mainAxisAlignment: MainAxisAlignment.center,
+                              children: [
+                                const Icon(
+                                  Icons.inventory_2_outlined,
+                                  size: 20,
+                                  color: AppColors.textMuted,
+                                ),
+                                const SizedBox(width: 10),
+                                Flexible(
+                                  child: Text(
+                                    _error!,
+                                    style: GoogleFonts.inter(
+                                      color: AppColors.textSecondary,
+                                      fontSize: 13,
+                                    ),
+                                    maxLines: 2,
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          )
+                        : Column(
+                            key: ValueKey(stageKey),
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Padding(
+                                padding: const EdgeInsets.only(
+                                  left: 2,
+                                  bottom: 10,
+                                ),
+                                child: Text(
+                                  'SELECT ARCHIVE QUALITY',
+                                  style: GoogleFonts.inter(
+                                    color: AppColors.textMuted,
+                                    fontSize: 10.5,
+                                    fontWeight: FontWeight.w700,
+                                    letterSpacing: 0.9,
+                                  ),
+                                ),
+                              ),
+                              for (var i = 0; i < _options.length; i++) ...[
+                                _buildStaggeredOption(
+                                  i,
+                                  _buildOptionCard(_options[i]),
+                                  reduceMotion,
+                                ),
+                                if (i < _options.length - 1)
+                                  const SizedBox(height: 8),
+                              ],
+                            ],
+                          ),
+              ),
             ),
           ),
         ],

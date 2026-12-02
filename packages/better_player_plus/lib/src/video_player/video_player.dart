@@ -231,7 +231,9 @@ class VideoPlayerController extends ValueNotifier<VideoPlayerValue> {
             textTracks: event.textTracks,
           );
           _initializingCompleter.complete(null);
-          _applyPlayPause();
+          if (value.isPlaying) {
+            _applyPlayPause();
+          }
         case VideoEventType.completed:
           value = value.copyWith(isPlaying: false, position: value.duration);
           _timer?.cancel();
@@ -526,13 +528,12 @@ class VideoPlayerController extends ValueNotifier<VideoPlayerValue> {
   /// and silently clamped.
   Future<void> seekTo(Duration? position) async {
     _timer?.cancel();
-    bool isPlaying = value.isPlaying;
+    final bool wasPlayingBeforeSeek = value.isPlaying;
     final int positionInMs = value.position.inMilliseconds;
     final int durationInMs = value.duration?.inMilliseconds ?? 0;
+    final bool restartFromEnd =
+        positionInMs >= durationInMs && position?.inMilliseconds == 0;
 
-    if (positionInMs >= durationInMs && position?.inMilliseconds == 0) {
-      isPlaying = true;
-    }
     if (_isDisposed) {
       return;
     }
@@ -548,11 +549,17 @@ class VideoPlayerController extends ValueNotifier<VideoPlayerValue> {
     _seekPosition = positionToSeek;
 
     await _videoPlayerPlatform.seekTo(_textureId, positionToSeek);
+    if (_isDisposed) {
+      return;
+    }
     _updatePosition(position);
 
-    if (isPlaying) {
+    // Re-read `value.isPlaying` AFTER the async platform seek so a concurrent
+    // `play()` (e.g. autoPlay on resume) is never clobbered by a stale `false`.
+    final bool shouldPlay = value.isPlaying || restartFromEnd;
+    if (shouldPlay) {
       await play();
-    } else {
+    } else if (wasPlayingBeforeSeek) {
       await pause();
     }
   }

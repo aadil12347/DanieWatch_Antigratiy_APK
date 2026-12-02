@@ -508,6 +508,11 @@ class BetterPlayerController {
 
     _videoEventStreamSubscription = videoPlayerController?.videoEventStreamController.stream.listen(_handleVideoEvent);
 
+    final startAt = betterPlayerConfiguration.startAt;
+    if (startAt != null && startAt > Duration.zero) {
+      await seekTo(startAt);
+    }
+
     final fullScreenByDefault = betterPlayerConfiguration.fullScreenByDefault;
     if (betterPlayerConfiguration.autoPlay) {
       if (fullScreenByDefault && !isFullScreen) {
@@ -526,11 +531,6 @@ class BetterPlayerController {
       if (fullScreenByDefault) {
         enterFullScreen();
       }
-    }
-
-    final startAt = betterPlayerConfiguration.startAt;
-    if (startAt != null) {
-      await seekTo(startAt);
     }
   }
 
@@ -578,7 +578,8 @@ class BetterPlayerController {
       throw StateError('The data source has not been initialized');
     }
 
-    if (_appLifecycleState == AppLifecycleState.resumed) {
+    if (_appLifecycleState == AppLifecycleState.resumed ||
+        !betterPlayerConfiguration.handleLifecycle) {
       await videoPlayerController!.play();
       _hasCurrentDataSourceStarted = true;
       _wasPlayingBeforePause = null;

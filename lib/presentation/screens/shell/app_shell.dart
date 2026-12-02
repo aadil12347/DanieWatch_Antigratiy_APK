@@ -322,22 +322,31 @@ class _AppShellState extends ConsumerState<AppShell>
               },
               child: widget.navigationShell,
             ),
-            // Barrier to dismiss modal when tapping outside
-            if (isModalOpen)
-              Positioned.fill(
-                child: GestureDetector(
-                  behavior: HitTestBehavior.opaque,
-                  onTap: () {
-                    if (isSupportOpen) {
-                      _closeSupportModal();
-                    } else {
-                      _closeAllModals();
-                    }
-                  },
-                  // PERF: ColoredBox is lighter than Container (no layout overhead)
-                  child: const ColoredBox(color: Color(0x66000000)),
+            // Barrier to dismiss modal when tapping outside (smooth fade in/out)
+            Positioned.fill(
+              child: IgnorePointer(
+                ignoring: !isModalOpen,
+                child: AnimatedOpacity(
+                  opacity: isModalOpen ? 1.0 : 0.0,
+                  duration: MediaQuery.disableAnimationsOf(context)
+                      ? Duration.zero
+                      : const Duration(milliseconds: 240),
+                  curve: AppMotion.easeOut,
+                  child: GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onTap: () {
+                      if (isSupportOpen) {
+                        _closeSupportModal();
+                      } else {
+                        _closeAllModals();
+                      }
+                    },
+                    // PERF: ColoredBox is lighter than Container (no layout overhead)
+                    child: const ColoredBox(color: Color(0x73000000)),
+                  ),
                 ),
               ),
+            ),
             // Floating support FAB
             if (!isSupportOpen && !isOtherModalOpen)
               const SupportFAB(),
@@ -345,6 +354,10 @@ class _AppShellState extends ConsumerState<AppShell>
             if (!isSearchExpanded && !hideNavBar)
               Builder(builder: (context) {
                 final r = Responsive(context);
+                final reduceMotion = MediaQuery.disableAnimationsOf(context);
+                final morphDuration = reduceMotion
+                    ? Duration.zero
+                    : const Duration(milliseconds: 270);
                 final navBottom = MediaQuery.paddingOf(context).bottom + r.h(24);
                 final anyModalOpen = isOtherModalOpen || isSupportOpen;
                 final navMaxWidth = anyModalOpen ? r.wClamped(600, minVal: 320) : r.wClamped(400, minVal: 280);
@@ -362,9 +375,8 @@ class _AppShellState extends ConsumerState<AppShell>
                   child: RepaintBoundary(
                     child: Center(
                       child: AnimatedContainer(
-                        // PERF: 350ms → 200ms — snappier modal open/close
-                        duration: const Duration(milliseconds: 200),
-                        curve: Curves.easeOutCubic,
+                        duration: morphDuration,
+                        curve: AppMotion.springOut,
                         constraints: BoxConstraints(maxWidth: navMaxWidth),
                         child: Padding(
                           padding: EdgeInsets.symmetric(horizontal: navHPad),
@@ -378,19 +390,17 @@ class _AppShellState extends ConsumerState<AppShell>
                             enableTouchRipple: false,
                             edgeGlow: anyModalOpen ? 0.10 : 0.18,
                           child: AnimatedSize(
-                            // PERF: 300ms → 200ms, Clip.hardEdge → Clip.none (GPU savings)
-                            duration: const Duration(milliseconds: 200),
-                            curve: Curves.easeOutCubic,
+                            duration: morphDuration,
+                            curve: AppMotion.springOut,
                             alignment: Alignment.bottomCenter,
                             clipBehavior: Clip.none,
                             child: AnimatedSwitcher(
-                              // PERF: 300ms → 200ms
-                              duration: const Duration(milliseconds: 200),
+                              duration: morphDuration,
                               // Outgoing: fade out FAST in first 50% so buttons
                               // vanish before container size changes squish them
                               switchOutCurve: const Interval(0.5, 1.0),
-                              // Incoming: fade in from 30% mark onward
-                              switchInCurve: const Interval(0.3, 1.0, curve: Curves.easeOut),
+                              // Incoming: glide in smoothly from 22% onward
+                              switchInCurve: const Interval(0.22, 1.0, curve: AppMotion.springOut),
                               // CRITICAL: Use bottomCenter alignment so old navbar
                               // stays pinned to bottom instead of drifting to center
                               layoutBuilder: (Widget? currentChild, List<Widget> previousChildren) {
@@ -405,9 +415,30 @@ class _AppShellState extends ConsumerState<AppShell>
                                 );
                               },
                               transitionBuilder: (child, animation) {
+                                if (reduceMotion) {
+                                  return FadeTransition(
+                                    opacity: animation,
+                                    child: child,
+                                  );
+                                }
+                                final slideAnim = Tween<Offset>(
+                                  begin: const Offset(0, 0.04),
+                                  end: Offset.zero,
+                                ).animate(animation);
+                                final scaleAnim = Tween<double>(
+                                  begin: 0.975,
+                                  end: 1.0,
+                                ).animate(animation);
                                 return FadeTransition(
                                   opacity: animation,
-                                  child: child,
+                                  child: SlideTransition(
+                                    position: slideAnim,
+                                    child: ScaleTransition(
+                                      scale: scaleAnim,
+                                      alignment: Alignment.bottomCenter,
+                                      child: child,
+                                    ),
+                                  ),
                                 );
                               },
                               child: isSupportOpen
