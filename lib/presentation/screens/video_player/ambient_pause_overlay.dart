@@ -289,78 +289,6 @@ class AmbientPauseOverlay extends StatelessWidget {
       crossAxisAlignment: CrossAxisAlignment.start,
       mainAxisSize: MainAxisSize.min,
       children: [
-        // Eyebrow: "PAUSED" Capsule + Active Resolution
-        Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-              decoration: BoxDecoration(
-                color: VidstackTheme.brand.withValues(alpha: 0.24),
-                borderRadius: BorderRadius.circular(999),
-                border: Border.all(
-                  color: VidstackTheme.brandBright.withValues(alpha: 0.50),
-                  width: 1,
-                ),
-              ),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Container(
-                    width: 6,
-                    height: 6,
-                    decoration: const BoxDecoration(
-                      color: VidstackTheme.brandBright,
-                      shape: BoxShape.circle,
-                      boxShadow: [
-                        BoxShadow(
-                          color: VidstackTheme.brandBright,
-                          blurRadius: 6,
-                        ),
-                      ],
-                    ),
-                  ),
-                  const SizedBox(width: 6),
-                  Text(
-                    'PAUSED',
-                    style: GoogleFonts.inter(
-                      color: Colors.white,
-                      fontSize: 10,
-                      fontWeight: FontWeight.w800,
-                      letterSpacing: 1.3,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-            if (activeQuality != null && activeQuality.isNotEmpty) ...[
-              const SizedBox(width: 8),
-              Container(
-                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3.5),
-                decoration: BoxDecoration(
-                  color: Colors.white.withValues(alpha: 0.10),
-                  borderRadius: BorderRadius.circular(999),
-                  border: Border.all(
-                    color: Colors.white.withValues(alpha: 0.16),
-                  ),
-                ),
-                child: Text(
-                  activeQuality,
-                  style: GoogleFonts.inter(
-                    color: Colors.white.withValues(alpha: 0.88),
-                    fontSize: 10,
-                    fontWeight: FontWeight.w700,
-                    letterSpacing: 0.4,
-                    fontFeatures: AppTheme.tabularNums,
-                  ),
-                ),
-              ),
-            ],
-          ],
-        ),
-
-        const SizedBox(height: 12),
-
         // Official TMDB Logo or Bold Cinema Display Title
         if (logoUrl != null && logoUrl!.isNotEmpty)
           ConstrainedBox(
@@ -382,7 +310,7 @@ class AmbientPauseOverlay extends StatelessWidget {
 
         const SizedBox(height: 10),
 
-        // Metadata Pills Row (Episode Badge/Title, Year, Rating, Genres)
+        // Metadata Pills Row (Episode Badge/Title, Active Quality, Genres)
         ConstrainedBox(
           constraints: BoxConstraints(maxWidth: maxTextWidth + 60),
           child: Wrap(
@@ -415,40 +343,28 @@ class AmbientPauseOverlay extends StatelessWidget {
                     ),
                   ),
                 ),
-              if (year != null && year! > 1900)
-                _buildMetaPill('${year!}'),
-              if (rating != null && rating! > 0)
+              if (activeQuality != null && activeQuality.isNotEmpty)
                 Container(
                   padding: const EdgeInsets.symmetric(
-                    horizontal: 8.5,
+                    horizontal: 9,
                     vertical: 3.5,
                   ),
                   decoration: BoxDecoration(
-                    color: const Color(0x26FBBF24),
+                    color: Colors.white.withValues(alpha: 0.10),
                     borderRadius: BorderRadius.circular(999),
                     border: Border.all(
-                      color: const Color(0x66FBBF24),
+                      color: Colors.white.withValues(alpha: 0.16),
                     ),
                   ),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      const Icon(
-                        Icons.star_rounded,
-                        color: Color(0xFFFBBF24),
-                        size: 13,
-                      ),
-                      const SizedBox(width: 3.5),
-                      Text(
-                        rating!.toStringAsFixed(1),
-                        style: GoogleFonts.inter(
-                          color: Colors.white,
-                          fontSize: 11.5,
-                          fontWeight: FontWeight.w700,
-                          fontFeatures: AppTheme.tabularNums,
-                        ),
-                      ),
-                    ],
+                  child: Text(
+                    activeQuality,
+                    style: GoogleFonts.inter(
+                      color: Colors.white.withValues(alpha: 0.88),
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w700,
+                      letterSpacing: 0.4,
+                      fontFeatures: AppTheme.tabularNums,
+                    ),
                   ),
                 ),
               for (final genre in genres.take(3))

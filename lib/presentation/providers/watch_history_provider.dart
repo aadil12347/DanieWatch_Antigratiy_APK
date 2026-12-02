@@ -198,6 +198,68 @@ class WatchHistoryItem {
     return '$tmdbId';
   }
 
+  static final RegExp _dedupeTrailingSeasonEpPattern = RegExp(
+    r'\s*(?:[\-–—:]\s*)?(?:Season\s*\d+\s*)?(?:S\d+\s*E\d+|(?:Episode|Ep\.?)\s*\d+).*$',
+    caseSensitive: false,
+  );
+  static final RegExp _dedupeNonAlnumPattern = RegExp(r'[^a-z0-9]+');
+
+  /// Canonical lowercase title used to deduplicate the exact same movie or
+  /// season+episode when opened via two different IDs (e.g. a synthetic
+  /// Vegamovies/Rogmovies hash ID vs the real TMDB ID).
+  String get normalizedTitleKey {
+    var t = cleanTitle;
+    if (normalizedMediaType == 'tv') {
+      t = t.replaceAll(_dedupeTrailingSeasonEpPattern, '');
+    }
+    return t.toLowerCase().replaceAll(_dedupeNonAlnumPattern, ' ').trim();
+  }
+
+  /// True when [other] represents the exact same Continue Watching entry
+  /// (same movie, or same series + same season + same episode), even if one
+  /// entry was saved under a synthetic scraper ID and another under a real
+  /// TMDB ID. Different episodes in the same season (e.g. S01E01 vs S01E02)
+  /// always return `false` so both are kept.
+  bool isSameEntryAs(WatchHistoryItem other) {
+    if (uniqueKey == other.uniqueKey || legacyKey == other.legacyKey) {
+      return true;
+    }
+    if (mediaType == 'offline' || other.mediaType == 'offline') {
+      return false;
+    }
+    if (normalizedMediaType != other.normalizedMediaType) {
+      return false;
+    }
+    if (normalizedMediaType == 'tv') {
+      if (season != other.season || episode != other.episode) {
+        return false;
+      }
+      if (tmdbId > 0 && tmdbId == other.tmdbId) return true;
+      final myVcloud = vcloudUrl?.trim();
+      final otherVcloud = other.vcloudUrl?.trim();
+      if (myVcloud != null &&
+          myVcloud.isNotEmpty &&
+          myVcloud == otherVcloud) {
+        return true;
+      }
+      final myTitle = normalizedTitleKey;
+      final otherTitle = other.normalizedTitleKey;
+      return myTitle.isNotEmpty && myTitle == otherTitle;
+    }
+
+    if (tmdbId > 0 && tmdbId == other.tmdbId) return true;
+    final myVcloud = vcloudUrl?.trim();
+    final otherVcloud = other.vcloudUrl?.trim();
+    if (myVcloud != null &&
+        myVcloud.isNotEmpty &&
+        myVcloud == otherVcloud) {
+      return true;
+    }
+    final myTitle = normalizedTitleKey;
+    final otherTitle = other.normalizedTitleKey;
+    return myTitle.isNotEmpty && myTitle == otherTitle;
+  }
+
   /// Progress as a 0.0–1.0 fraction
   double get progress =>
       duration > 0 ? (currentTime / duration).clamp(0.0, 1.0) : 0.0;
@@ -397,6 +459,51 @@ class WatchHistoryNotifier extends StateNotifier<List<WatchHistoryItem>> {
 
   Future<void> ensureLoaded() => _loadFuture;
 
+  WatchHistoryItem _mergeDuplicatePair(
+    WatchHistoryItem a,
+    WatchHistoryItem b,
+  ) {
+    final primary = a.timestamp >= b.timestamp ? a : b;
+    final secondary = identical(primary, a) ? b : a;
+
+    String? bestThumb = primary.thumbnailPath;
+    int? bestThumbUpdated = primary.thumbnailUpdatedAt;
+    if ((bestThumb == null || bestThumb.isEmpty) &&
+        secondary.thumbnailPath != null &&
+        secondary.thumbnailPath!.isNotEmpty) {
+      bestThumb = secondary.thumbnailPath;
+      bestThumbUpdated = secondary.thumbnailUpdatedAt ?? secondary.timestamp;
+    }
+
+    final mergedVcloud =
+        (primary.vcloudUrl != null && primary.vcloudUrl!.isNotEmpty)
+            ? primary.vcloudUrl
+            : secondary.vcloudUrl;
+
+    final useSecondaryPlay =
+        (secondary.playUrl != null && secondary.playUrl!.isNotEmpty) &&
+            ((primary.playUrl == null || primary.playUrl!.isEmpty) ||
+                (secondary.playUrlSavedAt ?? 0) >
+                    (primary.playUrlSavedAt ?? 0));
+    final mergedPlayUrl =
+        useSecondaryPlay ? secondary.playUrl : primary.playUrl;
+    final mergedPlaySavedAt =
+        useSecondaryPlay ? secondary.playUrlSavedAt : primary.playUrlSavedAt;
+
+    return primary.copyWith(
+      episodeTitle: primary.episodeTitle ?? secondary.episodeTitle,
+      posterUrl: primary.posterUrl ?? secondary.posterUrl,
+      thumbnailUrl: primary.thumbnailUrl ?? secondary.thumbnailUrl,
+      backdropUrl: primary.backdropUrl ?? secondary.backdropUrl,
+      thumbnailPath: bestThumb,
+      thumbnailUpdatedAt: bestThumbUpdated,
+      vcloudUrl: mergedVcloud,
+      playUrl: mergedPlayUrl,
+      playUrlSavedAt: mergedPlaySavedAt,
+      preferredQuality: primary.preferredQuality ?? secondary.preferredQuality,
+    );
+  }
+
   Future<void> _loadFromStorage() async {
     try {
       final now = _clock();
@@ -407,7 +514,27 @@ class WatchHistoryNotifier extends StateNotifier<List<WatchHistoryItem>> {
 
       final prefs = await SharedPreferences.getInstance();
       final raw = prefs.getString(_storageKey);
-      final Map<String, WatchHistoryItem> mergedByKey = {};
+      final mergedList = <WatchHistoryItem>[];
+      final supersededDuplicates = <WatchHistoryItem>[];
+      bool dedupedAny = false;
+
+      void mergeCandidate(WatchHistoryItem incoming) {
+        final existingIdx =
+            mergedList.indexWhere((e) => e.isSameEntryAs(incoming));
+        if (existingIdx == -1) {
+          mergedList.add(incoming);
+          return;
+        }
+        final existing = mergedList[existingIdx];
+        final merged = _mergeDuplicatePair(existing, incoming);
+        mergedList[existingIdx] = merged;
+        if (existing.uniqueKey != incoming.uniqueKey) {
+          dedupedAny = true;
+          final dropped =
+              merged.uniqueKey == existing.uniqueKey ? incoming : existing;
+          supersededDuplicates.add(dropped);
+        }
+      }
 
       if (raw != null && raw.isNotEmpty) {
         final List<dynamic> decoded = jsonDecode(raw);
@@ -415,7 +542,7 @@ class WatchHistoryNotifier extends StateNotifier<List<WatchHistoryItem>> {
           final item =
               WatchHistoryItem.fromJson(Map<String, dynamic>.from(entry));
           if (item.tmdbId > 0) {
-            mergedByKey[item.uniqueKey] = item;
+            mergeCandidate(item);
           }
         }
       }
@@ -427,60 +554,25 @@ class WatchHistoryNotifier extends StateNotifier<List<WatchHistoryItem>> {
       for (final row in sqlRows) {
         final sqlItem = WatchHistoryItem.fromSqliteRow(row);
         if (sqlItem.tmdbId <= 0) continue;
-        final existing = mergedByKey[sqlItem.uniqueKey];
-        if (existing == null) {
+        final hasMatch = mergedList.any((e) => e.isSameEntryAs(sqlItem));
+        if (!hasMatch) {
           if (!sqlItem.isFinished && sqlItem.currentTime >= 3) {
-            mergedByKey[sqlItem.uniqueKey] = sqlItem;
+            mergedList.add(sqlItem);
           }
         } else {
-          String? bestThumb = existing.thumbnailPath;
-          int? bestThumbUpdated = existing.thumbnailUpdatedAt;
-          if ((bestThumb == null || bestThumb.isEmpty) &&
-              sqlItem.thumbnailPath != null &&
-              sqlItem.thumbnailPath!.isNotEmpty) {
-            bestThumb = sqlItem.thumbnailPath;
-            bestThumbUpdated =
-                sqlItem.thumbnailUpdatedAt ?? existing.timestamp;
-          } else if (sqlItem.timestamp > existing.timestamp &&
-              sqlItem.thumbnailPath != null &&
-              sqlItem.thumbnailPath!.isNotEmpty) {
-            bestThumb = sqlItem.thumbnailPath;
-            bestThumbUpdated = sqlItem.timestamp;
-          }
-
-          final mergedVcloud = (sqlItem.vcloudUrl != null &&
-                  sqlItem.vcloudUrl!.isNotEmpty)
-              ? sqlItem.vcloudUrl
-              : existing.vcloudUrl;
-
-          final useSqlPlay = (sqlItem.playUrlSavedAt ?? 0) >
-              (existing.playUrlSavedAt ?? 0);
-          final mergedPlayUrl =
-              useSqlPlay ? sqlItem.playUrl : existing.playUrl;
-          final mergedPlaySavedAt =
-              useSqlPlay ? sqlItem.playUrlSavedAt : existing.playUrlSavedAt;
-
-          mergedByKey[sqlItem.uniqueKey] = existing.copyWith(
-            thumbnailPath: bestThumb,
-            thumbnailUpdatedAt: bestThumbUpdated,
-            vcloudUrl: mergedVcloud,
-            playUrl: mergedPlayUrl,
-            playUrlSavedAt: mergedPlaySavedAt,
-            preferredQuality:
-                sqlItem.preferredQuality ?? existing.preferredQuality,
-          );
+          mergeCandidate(sqlItem);
         }
       }
 
       bool purgedAny = false;
       final cleanedItems = <WatchHistoryItem>[];
-      final sqlClearFutures = <Future<void>>[];
+      final sqlCleanupFutures = <Future<void>>[];
 
-      for (final item in mergedByKey.values) {
+      for (final item in mergedList) {
         if (item.shouldPurgeDirectPlayUrl(nowMs: now)) {
           purgedAny = true;
           cleanedItems.add(item.copyWith(clearPlayUrl: true));
-          sqlClearFutures.add(
+          sqlCleanupFutures.add(
             AppDatabase.instance.clearContinueWatchingPlayUrl(
               item.tmdbId,
               mediaType: item.mediaType,
@@ -495,13 +587,29 @@ class WatchHistoryNotifier extends StateNotifier<List<WatchHistoryItem>> {
 
       cleanedItems.sort((a, b) => b.timestamp.compareTo(a.timestamp));
       final nextState = cleanedItems.take(_maxItems).toList();
+      final keptKeys = {for (final e in nextState) e.uniqueKey};
+
+      for (final dup in supersededDuplicates) {
+        if (!keptKeys.contains(dup.uniqueKey)) {
+          _deleteLocalThumbnailIfUnused(dup.thumbnailPath, nextState);
+          sqlCleanupFutures.add(
+            AppDatabase.instance.removeContinueWatchingEntry(
+              dup.tmdbId,
+              mediaType: dup.mediaType,
+              season: dup.season,
+              episode: dup.episode,
+            ),
+          );
+        }
+      }
+
       _isLoaded = true;
       state = nextState;
 
-      if (purgedAny) {
+      if (purgedAny || dedupedAny) {
         await Future.wait([
           _persistToStorage(nextState),
-          ...sqlClearFutures,
+          ...sqlCleanupFutures,
         ]);
       }
     } catch (_) {
@@ -941,27 +1049,27 @@ class WatchHistoryNotifier extends StateNotifier<List<WatchHistoryItem>> {
     }
 
     final key = item.uniqueKey;
-    final legacyKey = item.legacyKey;
 
-    WatchHistoryItem? previous;
+    final matchedPrevious = <WatchHistoryItem>[];
     for (final existing in state) {
-      if (existing.uniqueKey == key || existing.legacyKey == legacyKey) {
-        previous = existing;
-        break;
+      if (existing.isSameEntryAs(item)) {
+        matchedPrevious.add(existing);
       }
+    }
+    WatchHistoryItem? previous;
+    if (matchedPrevious.isNotEmpty) {
+      previous = matchedPrevious.reduce((a, b) => _mergeDuplicatePair(a, b));
     }
 
     if (item.isFinished) {
-      final filtered = state
-          .where((existing) =>
-              existing.uniqueKey != key && existing.legacyKey != legacyKey)
-          .toList();
+      final filtered =
+          state.where((existing) => !existing.isSameEntryAs(item)).toList();
       if (filtered.length != state.length) {
         state = filtered;
-        _deleteLocalThumbnailIfUnused(
-          previous?.thumbnailPath ?? item.thumbnailPath,
-          filtered,
-        );
+        for (final prev in matchedPrevious) {
+          _deleteLocalThumbnailIfUnused(prev.thumbnailPath, filtered);
+        }
+        _deleteLocalThumbnailIfUnused(item.thumbnailPath, filtered);
         await Future.wait([
           _persistToStorage(filtered),
           AppDatabase.instance.removeContinueWatchingEntry(
@@ -970,6 +1078,14 @@ class WatchHistoryNotifier extends StateNotifier<List<WatchHistoryItem>> {
             season: item.season,
             episode: item.episode,
           ),
+          for (final prev in matchedPrevious)
+            if (prev.uniqueKey != key)
+              AppDatabase.instance.removeContinueWatchingEntry(
+                prev.tmdbId,
+                mediaType: prev.mediaType,
+                season: prev.season,
+                episode: prev.episode,
+              ),
         ]);
       }
       return;
@@ -1032,7 +1148,7 @@ class WatchHistoryNotifier extends StateNotifier<List<WatchHistoryItem>> {
 
     final updated = <WatchHistoryItem>[mergedItem];
     for (final existing in state) {
-      if (existing.uniqueKey != key && existing.legacyKey != legacyKey) {
+      if (!existing.isSameEntryAs(item)) {
         if (existing.shouldPurgeDirectPlayUrl(nowMs: now)) {
           updated.add(existing.copyWith(clearPlayUrl: true));
         } else {
@@ -1044,9 +1160,23 @@ class WatchHistoryNotifier extends StateNotifier<List<WatchHistoryItem>> {
     final nextState = updated.take(_maxItems).toList();
     state = nextState;
 
+    final staleDuplicateRows = matchedPrevious
+        .where((prev) => prev.uniqueKey != key)
+        .toList();
+    for (final dup in staleDuplicateRows) {
+      _deleteLocalThumbnailIfUnused(dup.thumbnailPath, nextState);
+    }
+
     await Future.wait([
       _persistToStorage(nextState),
       _persistItemToSqlite(mergedItem),
+      for (final dup in staleDuplicateRows)
+        AppDatabase.instance.removeContinueWatchingEntry(
+          dup.tmdbId,
+          mediaType: dup.mediaType,
+          season: dup.season,
+          episode: dup.episode,
+        ),
     ]);
   }
 
