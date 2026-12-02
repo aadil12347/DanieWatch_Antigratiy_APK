@@ -296,7 +296,7 @@ class _QualitySelectorContentState
     }
 
     String? downloadUrl;
-    String providerName = 'V-Cloud';
+    String providerName = 'Direct Server';
     String? extractedSize;
 
     try {
@@ -963,9 +963,6 @@ class _QualitySelectorContentState
     if (l.contains('fastdl') || l.contains('googleusercontent')) {
       return 'FastDL';
     }
-    if (l.contains('vcloud') || l.contains('v-cloud') || l.contains('hubcloud')) {
-      return 'V-Cloud';
-    }
     return null;
   }
 
@@ -1015,15 +1012,8 @@ class _QualitySelectorContentState
       tags.add('Multi Audio');
     }
 
-    // Server / Container tag
-    final serverTag = _detectServerTag(modalState.resolutionUrls?[rawRes]);
-    if (serverTag != null && tags.length < 3) {
-      tags.add(serverTag);
-    }
-
     if (tags.isEmpty) {
       tags.add(_tierSpecFor(rawRes).defaultNote);
-      tags.add('MKV');
     }
 
     return tags.take(3).toList();

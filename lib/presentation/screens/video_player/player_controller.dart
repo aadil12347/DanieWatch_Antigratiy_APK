@@ -548,7 +548,7 @@ class PlayerController extends ChangeNotifier {
               : _preferredWatchQuality.shortLabel;
           _selectedResolution = normLabel;
           final initialLink = ExtractorLink(
-            sourceName: 'VCloud',
+            sourceName: 'Direct Server',
             displayName: normLabel.toUpperCase(),
             url: resolvedUrl,
             quality: _preferredWatchQuality.targetHeight ?? 720,
@@ -784,13 +784,13 @@ class PlayerController extends ChangeNotifier {
       final alreadyExists = _sources.any(
         (s) =>
             s.url == url ||
-            (s.quality == qVal && s.sourceName == 'VCloud'),
+            (s.quality == qVal && s.sourceName == 'Direct Server'),
       );
 
       if (!alreadyExists) {
         _sources.add(
           ExtractorLink(
-            sourceName: 'VCloud',
+            sourceName: 'Direct Server',
             displayName: PlaybackQualityHelper.normalizeQualityLabel(
               res,
               height: qVal,
@@ -826,7 +826,7 @@ class PlayerController extends ChangeNotifier {
   }) async {
     final qVal = PlaybackQualityHelper.parseHeight(resKey) ?? 720;
     final link = ExtractorLink(
-      sourceName: 'VCloud',
+      sourceName: 'Direct Server',
       displayName:
           PlaybackQualityHelper.normalizeQualityLabel(resKey, height: qVal),
       url: rawUrl,
@@ -1444,7 +1444,7 @@ class PlayerController extends ChangeNotifier {
             _isHandlingFallback = false;
             await _playSource(
               ExtractorLink(
-                sourceName: 'VCloud',
+                sourceName: 'Direct Server',
                 displayName: resLbl,
                 url: refreshedUrl.trim(),
                 quality: PlaybackQualityHelper.parseHeight(resLbl) ?? 720,
@@ -1467,12 +1467,12 @@ class PlayerController extends ChangeNotifier {
         _failedCandidateUrls.add(vUrl);
         final resLbl =
             _selectedResolution.isNotEmpty ? _selectedResolution : '720p';
-        _statusDetailMessage = 'Re-extracting from VCloud…';
+        _statusDetailMessage = 'Refreshing stream link…';
         _safeNotify();
         _isHandlingFallback = false;
         await _playSource(
           ExtractorLink(
-            sourceName: 'VCloud',
+            sourceName: 'Direct Server',
             displayName: resLbl,
             url: vUrl,
             quality: PlaybackQualityHelper.parseHeight(resLbl) ?? 720,

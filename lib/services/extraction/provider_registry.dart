@@ -51,7 +51,7 @@ abstract class SourceProvider {
 
 class VCloudDBProvider extends SourceProvider {
   @override
-  String get name => 'VCloud DB';
+  String get name => 'Direct Server';
   @override
   String get key => 'vcloud_db';
 

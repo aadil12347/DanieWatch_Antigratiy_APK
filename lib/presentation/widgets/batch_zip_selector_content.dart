@@ -238,7 +238,7 @@ class _BatchZipSelectorContentState
           qualityLabel: option.quality,
           tmdbId: widget.content.id,
           mediaType: 'tv',
-          providerName: 'V-Cloud Batch',
+          providerName: 'Direct Batch',
           originalEmbedUrl: option.href,
           vcloudUrl: option.href,
           fileSizeBytes: parsedBytes,

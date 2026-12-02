@@ -168,72 +168,89 @@ class _MovieCardState extends ConsumerState<MovieCard>
         child: SizedBox(
           width: widget.width,
           height: widget.height,
-          child: Stack(
-            clipBehavior: Clip.none,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Positioned.fill(
-                child: PosterTouchHandler(
-                  onTap: _navigate,
-                  onDoubleTap: _onDoubleTap,
-                  onLongHold: _onLongHoldChanged,
-                  child: _buildCardContent(item: item, cleanTitle: cleanTitle),
-                ),
-              ),
-              Positioned(
-                bottom: 2,
-                right: 2,
-                child: _SaveButton(item: item),
-              ),
-              if (_showDoubleTapAnim &&
-                  _doubleTapFadeAnim != null &&
-                  _doubleTapScaleAnim != null)
-                Positioned.fill(
-                  child: Center(
-                    child: IgnorePointer(
-                      child: RepaintBoundary(
-                        child: FadeTransition(
-                          opacity: _doubleTapFadeAnim!,
-                          child: ScaleTransition(
-                            scale: _doubleTapScaleAnim!,
-                            child: Container(
-                              padding: const EdgeInsets.all(14),
-                              decoration: BoxDecoration(
-                                color: Colors.black.withValues(alpha: 0.70),
-                                shape: BoxShape.circle,
-                                border: Border.all(
-                                  color: (_doubleTapWasAdded
+              Expanded(
+                child: Stack(
+                  clipBehavior: Clip.none,
+                  children: [
+                    Positioned.fill(
+                      child: PosterTouchHandler(
+                        onTap: _navigate,
+                        onDoubleTap: _onDoubleTap,
+                        onLongHold: _onLongHoldChanged,
+                        child: _buildPosterArea(item),
+                      ),
+                    ),
+                    // Sibling of PosterTouchHandler so tapping the watchlist
+                    // button never triggers PosterTouchHandler's raw Listener.
+                    Positioned(
+                      right: 4,
+                      bottom: 4,
+                      child: _SaveButton(item: item),
+                    ),
+                    if (_showDoubleTapAnim &&
+                        _doubleTapFadeAnim != null &&
+                        _doubleTapScaleAnim != null)
+                      Positioned.fill(
+                        child: Center(
+                          child: IgnorePointer(
+                            child: RepaintBoundary(
+                              child: FadeTransition(
+                                opacity: _doubleTapFadeAnim!,
+                                child: ScaleTransition(
+                                  scale: _doubleTapScaleAnim!,
+                                  child: Container(
+                                    padding: const EdgeInsets.all(14),
+                                    decoration: BoxDecoration(
+                                      color:
+                                          Colors.black.withValues(alpha: 0.70),
+                                      shape: BoxShape.circle,
+                                      border: Border.all(
+                                        color: (_doubleTapWasAdded
+                                                ? AppColors.primary
+                                                : Colors.white)
+                                            .withValues(alpha: 0.5),
+                                        width: 1.5,
+                                      ),
+                                      boxShadow: [
+                                        BoxShadow(
+                                          color: (_doubleTapWasAdded
+                                                  ? AppColors.primary
+                                                  : Colors.black)
+                                              .withValues(alpha: 0.55),
+                                          blurRadius: 20,
+                                          spreadRadius: 2,
+                                        ),
+                                      ],
+                                    ),
+                                    child: Icon(
+                                      _doubleTapWasAdded
+                                          ? Icons.bookmark_added_rounded
+                                          : Icons.bookmark_remove_rounded,
+                                      color: _doubleTapWasAdded
                                           ? AppColors.primary
-                                          : Colors.white)
-                                      .withValues(alpha: 0.5),
-                                  width: 1.5,
-                                ),
-                                boxShadow: [
-                                  BoxShadow(
-                                    color: (_doubleTapWasAdded
-                                            ? AppColors.primary
-                                            : Colors.black)
-                                        .withValues(alpha: 0.55),
-                                    blurRadius: 20,
-                                    spreadRadius: 2,
+                                          : Colors.white70,
+                                      size: 36,
+                                    ),
                                   ),
-                                ],
-                              ),
-                              child: Icon(
-                                _doubleTapWasAdded
-                                    ? Icons.bookmark_added_rounded
-                                    : Icons.bookmark_remove_rounded,
-                                color: _doubleTapWasAdded
-                                    ? AppColors.primary
-                                    : Colors.white70,
-                                size: 36,
+                                ),
                               ),
                             ),
                           ),
                         ),
                       ),
-                    ),
-                  ),
+                  ],
                 ),
+              ),
+              const SizedBox(height: 9),
+              GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onTap: _navigate,
+                child: _buildMetaArea(item: item, cleanTitle: cleanTitle),
+              ),
+              const SizedBox(height: 4),
             ],
           ),
         ),
@@ -241,149 +258,146 @@ class _MovieCardState extends ConsumerState<MovieCard>
     );
   }
 
-  Widget _buildCardContent({
-    required ManifestItem item,
-    required String cleanTitle,
-  }) {
+  Widget _buildPosterArea(ManifestItem item) {
     final displayLanguage = item.displayLanguage;
     final seasonDetail = item.seasonDetail;
 
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
+    return Stack(
+      clipBehavior: Clip.none,
       children: [
-        Expanded(
-          child: Stack(
-            clipBehavior: Clip.none,
-            children: [
-              if (widget.rank != null)
-                Positioned(
-                  left: -32,
-                  bottom: -15,
-                  child: _RankNumber(rank: widget.rank!),
-                ),
-              Positioned.fill(
-                child: RepaintBoundary(
-                  child: Container(
-                    decoration: BoxDecoration(
-                      color: AppColors.surfaceElevated,
-                      borderRadius: BorderRadius.circular(16),
-                      boxShadow: const [
-                        BoxShadow(
-                          color: Color(0x47000000),
-                          blurRadius: 8,
-                          offset: Offset(0, 4),
-                        ),
-                      ],
-                    ),
-                    foregroundDecoration: BoxDecoration(
-                      borderRadius: BorderRadius.circular(16),
-                      border: Border.all(
-                        color: AppColors.rimSubtle,
-                        width: 1.0,
-                      ),
-                    ),
-                    clipBehavior: Clip.antiAlias,
-                    child: Stack(
-                      fit: StackFit.expand,
-                      children: [
-                        _PosterImage(
-                          itemId: item.id.toString(),
-                          mediaType: item.mediaType,
-                          initialPosterUrl:
-                              item.effectivePosterUrl ?? item.posterUrl,
-                        ),
-                        const Positioned(
-                          left: 0,
-                          right: 0,
-                          bottom: 0,
-                          height: 54,
-                          child: IgnorePointer(
-                            child: DecoratedBox(
-                              decoration: BoxDecoration(
-                                gradient: LinearGradient(
-                                  begin: Alignment.bottomCenter,
-                                  end: Alignment.topCenter,
-                                  colors: [
-                                    Color(0x99000000),
-                                    Color(0x00000000),
-                                  ],
-                                ),
-                              ),
-                            ),
-                          ),
-                        ),
-                        if (displayLanguage.isNotEmpty)
-                          Positioned(
-                            top: 7,
-                            left: 7,
-                            child: _CardLanguageBadge(text: displayLanguage),
-                          ),
-                        if (seasonDetail != null && seasonDetail.isNotEmpty)
-                          Positioned(
-                            bottom: 7,
-                            left: 7,
-                            child: _CardSeasonBadge(text: seasonDetail),
-                          ),
-                      ],
-                    ),
-                  ),
-                ),
-              ),
-            ],
+        if (widget.rank != null)
+          Positioned(
+            left: -32,
+            bottom: -15,
+            child: _RankNumber(rank: widget.rank!),
           ),
-        ),
-        const SizedBox(height: 9),
-        Padding(
-          padding: const EdgeInsets.only(left: 2, right: 6),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                cleanTitle,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: GoogleFonts.plusJakartaSans(
-                  color: AppColors.textPrimary,
-                  fontSize: 13.5,
-                  fontWeight: FontWeight.w700,
-                  letterSpacing: -0.25,
-                  height: 1.2,
-                ),
-              ),
-              const SizedBox(height: 3),
-              Row(
-                children: [
-                  _MovieYearWidget(item: item, cleanTitle: cleanTitle),
-                  const Padding(
-                    padding: EdgeInsets.symmetric(horizontal: 5),
-                    child: Text(
-                      '·',
-                      style: TextStyle(
-                        color: AppColors.textMuted,
-                        fontSize: 11,
-                        fontWeight: FontWeight.w700,
-                      ),
-                    ),
-                  ),
-                  Flexible(
-                    child: Text(
-                      item.mediaType == 'tv' ? 'Series' : 'Movie',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: GoogleFonts.inter(
-                        color: AppColors.textSecondary,
-                        fontSize: 11.5,
-                        fontWeight: FontWeight.w500,
-                      ),
-                    ),
+        Positioned.fill(
+          child: RepaintBoundary(
+            child: Container(
+              decoration: BoxDecoration(
+                color: AppColors.surfaceElevated,
+                borderRadius: BorderRadius.circular(16),
+                boxShadow: const [
+                  BoxShadow(
+                    color: Color(0x47000000),
+                    blurRadius: 8,
+                    offset: Offset(0, 4),
                   ),
                 ],
               ),
-            ],
+              foregroundDecoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(16),
+                border: Border.all(
+                  color: AppColors.rimSubtle,
+                  width: 1.0,
+                ),
+              ),
+              clipBehavior: Clip.antiAlias,
+              child: Stack(
+                fit: StackFit.expand,
+                children: [
+                  _PosterImage(
+                    itemId: item.id.toString(),
+                    mediaType: item.mediaType,
+                    initialPosterUrl: item.effectivePosterUrl ?? item.posterUrl,
+                  ),
+                  const Positioned(
+                    left: 0,
+                    right: 0,
+                    bottom: 0,
+                    height: 56,
+                    child: IgnorePointer(
+                      child: DecoratedBox(
+                        decoration: BoxDecoration(
+                          gradient: LinearGradient(
+                            begin: Alignment.bottomCenter,
+                            end: Alignment.topCenter,
+                            colors: [
+                              Color(0xA6000000),
+                              Color(0x00000000),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                  if (displayLanguage.isNotEmpty)
+                    Positioned(
+                      top: 7,
+                      left: 7,
+                      child: _CardLanguageBadge(text: displayLanguage),
+                    ),
+                  if (seasonDetail != null && seasonDetail.isNotEmpty)
+                    Positioned(
+                      bottom: 7,
+                      left: 7,
+                      right: 42,
+                      child: Align(
+                        alignment: Alignment.bottomLeft,
+                        child: _CardSeasonBadge(text: seasonDetail),
+                      ),
+                    ),
+                ],
+              ),
+            ),
           ),
         ),
-        const SizedBox(height: 4),
       ],
+    );
+  }
+
+  Widget _buildMetaArea({
+    required ManifestItem item,
+    required String cleanTitle,
+  }) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 2),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            cleanTitle,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: GoogleFonts.plusJakartaSans(
+              color: AppColors.textPrimary,
+              fontSize: 13.5,
+              fontWeight: FontWeight.w700,
+              letterSpacing: -0.25,
+              height: 1.2,
+            ),
+          ),
+          const SizedBox(height: 3),
+          Row(
+            children: [
+              _MovieYearWidget(item: item, cleanTitle: cleanTitle),
+              const Padding(
+                padding: EdgeInsets.symmetric(horizontal: 5),
+                child: Text(
+                  '·',
+                  style: TextStyle(
+                    color: AppColors.textMuted,
+                    fontSize: 11,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ),
+              Flexible(
+                child: Text(
+                  item.mediaType == 'tv' ? 'Series' : 'Movie',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: GoogleFonts.inter(
+                    color: AppColors.textSecondary,
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w500,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
     );
   }
 }
@@ -513,17 +527,17 @@ class _SaveButtonState extends ConsumerState<_SaveButton>
       behavior: HitTestBehavior.opaque,
       onTap: () => _handleTap(isInWatchlist),
       child: Padding(
-        padding: const EdgeInsets.all(4),
+        padding: const EdgeInsets.all(3),
         child: DecoratedBox(
           decoration: BoxDecoration(
             color: isInWatchlist
-                ? AppColors.primary.withValues(alpha: 0.22)
-                : const Color(0xB80B0C12),
+                ? const Color(0xCC1E0A0D)
+                : const Color(0xBF0B0B0E),
             shape: BoxShape.circle,
             border: Border.all(
               color: isInWatchlist
-                  ? AppColors.primaryOnGlass.withValues(alpha: 0.65)
-                  : AppColors.rimMedium,
+                  ? AppColors.primaryOnGlass.withValues(alpha: 0.75)
+                  : Colors.white.withValues(alpha: 0.24),
               width: 1,
             ),
           ),

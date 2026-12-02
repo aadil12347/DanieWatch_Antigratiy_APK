@@ -1523,7 +1523,7 @@ class _DetailsScreenState extends ConsumerState<DetailsScreen> {
     }
 
     String? downloadUrl;
-    String providerName = 'V-Cloud';
+    String providerName = 'Direct Server';
     String? extractedSize;
 
     if (chosenRes == '720p' && episode?.preResolvedStream != null) {
