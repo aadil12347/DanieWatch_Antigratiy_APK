@@ -157,27 +157,7 @@ class DetailsCastSection extends ConsumerWidget {
         children: [
           Padding(
             padding: EdgeInsets.symmetric(horizontal: horizontalPadding),
-            child: Row(
-              children: [
-                Text('Cast', style: DetailsStyles.sectionTitle),
-                const SizedBox(width: 8),
-                Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 7,
-                    vertical: 2,
-                  ),
-                  decoration: BoxDecoration(
-                    color: AppColors.surfaceElevated,
-                    borderRadius: BorderRadius.circular(999),
-                    border: Border.all(color: AppColors.rimSubtle),
-                  ),
-                  child: Text(
-                    '${cast.length}',
-                    style: DetailsStyles.sectionCount,
-                  ),
-                ),
-              ],
-            ),
+            child: Text('Cast', style: DetailsStyles.sectionTitle),
           ),
           const SizedBox(height: 12),
           SizedBox(

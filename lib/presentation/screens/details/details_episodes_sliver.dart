@@ -298,40 +298,44 @@ class DetailsEpisodeCard extends ConsumerWidget {
             .getEpisode(postUrl, seasonNumber, repoEpKey)
         : null;
 
-    // Episode Number Badge
-    String badgeText;
-    if (episode.rangeStart != null) {
-      badgeText =
-          'E${episode.rangeStart!.toString().padLeft(2, '0')}-${episode.rangeEnd}';
-    } else if (episode.isComplete) {
-      badgeText = 'FULL';
-    } else {
-      badgeText = 'E${epNum.toString().padLeft(2, '0')}';
-    }
-
     // Runtime (from TMDB season details or series default runtime)
     final int? runtimeMins = tmdbMeta?.runtime ?? content.runtime;
     final String? runtimeLabel = (runtimeMins != null && runtimeMins > 0)
         ? DetailsStyles.formatRuntime(runtimeMins)
         : null;
 
-    // Exact file size if resolved
-    final String? sizeLabel = episode.exactSize ??
-        episode.preResolvedStream?.fileSize ??
-        vEp?.exactSizes['720p'] ??
-        vEp?.exactSizes.values.firstOrNull;
+    // Available quality badges from Vegamovies/Rogmovies (deduplicated & ordered
+    // 480P, 720P, 1080P, 4K — showing every available quality link).
+    final normalizedQualityByRank = <int, String>{};
+    void addQualityTag(String raw) {
+      final lower = raw.trim().toLowerCase();
+      if (lower.isEmpty) return;
+      if (lower.contains('2160') || lower.contains('4k')) {
+        normalizedQualityByRank[2160] = '4K';
+        return;
+      }
+      final digits = int.tryParse(lower.replaceAll(RegExp(r'\D'), ''));
+      if (digits != null && digits > 0) {
+        normalizedQualityByRank[digits] = '${digits}P';
+      } else {
+        normalizedQualityByRank[raw.hashCode.abs() % 100] = raw.toUpperCase();
+      }
+    }
 
-    // Available quality badges (sorted descending: 2160p, 1080p, 720p, 480p)
-    final qualitySet = <String>{
-      if (episode.otherResolutions != null) ...episode.otherResolutions!.keys,
-      if (vEp != null) ...vEp.vcloudUrls.keys,
-    };
-    final sortedQualities = qualitySet.toList()
-      ..sort((a, b) {
-        final aNum = int.tryParse(a.replaceAll(RegExp(r'\D'), '')) ?? 0;
-        final bNum = int.tryParse(b.replaceAll(RegExp(r'\D'), '')) ?? 0;
-        return bNum.compareTo(aNum);
-      });
+    if (episode.otherResolutions != null) {
+      for (final q in episode.otherResolutions!.keys) {
+        addQualityTag(q);
+      }
+    }
+    if (vEp != null) {
+      for (final q in vEp.vcloudUrls.keys) {
+        addQualityTag(q);
+      }
+    }
+    final sortedRanks = normalizedQualityByRank.keys.toList()..sort();
+    final sortedQualities = [
+      for (final r in sortedRanks) normalizedQualityByRank[r]!,
+    ];
 
     final String? rawThumb = episode.thumbnailUrl ??
         vEp?.thumbnailUrl ??
@@ -413,60 +417,12 @@ class DetailsEpisodeCard extends ConsumerWidget {
                                   begin: Alignment.topCenter,
                                   end: Alignment.bottomCenter,
                                   colors: [
-                                    Color(0x14000000),
+                                    Color(0x00000000),
                                     Color(0x00000000),
                                     Color(0x8C08080C),
                                   ],
-                                  stops: [0.0, 0.52, 1.0],
+                                  stops: [0.0, 0.55, 1.0],
                                 ),
-                              ),
-                            ),
-                          ),
-
-                          // Center Play Disc
-                          Center(
-                            child: Container(
-                              width: 30,
-                              height: 30,
-                              decoration: BoxDecoration(
-                                color: const Color(0xBF0B0B0E),
-                                shape: BoxShape.circle,
-                                border: Border.all(
-                                  color: Colors.white.withValues(alpha: 0.28),
-                                  width: 1,
-                                ),
-                              ),
-                              child: const Padding(
-                                padding: EdgeInsets.only(left: 1.5),
-                                child: Icon(
-                                  Icons.play_arrow_rounded,
-                                  color: Colors.white,
-                                  size: 18,
-                                ),
-                              ),
-                            ),
-                          ),
-
-                          // Top-Left Episode Number Badge
-                          Positioned(
-                            left: 6,
-                            top: 6,
-                            child: Container(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 6,
-                                vertical: 2,
-                              ),
-                              decoration: BoxDecoration(
-                                color: const Color(0xD90B0B0E),
-                                borderRadius: BorderRadius.circular(5.5),
-                                border: Border.all(
-                                  color: Colors.white.withValues(alpha: 0.16),
-                                  width: 0.8,
-                                ),
-                              ),
-                              child: Text(
-                                badgeText,
-                                style: DetailsStyles.episodeBadge,
                               ),
                             ),
                           ),
@@ -530,7 +486,6 @@ class DetailsEpisodeCard extends ConsumerWidget {
                           const SizedBox(height: 5),
                           _buildEpisodeSubMetaRow(
                             epHistory: epHistory,
-                            sizeLabel: sizeLabel,
                             qualities: sortedQualities,
                           ),
                         ],
@@ -583,7 +538,6 @@ class DetailsEpisodeCard extends ConsumerWidget {
 
   Widget _buildEpisodeSubMetaRow({
     required WatchHistoryItem? epHistory,
-    required String? sizeLabel,
     required List<String> qualities,
   }) {
     final items = <Widget>[];
@@ -603,16 +557,7 @@ class DetailsEpisodeCard extends ConsumerWidget {
       );
     }
 
-    if (sizeLabel != null && sizeLabel.isNotEmpty) {
-      items.add(
-        Text(
-          sizeLabel,
-          style: DetailsStyles.episodeSubMeta,
-        ),
-      );
-    }
-
-    for (final q in qualities.take(2)) {
+    for (final q in qualities) {
       items.add(
         Container(
           padding: const EdgeInsets.symmetric(horizontal: 5.5, vertical: 1.5),

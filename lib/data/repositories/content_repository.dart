@@ -166,21 +166,26 @@ class ContentRepository {
   }
 
   Future<List<int>?> _resolveSiteSeasons(int effectiveTmdbId, String? postUrl) async {
+    if (postUrl != null && postUrl.isNotEmpty) {
+      try {
+        final postButtons = await SitePostExtractor.instance.extractPostButtons(postUrl);
+        final seasonsFromButtons = SitePostExtractor.instance.getAvailableSeasons(postButtons);
+        final linkedSeasons = SitePostExtractor.instance.getLinkedSeasonPosts(postUrl).keys;
+        final combined = <int>{...seasonsFromButtons, ...linkedSeasons}
+            .where((s) => s > 0)
+            .toList()
+          ..sort();
+        if (combined.isNotEmpty) {
+          return combined;
+        }
+      } catch (_) {}
+    }
     if (EmbeddedCatalog.isAvailable(effectiveTmdbId)) {
       await EmbeddedCatalog.getCatalogAsync(effectiveTmdbId);
     }
     final catalog = await GoogleSheetsCatalogService.instance.getSeriesData(effectiveTmdbId);
     if (catalog != null && catalog.availableSeasons.isNotEmpty) {
       return catalog.availableSeasons;
-    }
-    if (postUrl != null && postUrl.isNotEmpty) {
-      try {
-        final postButtons = await SitePostExtractor.instance.extractPostButtons(postUrl);
-        final seasonsFromButtons = SitePostExtractor.instance.getAvailableSeasons(postButtons);
-        if (seasonsFromButtons.isNotEmpty) {
-          return seasonsFromButtons;
-        }
-      } catch (_) {}
     }
     return null;
   }

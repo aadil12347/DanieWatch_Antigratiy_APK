@@ -360,34 +360,44 @@ class ContentDetail {
   String? get displayLogoUrl => tmdbLogoUrl ?? logoUrl;
 
   List<int> get seasonNumbers {
-    final Set<int> seasons = {};
-
+    // Strictly prefer seasons actually available on Vegamovies / Rogmovies
+    // so users never see unplayable TMDB-only seasons with no links.
     if (siteSeasonNumbers != null && siteSeasonNumbers!.isNotEmpty) {
-      seasons.addAll(siteSeasonNumbers!);
+      final list =
+          siteSeasonNumbers!.where((s) => s > 0).toSet().toList()..sort();
+      if (list.isNotEmpty) return list;
     }
+
+    final Set<int> localSeasons = {};
     if (metadataEpisodes != null) {
       for (final key in metadataEpisodes!.keys) {
         final num = int.tryParse(key.replaceAll('season_', ''));
-        if (num != null && num > 0) seasons.add(num);
+        if (num != null && num > 0) localSeasons.add(num);
       }
     }
     if (seasonsData != null) {
       for (final key in seasonsData!.keys) {
         final num = int.tryParse(key.replaceAll('season_', ''));
-        if (num != null && num > 0) seasons.add(num);
+        if (num != null && num > 0) localSeasons.add(num);
       }
     }
+    if (localSeasons.isNotEmpty) {
+      return localSeasons.toList()..sort();
+    }
+
+    // Last-resort fallback only when site seasons could not be resolved
+    final Set<int> fallback = {};
     if (tmdbSeasons != null) {
       for (final s in tmdbSeasons!) {
-        if (s.seasonNumber > 0) seasons.add(s.seasonNumber);
+        if (s.seasonNumber > 0) fallback.add(s.seasonNumber);
       }
     }
     if (numberOfSeasons != null && numberOfSeasons! > 0) {
       for (int i = 1; i <= numberOfSeasons!; i++) {
-        seasons.add(i);
+        fallback.add(i);
       }
     }
-    final list = seasons.toList()..sort();
+    final list = fallback.toList()..sort();
     return list.isEmpty ? [1] : list;
   }
 }

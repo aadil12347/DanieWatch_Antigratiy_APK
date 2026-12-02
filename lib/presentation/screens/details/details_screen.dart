@@ -3,12 +3,9 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
-import 'package:share_plus/share_plus.dart';
 import 'package:shimmer/shimmer.dart';
-import 'package:url_launcher/url_launcher.dart';
 
 import 'package:daniewatch_app/core/theme/app_theme.dart';
-import '../../../core/services/deep_link_service.dart';
 import '../../../core/utils/responsive.dart';
 import '../../../core/utils/toast_utils.dart';
 import '../../../data/local/download_manager.dart';
@@ -329,16 +326,17 @@ class _DetailsScreenState extends ConsumerState<DetailsScreen> {
     final r = Responsive(context);
     final hPad = r.w(16).clamp(14.0, 24.0);
     final heroHeight = r.h(440).clamp(340.0, 520.0);
-    final manifestMatch = ref.watch(
-      localManifestMapProvider.select(
-        (m) => m[widget.tmdbId.toString()] ?? m[content.id.toString()],
-      ),
-    );
-    final techSpecs = resolveContentTechSpecs(
-      routeTmdbId: widget.tmdbId,
-      content: content,
-      manifestItem: manifestMatch,
-    );
+    final availableSeasons = content.seasonNumbers;
+    final effectiveSeason = availableSeasons.contains(_selectedSeason)
+        ? _selectedSeason
+        : availableSeasons.first;
+    if (effectiveSeason != _selectedSeason) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _selectedSeason != effectiveSeason) {
+          setState(() => _selectedSeason = effectiveSeason);
+        }
+      });
+    }
 
     return Scaffold(
       backgroundColor: AppColors.background,
@@ -371,21 +369,32 @@ class _DetailsScreenState extends ConsumerState<DetailsScreen> {
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        RepaintBoundary(
-                          child: DetailsHeaderMetadata(
-                            content: content,
-                            techSpecs: techSpecs,
-                          ),
+                        Row(
+                          crossAxisAlignment: CrossAxisAlignment.end,
+                          children: [
+                            Expanded(
+                              child: RepaintBoundary(
+                                child: DetailsHeaderMetadata(
+                                  content: content,
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 12),
+                            DetailsHeroWatchlistButton(
+                              routeTmdbId: widget.tmdbId,
+                              routeMediaType: widget.mediaType,
+                              content: content,
+                            ),
+                          ],
                         ),
-                        const SizedBox(height: 18),
+                        const SizedBox(height: 16),
 
-                        // High-Clarity Action Hierarchy (Play/Resume, Download, Quick Actions)
+                        // High-Clarity Action Hierarchy (Play/Resume + Full-Width Download CTA)
                         DetailsActionSection(
                           routeTmdbId: widget.tmdbId,
                           routeMediaType: widget.mediaType,
                           content: content,
-                          selectedSeason: _selectedSeason,
-                          qualityHint: techSpecs.qualityBadge,
+                          selectedSeason: effectiveSeason,
                           onPlay: ({season, episode}) =>
                               _handlePrimaryPlayTap(
                             content,
@@ -398,8 +407,6 @@ class _DetailsScreenState extends ConsumerState<DetailsScreen> {
                             episodeNumber: episodeNumber ?? 0,
                           ),
                           onOpenBatchZip: () => _openBatchZipModal(content),
-                          onShare: () => _handleQuickShare(content),
-                          onWatchTrailer: () => _handleTrailerAction(content),
                         ),
 
                         // Expandable Synopsis & Tagline
@@ -442,15 +449,6 @@ class _DetailsScreenState extends ConsumerState<DetailsScreen> {
 
             // ─── Virtualized Active Tab Slivers ───
             ..._buildActiveTabSlivers(content, hPad),
-
-            // ─── Series Bottom "More Like This" Rail (when viewing Episodes tab) ───
-            if (content.isTv && _tabIndex == 0)
-              SliverToBoxAdapter(
-                child: DetailsMoreLikeThisRail(
-                  params: _detailParams,
-                  horizontalPadding: hPad,
-                ),
-              ),
 
             const SliverToBoxAdapter(
               child: SizedBox(height: 112),
@@ -895,38 +893,6 @@ class _DetailsScreenState extends ConsumerState<DetailsScreen> {
       content: content,
       seasonNumber: _selectedSeason,
       postUrl: postUrl.isNotEmpty ? postUrl : null,
-    );
-  }
-
-  Future<void> _handleTrailerAction(ContentDetail content) async {
-    if (_scrollController.hasClients && _scrollController.offset > 60) {
-      await _scrollController.animateTo(
-        0,
-        duration: AppMotion.medium,
-        curve: AppMotion.easeOut,
-      );
-    }
-    final handledInline =
-        _heroKey.currentState?.unmuteOrActivateTrailer() ?? false;
-    if (!handledInline &&
-        content.trailerUrl != null &&
-        content.trailerUrl!.isNotEmpty) {
-      final uri = Uri.tryParse(content.trailerUrl!);
-      if (uri != null && await canLaunchUrl(uri)) {
-        await launchUrl(uri, mode: LaunchMode.externalApplication);
-      }
-    }
-  }
-
-  void _handleQuickShare(ContentDetail content) {
-    HapticFeedback.lightImpact();
-    final mediaType = content.isTv ? 'tv' : 'movie';
-    final shareLink = DeepLinkService.buildShareLink(mediaType, content.id);
-    final year = _getShareYear(content);
-    final typeLabel = content.isTv ? 'Season' : 'Movie';
-    final yearSuffix = year != null ? ' ($year)' : '';
-    SharePlus.instance.share(
-      ShareParams(text: '${content.title}$yearSuffix\n$typeLabel\n$shareLink'),
     );
   }
 

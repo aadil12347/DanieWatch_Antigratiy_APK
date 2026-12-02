@@ -182,12 +182,55 @@ final detailProvider = FutureProvider.family<ContentDetail?, DetailParams>(
           RegExp(r'-s0*\d+-').hasMatch(lowerPost)) {
         final buttons =
             await SitePostExtractor.instance.extractPostButtons(normalizedPost);
-        final seasons = SitePostExtractor.instance.getAvailableSeasons(buttons);
+        final seasons = <int>{
+          ...SitePostExtractor.instance.getAvailableSeasons(buttons),
+          ...SitePostExtractor.instance.getLinkedSeasonPosts(normalizedPost).keys,
+        }.where((s) => s > 0).toList()
+          ..sort();
         return detail.copyWith(
           mediaType: 'tv',
           postUrl: normalizedPost,
-          siteSeasonNumbers: seasons,
+          siteSeasonNumbers: seasons.isNotEmpty ? seasons : null,
         );
+      }
+    }
+
+    // Ensure TV series always populate actual Vegamovies/Rogmovies siteSeasonNumbers
+    // even when navigated to via TMDB ID without a pre-cached postUrl.
+    if (detail.isTv &&
+        (detail.siteSeasonNumbers == null ||
+            detail.siteSeasonNumbers!.isEmpty)) {
+      var sitePost = normalizedPost;
+      if (sitePost == null || sitePost.isEmpty) {
+        sitePost = await SitePostExtractor.instance.findPostUrl(
+          title: detail.title,
+          tmdbId: detail.id,
+          year: detail.releaseYear,
+          imdbId: detail.imdbId,
+          mediaType: 'tv',
+        );
+        if (sitePost != null && sitePost.isNotEmpty) {
+          sitePost = DynamicUrls.rewriteSiteUrl(sitePost);
+          MovieSiteScraperService.instance.setPostUrl(params.tmdbId, sitePost);
+          MovieSiteScraperService.instance.setPostUrl(detail.id, sitePost);
+        }
+      }
+      if (sitePost != null && sitePost.isNotEmpty) {
+        try {
+          final buttons =
+              await SitePostExtractor.instance.extractPostButtons(sitePost);
+          final seasons = <int>{
+            ...SitePostExtractor.instance.getAvailableSeasons(buttons),
+            ...SitePostExtractor.instance.getLinkedSeasonPosts(sitePost).keys,
+          }.where((s) => s > 0).toList()
+            ..sort();
+          if (seasons.isNotEmpty) {
+            return detail.copyWith(
+              postUrl: sitePost,
+              siteSeasonNumbers: seasons,
+            );
+          }
+        } catch (_) {}
       }
     }
 

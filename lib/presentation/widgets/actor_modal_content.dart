@@ -7,10 +7,12 @@ import 'package:go_router/go_router.dart';
 import 'package:shimmer/shimmer.dart';
 import 'package:daniewatch_app/core/theme/app_theme.dart';
 import '../../core/utils/responsive.dart';
+import '../../core/utils/toast_utils.dart';
 import '../../domain/models/manifest_item.dart';
 import '../providers/actor_modal_provider.dart';
 import '../providers/actor_detail_provider.dart';
-import 'movie_card.dart';
+import '../providers/manifest_provider.dart';
+import '../providers/watchlist_provider.dart';
 
 /// Actor detail modal content — displayed inside the navbar morphing area.
 /// Shows actor bio info + filmography filtered to items in the app's JSON index.
@@ -52,19 +54,20 @@ class ActorModalContent extends ConsumerWidget {
             padding: const EdgeInsets.fromLTRB(20, 4, 12, 0),
             child: Row(
               children: [
-                // Profile image
+                // Profile portrait image (preserve natural 2:3 aspect ratio — no memCacheHeight distortion)
                 ClipRRect(
                   borderRadius: BorderRadius.circular(12),
                   child: SizedBox(
                     width: 56,
-                    height: 56,
+                    height: 74,
                     child: modalState.profilePath != null
                         ? CachedNetworkImage(
-                            imageUrl:
-                                'https://image.tmdb.org/t/p/w185${modalState.profilePath}',
+                            imageUrl: modalState.profilePath!.startsWith('http')
+                                ? modalState.profilePath!
+                                : 'https://image.tmdb.org/t/p/w185${modalState.profilePath}',
                             fit: BoxFit.cover,
-                            memCacheWidth: 120,
-                            memCacheHeight: 120,
+                            alignment: Alignment.topCenter,
+                            memCacheWidth: 185,
                             placeholder: (_, __) => Container(
                               color: AppColors.surfaceElevated,
                               child: const Icon(Icons.person,
@@ -300,14 +303,14 @@ class ActorModalContent extends ConsumerWidget {
       sliver: SliverGrid(
         gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
           crossAxisCount: cols,
-          childAspectRatio: 0.55,
+          childAspectRatio: 0.58,
           crossAxisSpacing: gridSpacing,
           mainAxisSpacing: gridSpacing,
         ),
         delegate: SliverChildBuilderDelegate(
           (context, index) {
             final item = items[index];
-            return MovieCard(
+            return _ActorFilmographyCard(
               key: ValueKey('actor_film_${item.mediaType}_${item.id}'),
               item: item,
               onTap: () {
@@ -454,6 +457,248 @@ class _ExpandableBioState extends State<_ExpandableBio> {
             ),
           ),
       ],
+    );
+  }
+}
+
+// ─── Actor Filmography Poster Card (No Title, Year + Type Only, Overlay Bookmark) ───
+
+class _ActorFilmographyCard extends ConsumerWidget {
+  final ManifestItem item;
+  final VoidCallback onTap;
+
+  const _ActorFilmographyCard({
+    super.key,
+    required this.item,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final isInWatchlist = ref.watch(
+      watchlistProvider.select(
+        (asyncVal) =>
+            asyncVal.valueOrNull?.any(
+              (w) => w.tmdbId == item.id && w.mediaType == item.mediaType,
+            ) ??
+            false,
+      ),
+    );
+
+    final initialPoster = item.effectivePosterUrl ?? item.posterUrl;
+    final String? resolvedPoster =
+        (initialPoster != null && initialPoster.isNotEmpty)
+            ? initialPoster
+            : ref
+                .watch(posterUrlProvider('${item.id}_${item.mediaType}'))
+                .valueOrNull;
+
+    final int? directYear = item.displayYear ?? item.releaseYear;
+    final int? resolvedYear = (directYear != null && directYear > 0)
+        ? directYear
+        : ref
+            .watch(
+              releaseYearProvider(
+                '${item.id}___${item.mediaType}___${item.cleanTitle}',
+              ),
+            )
+            .valueOrNull;
+
+    final isTv = item.mediaType == 'tv' || item.mediaType == 'series';
+    final typeLabel = isTv ? 'Series' : 'Movie';
+
+    return GestureDetector(
+      onTap: onTap,
+      behavior: HitTestBehavior.opaque,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          // Poster with bottom-right Watchlist bookmark overlay
+          Expanded(
+            child: Container(
+              decoration: BoxDecoration(
+                color: AppColors.surfaceElevated,
+                borderRadius: BorderRadius.circular(14),
+              ),
+              foregroundDecoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(14),
+                border: Border.all(color: AppColors.rimSubtle, width: 1),
+              ),
+              clipBehavior: Clip.antiAlias,
+              child: Stack(
+                fit: StackFit.expand,
+                children: [
+                  if (resolvedPoster != null && resolvedPoster.isNotEmpty)
+                    CachedNetworkImage(
+                      imageUrl: resolvedPoster.startsWith('/')
+                          ? 'https://image.tmdb.org/t/p/w342$resolvedPoster'
+                          : resolvedPoster,
+                      fit: BoxFit.cover,
+                      memCacheWidth: 280,
+                      fadeInDuration: const Duration(milliseconds: 140),
+                      placeholder: (_, __) => const ColoredBox(
+                        color: AppColors.surfaceElevated,
+                        child: Center(
+                          child: Icon(
+                            Icons.movie_outlined,
+                            color: AppColors.textMuted,
+                            size: 24,
+                          ),
+                        ),
+                      ),
+                      errorWidget: (_, __, ___) => const ColoredBox(
+                        color: AppColors.surfaceElevated,
+                        child: Center(
+                          child: Icon(
+                            Icons.movie_outlined,
+                            color: AppColors.textMuted,
+                            size: 24,
+                          ),
+                        ),
+                      ),
+                    )
+                  else
+                    const ColoredBox(
+                      color: AppColors.surfaceElevated,
+                      child: Center(
+                        child: Icon(
+                          Icons.movie_outlined,
+                          color: AppColors.textMuted,
+                          size: 24,
+                        ),
+                      ),
+                    ),
+
+                  // Bottom scrim for bookmark button contrast
+                  const Positioned(
+                    left: 0,
+                    right: 0,
+                    bottom: 0,
+                    height: 48,
+                    child: IgnorePointer(
+                      child: DecoratedBox(
+                        decoration: BoxDecoration(
+                          gradient: LinearGradient(
+                            begin: Alignment.bottomCenter,
+                            end: Alignment.topCenter,
+                            colors: [
+                              Color(0xA6000000),
+                              Color(0x00000000),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+
+                  // Watchlist save button over poster at bottom-right
+                  Positioned(
+                    right: 6,
+                    bottom: 6,
+                    child: GestureDetector(
+                      behavior: HitTestBehavior.opaque,
+                      onTap: () {
+                        HapticFeedback.lightImpact();
+                        final effectiveDate = item.releaseDate ??
+                            resolvedYear?.toString();
+                        ref.read(watchlistProvider.notifier).toggle(
+                              tmdbId: item.id,
+                              mediaType: item.mediaType,
+                              title: item.title,
+                              posterPath: resolvedPoster ?? item.posterUrl,
+                              releaseDate: effectiveDate,
+                              voteAverage: item.voteAverage,
+                            );
+                        CustomToast.show(
+                          context,
+                          isInWatchlist
+                              ? 'Removed from watchlist'
+                              : 'Added to watchlist',
+                          type: isInWatchlist
+                              ? ToastType.info
+                              : ToastType.success,
+                          icon: isInWatchlist
+                              ? Icons.bookmark_remove_rounded
+                              : Icons.bookmark_added_rounded,
+                        );
+                      },
+                      child: Container(
+                        width: 32,
+                        height: 32,
+                        decoration: BoxDecoration(
+                          color: const Color(0xBF0B0B0E),
+                          shape: BoxShape.circle,
+                          border: Border.all(
+                            color: isInWatchlist
+                                ? AppColors.primaryOnGlass
+                                    .withValues(alpha: 0.75)
+                                : Colors.white.withValues(alpha: 0.24),
+                            width: 1,
+                          ),
+                        ),
+                        child: Icon(
+                          isInWatchlist
+                              ? Icons.bookmark_rounded
+                              : Icons.bookmark_border_rounded,
+                          size: 16,
+                          color: isInWatchlist
+                              ? AppColors.primaryOnGlass
+                              : Colors.white,
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+
+          const SizedBox(height: 6),
+
+          // Only Year + Movie/Series below poster (no title)
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 2),
+            child: Row(
+              children: [
+                if (resolvedYear != null && resolvedYear > 0) ...[
+                  Text(
+                    '$resolvedYear',
+                    style: GoogleFonts.inter(
+                      color: AppColors.textSecondary,
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w600,
+                      fontFeatures: AppTheme.tabularNums,
+                    ),
+                  ),
+                  const Padding(
+                    padding: EdgeInsets.symmetric(horizontal: 5),
+                    child: Text(
+                      '·',
+                      style: TextStyle(
+                        color: AppColors.textMuted,
+                        fontSize: 11,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ),
+                ],
+                Flexible(
+                  child: Text(
+                    typeLabel,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: GoogleFonts.inter(
+                      color: AppColors.textSecondary,
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w500,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
     );
   }
 }

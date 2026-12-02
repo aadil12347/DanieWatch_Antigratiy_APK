@@ -1,24 +1,108 @@
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:url_launcher/url_launcher.dart';
 
 import 'package:daniewatch_app/core/theme/app_theme.dart';
-import '../../../core/services/deep_link_service.dart';
 import '../../../core/utils/toast_utils.dart';
 import '../../../data/local/download_manager.dart';
 import '../../../domain/models/content_detail.dart';
 import '../../providers/watch_history_provider.dart';
 import '../../providers/watchlist_provider.dart';
+import '../../widgets/liquid_tap_effect.dart';
 import 'details_styles.dart';
+
+/// Isolated circular icon-only Watchlist button placed at the bottom-right of
+/// the playing hero/trailer area directly above the Play button, aligned with
+/// the top-right trailer mute button.
+class DetailsHeroWatchlistButton extends ConsumerWidget {
+  final int routeTmdbId;
+  final String routeMediaType;
+  final ContentDetail content;
+
+  const DetailsHeroWatchlistButton({
+    super.key,
+    required this.routeTmdbId,
+    required this.routeMediaType,
+    required this.content,
+  });
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final isInWatchlist = ref.watch(
+      watchlistProvider.select(
+        (asyncVal) =>
+            asyncVal.valueOrNull?.any(
+              (i) =>
+                  (i.tmdbId == routeTmdbId || i.tmdbId == content.id) &&
+                  i.mediaType == routeMediaType,
+            ) ??
+            false,
+      ),
+    );
+
+    return RepaintBoundary(
+      child: Semantics(
+        button: true,
+        label: isInWatchlist ? 'Remove from watchlist' : 'Add to watchlist',
+        child: LiquidTapEffect(
+          onTap: () {
+            final effectiveDate = content.releaseDate ??
+                (content.releaseYear != null ? '${content.releaseYear}' : null);
+            ref.read(watchlistProvider.notifier).toggle(
+                  tmdbId: routeTmdbId,
+                  mediaType: routeMediaType,
+                  title: content.title,
+                  posterPath: content.posterUrl,
+                  releaseDate: effectiveDate,
+                  voteAverage: content.voteAverage,
+                );
+
+            CustomToast.show(
+              context,
+              isInWatchlist ? 'Removed from watchlist' : 'Added to watchlist',
+              type: isInWatchlist ? ToastType.info : ToastType.success,
+              icon: isInWatchlist
+                  ? Icons.bookmark_remove_rounded
+                  : Icons.bookmark_added_rounded,
+            );
+          },
+          child: Container(
+            width: 44,
+            height: 44,
+            decoration: BoxDecoration(
+              color: const Color(0x990B0B0E),
+              shape: BoxShape.circle,
+              border: Border.all(
+                color: isInWatchlist
+                    ? AppColors.primaryOnGlass.withValues(alpha: 0.7)
+                    : AppColors.rimMedium,
+              ),
+            ),
+            child: AnimatedSwitcher(
+              duration: const Duration(milliseconds: 160),
+              transitionBuilder: (child, anim) =>
+                  ScaleTransition(scale: anim, child: child),
+              child: Icon(
+                isInWatchlist
+                    ? Icons.bookmark_rounded
+                    : Icons.bookmark_border_rounded,
+                key: ValueKey(isInWatchlist),
+                color: isInWatchlist ? AppColors.primaryOnGlass : Colors.white,
+                size: 20,
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
 
 /// Isolated Action Hierarchy Section:
 /// 1. Primary Play / Resume CTA (with saved progress bar + remaining/resume timestamp)
-/// 2. Secondary Download CTA (single Movie/Episode download + TV Batch Season ZIP)
-/// 3. Quick Action Row (Watchlist, Share, Copy Link, Trailer / IMDb)
+/// 2. Secondary Download CTA (full-width Movie download or full-width "Download Complete Season" ZIP)
 ///
 /// Wrapped in [RepaintBoundary] and scoped Riverpod `.select(...)` / filtered streams
-/// so state changes ONLY rebuild the affected button, never the 3,700-line detail page.
+/// so state changes ONLY rebuild the affected button, never the whole detail page.
 class DetailsActionSection extends ConsumerWidget {
   final int routeTmdbId;
   final String routeMediaType;
@@ -28,7 +112,7 @@ class DetailsActionSection extends ConsumerWidget {
   final void Function({int? season, int? episode}) onPlay;
   final void Function({int? episodeNumber}) onDownloadSingle;
   final VoidCallback onOpenBatchZip;
-  final VoidCallback onShare;
+  final VoidCallback? onShare;
   final VoidCallback? onWatchTrailer;
 
   const DetailsActionSection({
@@ -41,7 +125,7 @@ class DetailsActionSection extends ConsumerWidget {
     required this.onPlay,
     required this.onDownloadSingle,
     required this.onOpenBatchZip,
-    required this.onShare,
+    this.onShare,
     this.onWatchTrailer,
   });
 
@@ -60,18 +144,6 @@ class DetailsActionSection extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final isInWatchlist = ref.watch(
-      watchlistProvider.select(
-        (asyncVal) =>
-            asyncVal.valueOrNull?.any(
-              (i) =>
-                  (i.tmdbId == routeTmdbId || i.tmdbId == content.id) &&
-                  i.mediaType == routeMediaType,
-            ) ??
-            false,
-      ),
-    );
-
     final historyEnabled = ref.watch(continueWatchingSettingsProvider);
     final resumeItem = historyEnabled
         ? ref.watch(watchHistoryProvider.select(_findBestResumeItem))
@@ -96,11 +168,10 @@ class DetailsActionSection extends ConsumerWidget {
           ),
           const SizedBox(height: 10),
 
-          // 2. Secondary Download CTA Row
+          // 2. Secondary Download CTA (Full width, sleek lower height, dark surface)
           if (content.isMovie)
             _ScopedDownloadCtaButton(
               label: 'Download Movie',
-              subLabel: qualityHint,
               icon: Icons.download_rounded,
               completedToast: 'Movie already downloaded',
               matcher: (d) =>
@@ -115,56 +186,16 @@ class DetailsActionSection extends ConsumerWidget {
               onStartTap: () => onDownloadSingle(episodeNumber: 0),
             )
           else
-            Row(
-              children: [
-                Expanded(
-                  child: _ScopedDownloadCtaButton(
-                    label:
-                        'Download S${selectedSeason.toString().padLeft(2, '0')}:E${(resumeItem?.season == selectedSeason ? (resumeItem?.episode ?? 1) : 1).toString().padLeft(2, '0')}',
-                    icon: Icons.download_rounded,
-                    completedToast: 'Episode already downloaded',
-                    matcher: (d) {
-                      final ep = resumeItem?.season == selectedSeason
-                          ? (resumeItem?.episode ?? 1)
-                          : 1;
-                      return d.season == selectedSeason &&
-                          d.episode == ep &&
-                          d.fileExtension != '.zip' &&
-                          d.fileExtension != 'zip' &&
-                          ((d.tmdbId != null &&
-                                  (d.tmdbId == routeTmdbId ||
-                                      d.tmdbId == content.id)) ||
-                              d.title.contains(content.title));
-                    },
-                    onStartTap: () {
-                      final ep = resumeItem?.season == selectedSeason
-                          ? (resumeItem?.episode ?? 1)
-                          : 1;
-                      onDownloadSingle(episodeNumber: ep);
-                    },
-                  ),
-                ),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: _ScopedDownloadCtaButton(
-                    label: 'Season $selectedSeason ZIP',
-                    icon: Icons.folder_zip_outlined,
-                    completedToast:
-                        'Season $selectedSeason Batch ZIP Downloaded',
-                    matcher: (d) =>
-                        (d.tmdbId == routeTmdbId || d.tmdbId == content.id) &&
-                        d.season == selectedSeason &&
-                        (d.fileExtension == '.zip' || d.fileExtension == 'zip'),
-                    onStartTap: onOpenBatchZip,
-                  ),
-                ),
-              ],
+            _ScopedDownloadCtaButton(
+              label: 'Download Complete Season',
+              icon: Icons.folder_zip_outlined,
+              completedToast: 'Season $selectedSeason Complete Download Finished',
+              matcher: (d) =>
+                  (d.tmdbId == routeTmdbId || d.tmdbId == content.id) &&
+                  d.season == selectedSeason &&
+                  (d.fileExtension == '.zip' || d.fileExtension == 'zip'),
+              onStartTap: onOpenBatchZip,
             ),
-
-          const SizedBox(height: 14),
-
-          // 3. Quick Action Row (Watchlist, Share, Copy Link / Batch / Trailer)
-          _buildQuickActionRow(context, ref, isInWatchlist),
         ],
       ),
     );
@@ -303,185 +334,11 @@ class DetailsActionSection extends ConsumerWidget {
       ),
     );
   }
-
-  Widget _buildQuickActionRow(
-    BuildContext context,
-    WidgetRef ref,
-    bool isInWatchlist,
-  ) {
-    final hasTrailer =
-        content.trailerUrl != null && content.trailerUrl!.trim().isNotEmpty;
-
-    return Container(
-      padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 6),
-      decoration: BoxDecoration(
-        color: AppColors.surface,
-        borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: AppColors.rimSubtle, width: 1),
-      ),
-      child: Row(
-        children: [
-          // 1. Watchlist Toggle
-          Expanded(
-            child: _QuickActionItem(
-              icon: isInWatchlist
-                  ? Icons.bookmark_rounded
-                  : Icons.bookmark_border_rounded,
-              label: isInWatchlist ? 'Saved' : 'Watchlist',
-              isActive: isInWatchlist,
-              onTap: () => _toggleWatchlist(context, ref, isInWatchlist),
-            ),
-          ),
-
-          _buildQuickDivider(),
-
-          // 2. Trailer (if available) or Batch ZIP (for TV) or Copy Link
-          if (hasTrailer) ...[
-            Expanded(
-              child: _QuickActionItem(
-                icon: Icons.smart_display_outlined,
-                label: 'Trailer',
-                onTap: () async {
-                  if (onWatchTrailer != null) {
-                    onWatchTrailer!();
-                    return;
-                  }
-                  final uri = Uri.tryParse(content.trailerUrl!);
-                  if (uri != null && await canLaunchUrl(uri)) {
-                    await launchUrl(uri, mode: LaunchMode.externalApplication);
-                  }
-                },
-              ),
-            ),
-            _buildQuickDivider(),
-          ],
-
-          // 3. Copy Deep Link
-          Expanded(
-            child: _QuickActionItem(
-              icon: Icons.link_rounded,
-              label: 'Copy Link',
-              onTap: () {
-                final mediaType = content.isTv ? 'tv' : 'movie';
-                final deepLink =
-                    DeepLinkService.buildShareLink(mediaType, content.id);
-                Clipboard.setData(ClipboardData(text: deepLink));
-                CustomToast.show(
-                  context,
-                  'Link copied to clipboard',
-                  type: ToastType.success,
-                  icon: Icons.check_rounded,
-                );
-              },
-            ),
-          ),
-
-          _buildQuickDivider(),
-
-          // 4. System Share
-          Expanded(
-            child: _QuickActionItem(
-              icon: Icons.ios_share_rounded,
-              label: 'Share',
-              onTap: onShare,
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildQuickDivider() {
-    return Container(
-      width: 1,
-      height: 28,
-      color: AppColors.divider,
-    );
-  }
-
-  void _toggleWatchlist(
-    BuildContext context,
-    WidgetRef ref,
-    bool currentIsInWatchlist,
-  ) {
-    final effectiveDate = content.releaseDate ??
-        (content.releaseYear != null ? '${content.releaseYear}' : null);
-    ref.read(watchlistProvider.notifier).toggle(
-          tmdbId: routeTmdbId,
-          mediaType: routeMediaType,
-          title: content.title,
-          posterPath: content.posterUrl,
-          releaseDate: effectiveDate,
-          voteAverage: content.voteAverage,
-        );
-
-    CustomToast.show(
-      context,
-      currentIsInWatchlist ? 'Removed from watchlist' : 'Added to watchlist',
-      type: currentIsInWatchlist ? ToastType.info : ToastType.success,
-      icon: currentIsInWatchlist
-          ? Icons.bookmark_remove_rounded
-          : Icons.bookmark_added_rounded,
-    );
-  }
-}
-
-class _QuickActionItem extends StatelessWidget {
-  final IconData icon;
-  final String label;
-  final VoidCallback onTap;
-  final bool isActive;
-
-  const _QuickActionItem({
-    required this.icon,
-    required this.label,
-    required this.onTap,
-    this.isActive = false,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    return DetailPressable(
-      scaleDown: 0.92,
-      onTap: onTap,
-      child: Padding(
-        padding: const EdgeInsets.symmetric(vertical: 4, horizontal: 4),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            AnimatedSwitcher(
-              duration: const Duration(milliseconds: 160),
-              transitionBuilder: (child, anim) =>
-                  ScaleTransition(scale: anim, child: child),
-              child: Icon(
-                icon,
-                key: ValueKey(icon),
-                size: 20,
-                color: isActive
-                    ? AppColors.primaryOnGlass
-                    : AppColors.textPrimary,
-              ),
-            ),
-            const SizedBox(height: 4),
-            Text(
-              label,
-              style: isActive
-                  ? DetailsStyles.quickActionLabelActive
-                  : DetailsStyles.quickActionLabel,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-            ),
-          ],
-        ),
-      ),
-    );
-  }
 }
 
 /// Secondary Download CTA button with scoped [DownloadManager] progress listener.
 class _ScopedDownloadCtaButton extends StatelessWidget {
   final String label;
-  final String? subLabel;
   final IconData icon;
   final String completedToast;
   final bool Function(DownloadItem) matcher;
@@ -489,7 +346,6 @@ class _ScopedDownloadCtaButton extends StatelessWidget {
 
   const _ScopedDownloadCtaButton({
     required this.label,
-    this.subLabel,
     required this.icon,
     required this.completedToast,
     required this.matcher,
@@ -523,11 +379,11 @@ class _ScopedDownloadCtaButton extends StatelessWidget {
                 type: ToastType.success,
               ),
               child: Container(
-                height: 46,
+                height: 40,
                 padding: const EdgeInsets.symmetric(horizontal: 14),
                 decoration: BoxDecoration(
                   color: AppColors.success.withValues(alpha: 0.12),
-                  borderRadius: BorderRadius.circular(13),
+                  borderRadius: BorderRadius.circular(12),
                   border: Border.all(
                     color: AppColors.success.withValues(alpha: 0.38),
                     width: 1,
@@ -539,7 +395,7 @@ class _ScopedDownloadCtaButton extends StatelessWidget {
                     const Icon(
                       Icons.download_done_rounded,
                       color: AppColors.success,
-                      size: 19,
+                      size: 18,
                     ),
                     const SizedBox(width: 7),
                     Flexible(
@@ -581,10 +437,10 @@ class _ScopedDownloadCtaButton extends StatelessWidget {
                 }
               },
               child: Container(
-                height: 46,
+                height: 40,
                 decoration: BoxDecoration(
                   color: AppColors.surfaceElevated,
-                  borderRadius: BorderRadius.circular(13),
+                  borderRadius: BorderRadius.circular(12),
                   border: Border.all(
                     color: accent.withValues(alpha: 0.45),
                     width: 1,
@@ -608,13 +464,13 @@ class _ScopedDownloadCtaButton extends StatelessWidget {
                         mainAxisAlignment: MainAxisAlignment.center,
                         children: [
                           SizedBox(
-                            width: 16,
-                            height: 16,
+                            width: 15,
+                            height: 15,
                             child: CircularProgressIndicator(
                               value: match.status == DownloadStatus.pending
                                   ? null
                                   : progress,
-                              strokeWidth: 2.2,
+                              strokeWidth: 2.1,
                               color: accent,
                               backgroundColor:
                                   Colors.white.withValues(alpha: 0.1),
@@ -647,17 +503,17 @@ class _ScopedDownloadCtaButton extends StatelessWidget {
           return DetailPressable(
             onTap: onStartTap,
             child: Container(
-              height: 46,
+              height: 40,
               padding: const EdgeInsets.symmetric(horizontal: 14),
               decoration: BoxDecoration(
                 color: AppColors.surfaceElevated,
-                borderRadius: BorderRadius.circular(13),
+                borderRadius: BorderRadius.circular(12),
                 border: Border.all(color: AppColors.rimMedium, width: 1),
               ),
               child: Row(
                 mainAxisAlignment: MainAxisAlignment.center,
                 children: [
-                  Icon(icon, color: AppColors.textPrimary, size: 19),
+                  Icon(icon, color: AppColors.textPrimary, size: 18),
                   const SizedBox(width: 7),
                   Flexible(
                     child: Text(
@@ -667,24 +523,6 @@ class _ScopedDownloadCtaButton extends StatelessWidget {
                       overflow: TextOverflow.ellipsis,
                     ),
                   ),
-                  if (subLabel != null && subLabel!.isNotEmpty) ...[
-                    const SizedBox(width: 8),
-                    Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 6.5,
-                        vertical: 2,
-                      ),
-                      decoration: BoxDecoration(
-                        color: Colors.white.withValues(alpha: 0.06),
-                        borderRadius: BorderRadius.circular(6),
-                        border: Border.all(color: AppColors.rimSubtle),
-                      ),
-                      child: Text(
-                        subLabel!,
-                        style: DetailsStyles.episodeQualityPill,
-                      ),
-                    ),
-                  ],
                 ],
               ),
             ),

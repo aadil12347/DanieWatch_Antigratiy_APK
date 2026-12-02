@@ -4,7 +4,6 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
-import 'package:url_launcher/url_launcher.dart';
 
 import 'package:daniewatch_app/core/theme/app_theme.dart';
 import '../../../core/utils/responsive.dart';
@@ -502,11 +501,11 @@ class DetailsHeroBackdropState extends State<DetailsHeroBackdrop> {
             ),
           ),
 
-          // 5. Top-Right Mute/Unmute Toggle (aligned with CustomAppBar Back Button)
+          // 5. Top-Right Mute/Unmute Toggle (aligned with Details content right edge & Watchlist button)
           if (_hasTrailer && _trailerReady && _isPageLoaded)
             Positioned(
               top: MediaQuery.paddingOf(context).top + 8,
-              right: 12,
+              right: Responsive(context).w(16).clamp(14.0, 24.0),
               child: Semantics(
                 button: true,
                 label: _isMuted ? 'Unmute trailer' : 'Mute trailer',
@@ -560,16 +559,15 @@ class DetailsHeroBackdropState extends State<DetailsHeroBackdrop> {
   }
 }
 
-/// Title / Logo, Rating Pill, IMDb Badge, Year, Runtime/Seasons,
-/// Quality/Audio Badges, and Genre Chips.
+/// Title / Logo, Rating Pill, Release Year, and Genre Chips.
 class DetailsHeaderMetadata extends StatelessWidget {
   final ContentDetail content;
-  final ContentTechSpecs techSpecs;
+  final ContentTechSpecs? techSpecs;
 
   const DetailsHeaderMetadata({
     super.key,
     required this.content,
-    required this.techSpecs,
+    this.techSpecs,
   });
 
   @override
@@ -579,10 +577,6 @@ class DetailsHeaderMetadata extends StatelessWidget {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        // Eyebrow Pill (Series / Movie + Optional New Episode indicator)
-        _buildEyebrowRow(),
-        const SizedBox(height: 10),
-
         // Movie / Series Logo or Crisp Display Title
         if (content.hasLogo && content.displayLogoUrl != null)
           _buildLogoWithFallback(r, content.displayLogoUrl!)
@@ -591,65 +585,10 @@ class DetailsHeaderMetadata extends StatelessWidget {
             content.cleanTitle,
             style: DetailsStyles.displayTitle,
           ),
-        const SizedBox(height: 14),
+        const SizedBox(height: 12),
 
-        // Primary Metadata & Tech Badges Row
+        // Metadata Pills Row: Rating, Year, and Genres only
         _buildMetadataBadgesWrap(),
-
-        // Genre Chips
-        if (content.genres != null && content.genres!.isNotEmpty) ...[
-          const SizedBox(height: 12),
-          _buildGenreChips(content.genres!),
-        ],
-      ],
-    );
-  }
-
-  Widget _buildEyebrowRow() {
-    final typeText = content.isTv ? 'SERIES' : 'FILM';
-    final newEp = techSpecs.newEpisodeBadge;
-
-    return Wrap(
-      spacing: 8,
-      runSpacing: 6,
-      crossAxisAlignment: WrapCrossAlignment.center,
-      children: [
-        Container(
-          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-          decoration: BoxDecoration(
-            color: AppColors.glassTintRed,
-            borderRadius: BorderRadius.circular(6),
-            border: Border.all(color: AppColors.glassBorderRed, width: 1),
-          ),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Container(
-                width: 5,
-                height: 5,
-                decoration: const BoxDecoration(
-                  color: AppColors.primary,
-                  shape: BoxShape.circle,
-                ),
-              ),
-              const SizedBox(width: 5),
-              Text(typeText, style: DetailsStyles.eyebrowBadge),
-            ],
-          ),
-        ),
-        if (newEp != null && newEp.isNotEmpty)
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-            decoration: BoxDecoration(
-              color: AppColors.surfaceElevated,
-              borderRadius: BorderRadius.circular(6),
-              border: Border.all(color: AppColors.rimMedium, width: 1),
-            ),
-            child: Text(
-              newEp,
-              style: DetailsStyles.techBadgeAccent.copyWith(fontSize: 10.5),
-            ),
-          ),
       ],
     );
   }
@@ -718,137 +657,30 @@ class DetailsHeaderMetadata extends StatelessWidget {
       );
     }
 
-    // 2. IMDb External Link Pill
-    final imdbId = content.imdbId;
-    if (imdbId != null && imdbId.isNotEmpty) {
-      pills.add(
-        DetailPressable(
-          scaleDown: 0.94,
-          onTap: () async {
-            final uri = Uri.parse('https://www.imdb.com/title/$imdbId');
-            if (await canLaunchUrl(uri)) {
-              await launchUrl(uri, mode: LaunchMode.externalApplication);
-            }
-          },
-          child: Container(
-            padding: const EdgeInsets.symmetric(horizontal: 7.5, vertical: 4),
-            decoration: BoxDecoration(
-              color: const Color(0x1FF5C518),
-              borderRadius: BorderRadius.circular(8),
-              border: Border.all(
-                color: const Color(0x4DF5C518),
-                width: 1,
-              ),
-            ),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Text(
-                  'IMDb',
-                  style: DetailsStyles.techBadgePrimary.copyWith(
-                    color: const Color(0xFFF5C518),
-                    fontWeight: FontWeight.w800,
-                  ),
-                ),
-                const SizedBox(width: 3),
-                const Icon(
-                  Icons.arrow_outward_rounded,
-                  size: 11.5,
-                  color: Color(0xFFF5C518),
-                ),
-              ],
-            ),
-          ),
-        ),
-      );
-    }
-
-    // 3. Release Year
+    // 2. Release Year
     if (content.releaseYear != null && content.releaseYear! > 0) {
       pills.add(_buildPlainMetaItem('${content.releaseYear}'));
     }
 
-    // 4. Runtime (Movie) or Seasons Count (Series)
-    if (content.isMovie && content.runtime != null && content.runtime! > 0) {
-      pills.add(
-        _buildPlainMetaItem(DetailsStyles.formatRuntime(content.runtime!)),
-      );
-    } else if (content.isTv) {
-      final sCount = content.numberOfSeasons ?? content.seasonNumbers.length;
-      if (sCount > 0) {
+    // 3. Genre Chips
+    if (content.genres != null && content.genres!.isNotEmpty) {
+      for (final genre
+          in content.genres!.where((g) => g.trim().isNotEmpty).take(5)) {
         pills.add(
-          _buildPlainMetaItem('$sCount Season${sCount > 1 ? 's' : ''}'),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+            decoration: BoxDecoration(
+              color: AppColors.surface,
+              borderRadius: BorderRadius.circular(999),
+              border: Border.all(color: AppColors.rimSubtle, width: 1),
+            ),
+            child: Text(genre.trim(), style: DetailsStyles.genreChip),
+          ),
         );
       }
     }
 
-    // 5. Quality Badge (e.g. 4K UHD, 1080p, 720p HD)
-    if (techSpecs.qualityBadge != null && techSpecs.qualityBadge!.isNotEmpty) {
-      pills.add(
-        Container(
-          padding: const EdgeInsets.symmetric(horizontal: 7.5, vertical: 3.5),
-          decoration: BoxDecoration(
-            color: AppColors.surfaceElevated,
-            borderRadius: BorderRadius.circular(7),
-            border: Border.all(color: AppColors.rimMedium, width: 1),
-          ),
-          child: Text(
-            techSpecs.qualityBadge!,
-            style: DetailsStyles.techBadgePrimary,
-          ),
-        ),
-      );
-    }
-
-    // 6. Audio Badge (e.g. Dual Audio, Multi Audio, Hindi)
-    if (techSpecs.audioBadge != null && techSpecs.audioBadge!.isNotEmpty) {
-      pills.add(
-        Container(
-          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3.5),
-          decoration: BoxDecoration(
-            color: AppColors.surface,
-            borderRadius: BorderRadius.circular(7),
-            border: Border.all(color: AppColors.rimSubtle, width: 1),
-          ),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              const Icon(
-                Icons.graphic_eq_rounded,
-                size: 12,
-                color: AppColors.secondary,
-              ),
-              const SizedBox(width: 4),
-              Text(
-                techSpecs.audioBadge!,
-                style: DetailsStyles.techBadgeAccent,
-              ),
-            ],
-          ),
-        ),
-      );
-    }
-
-    // 7. Codec / Source Badge (e.g. BluRay, IMAX, HEVC, WEB-DL)
-    if (techSpecs.sourceBadge != null && techSpecs.sourceBadge!.isNotEmpty) {
-      pills.add(
-        Container(
-          padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3.5),
-          decoration: BoxDecoration(
-            color: AppColors.surface,
-            borderRadius: BorderRadius.circular(7),
-            border: Border.all(color: AppColors.rimSubtle, width: 1),
-          ),
-          child: Text(
-            techSpecs.sourceBadge!,
-            style: DetailsStyles.techBadgeAccent.copyWith(
-              color: AppColors.textSecondary,
-              fontSize: 10.5,
-            ),
-          ),
-        ),
-      );
-    }
+    if (pills.isEmpty) return const SizedBox.shrink();
 
     return Wrap(
       spacing: 7,
@@ -860,35 +692,13 @@ class DetailsHeaderMetadata extends StatelessWidget {
 
   Widget _buildPlainMetaItem(String text) {
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3.5),
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
       decoration: BoxDecoration(
         color: Colors.white.withValues(alpha: 0.04),
-        borderRadius: BorderRadius.circular(7),
+        borderRadius: BorderRadius.circular(8),
         border: Border.all(color: AppColors.rimSubtle, width: 1),
       ),
       child: Text(text, style: DetailsStyles.metaText),
-    );
-  }
-
-  Widget _buildGenreChips(List<String> genres) {
-    return Wrap(
-      spacing: 7,
-      runSpacing: 6,
-      children: genres
-          .where((g) => g.trim().isNotEmpty)
-          .take(5)
-          .map(
-            (genre) => Container(
-              padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 5),
-              decoration: BoxDecoration(
-                color: AppColors.surface,
-                borderRadius: BorderRadius.circular(999),
-                border: Border.all(color: AppColors.rimSubtle, width: 1),
-              ),
-              child: Text(genre, style: DetailsStyles.genreChip),
-            ),
-          )
-          .toList(),
     );
   }
 }
