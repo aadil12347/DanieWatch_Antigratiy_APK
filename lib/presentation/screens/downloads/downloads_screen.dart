@@ -368,7 +368,7 @@ class _DownloadsScreenState extends ConsumerState<DownloadsScreen> {
               ),
             ),
             if (isSelectionMode && isThisSection) const SizedBox(width: 4),
-            // Thumbnail with 1px optical rim
+            // Thumbnail with 1px optical rim (local cached poster first for offline support)
             Container(
               width: 62,
               height: 84,
@@ -380,18 +380,7 @@ class _DownloadsScreenState extends ConsumerState<DownloadsScreen> {
               decoration: BoxDecoration(
                 borderRadius: BorderRadius.circular(10),
               ),
-              child: item.posterUrl != null
-                  ? CachedNetworkImage(
-                      imageUrl: item.posterUrl!,
-                      width: 62,
-                      height: 84,
-                      memCacheWidth: 180,
-                      memCacheHeight: 240,
-                      fit: BoxFit.cover,
-                      placeholder: (_, __) => _buildPlaceholder(),
-                      errorWidget: (_, __, ___) => _buildPlaceholder(),
-                    )
-                  : _buildPlaceholder(),
+              child: _buildPosterImage(item),
             ),
             const SizedBox(width: 12),
 
@@ -628,18 +617,7 @@ class _DownloadsScreenState extends ConsumerState<DownloadsScreen> {
               child: Stack(
                 fit: StackFit.expand,
                 children: [
-                  item.posterUrl != null
-                      ? CachedNetworkImage(
-                          imageUrl: item.posterUrl!,
-                          width: 62,
-                          height: 84,
-                          memCacheWidth: 180,
-                          memCacheHeight: 240,
-                          fit: BoxFit.cover,
-                          placeholder: (_, __) => _buildPlaceholder(),
-                          errorWidget: (_, __, ___) => _buildPlaceholder(),
-                        )
-                      : _buildPlaceholder(),
+                  _buildPosterImage(item),
                   Center(
                     child: Container(
                       width: 26,
@@ -732,6 +710,35 @@ class _DownloadsScreenState extends ConsumerState<DownloadsScreen> {
     );
   }
 
+  Widget _buildPosterImage(DownloadItem item) {
+    final localPoster = item.existingLocalPosterPath;
+    if (localPoster != null) {
+      return Image.file(
+        File(localPoster),
+        width: 62,
+        height: 84,
+        cacheWidth: 180,
+        fit: BoxFit.cover,
+        errorBuilder: (_, __, ___) => _buildNetworkPoster(item.posterUrl),
+      );
+    }
+    return _buildNetworkPoster(item.posterUrl);
+  }
+
+  Widget _buildNetworkPoster(String? url) {
+    if (url == null || url.isEmpty) return _buildPlaceholder();
+    return CachedNetworkImage(
+      imageUrl: url,
+      width: 62,
+      height: 84,
+      memCacheWidth: 180,
+      memCacheHeight: 240,
+      fit: BoxFit.cover,
+      placeholder: (_, __) => _buildPlaceholder(),
+      errorWidget: (_, __, ___) => _buildPlaceholder(),
+    );
+  }
+
   Widget _buildPlaceholder() {
     return Container(
       width: 60,
@@ -776,12 +783,21 @@ class _DownloadsScreenState extends ConsumerState<DownloadsScreen> {
               },
               pageBuilder: (_, __, ___) => VideoPlayerScreen(
                 url: item.localPath!,
-                title: item.title,
+                title: item.cleanTitle,
                 tmdbId: item.tmdbId ?? 0,
                 mediaType: item.mediaType ?? (item.season > 0 ? 'tv' : 'movie'),
                 season: item.season > 0 ? item.season : null,
                 episode: item.episode > 0 ? item.episode : null,
-                posterUrl: item.posterUrl,
+                year: item.year,
+                posterUrl: item.existingLocalPosterPath ?? item.posterUrl,
+                backdropUrl: item.backdropUrl ??
+                    item.existingLocalPosterPath ??
+                    item.posterUrl,
+                logoUrl: item.existingLocalLogoPath ?? item.logoUrl,
+                description: item.description,
+                genres: item.genres,
+                episodeTitle: item.episodeTitle,
+                qualityLabel: item.qualityLabel,
                 isOffline: true,
                 isDirectLink: true,
               ),

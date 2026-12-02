@@ -8,6 +8,7 @@ import '../providers/playback_settings_provider.dart';
 import '../../core/theme/app_theme.dart';
 import '../../core/utils/responsive.dart';
 import '../../core/utils/toast_utils.dart';
+import '../../data/local/download_manager.dart';
 import '../../services/vcloud_extractor.dart';
 import '../screens/video_player/video_player_screen.dart';
 import '../providers/detail_provider.dart';
@@ -24,8 +25,9 @@ class ContinueWatchingRow extends ConsumerStatefulWidget {
 class _ContinueWatchingRowState extends ConsumerState<ContinueWatchingRow> {
   void _resumePlayback(BuildContext context, WatchHistoryItem rawItem) {
     final notifier = ref.read(watchHistoryProvider.notifier);
+    final bool isOffline = rawItem.isOfflineItem;
 
-    if (rawItem.mediaType == 'offline') {
+    if (isOffline) {
       final rawUrl = rawItem.playUrl ?? '';
       final localPath = rawUrl.startsWith('file://')
           ? Uri.parse(rawUrl).toFilePath()
@@ -51,33 +53,54 @@ class _ContinueWatchingRowState extends ConsumerState<ContinueWatchingRow> {
     // in-memory state while keeping permanent `vcloudUrl` intact!
     final item = notifier.purgeItemIfExpiredSync(rawItem);
 
+    final matchedDownload = isOffline
+        ? DownloadManager.instance.findByLocalPathOrMedia(
+            localPath: item.playUrl,
+            tmdbId: item.tmdbId,
+            mediaType: item.mediaType,
+            season: item.season,
+            episode: item.episode,
+          )
+        : null;
+
     List<int>? seasons;
-    String? backdrop = item.backdropUrl ?? item.posterUrl;
-    String? logo;
-    String? desc;
-    int? year;
+    String? backdrop = matchedDownload?.backdropUrl ??
+        item.backdropUrl ??
+        matchedDownload?.existingLocalPosterPath ??
+        item.posterUrl;
+    String? logo =
+        matchedDownload?.existingLocalLogoPath ?? matchedDownload?.logoUrl;
+    String? desc = matchedDownload?.description;
+    List<String>? genres = matchedDownload?.genres;
+    int? year = matchedDownload?.year;
+    String? episodeTitle = matchedDownload?.episodeTitle ?? item.episodeTitle;
     String? imdbId;
     try {
+      final normType = item.normalizedMediaType;
       final detail = ref
           .read(
             detailProvider(
-              DetailParams(tmdbId: item.tmdbId, mediaType: item.mediaType),
+              DetailParams(tmdbId: item.tmdbId, mediaType: normType),
             ),
           )
           .valueOrNull;
       seasons = detail?.seasonNumbers;
-      if (detail?.backdropUrl != null && detail!.backdropUrl!.isNotEmpty) {
+      if ((backdrop == null || backdrop.isEmpty) &&
+          detail?.backdropUrl != null &&
+          detail!.backdropUrl!.isNotEmpty) {
         backdrop = detail.backdropUrl!.startsWith('/')
             ? 'https://image.tmdb.org/t/p/w1280${detail.backdropUrl}'
             : detail.backdropUrl!;
       }
-      logo = detail?.logoUrl ?? detail?.tmdbLogoUrl;
-      desc = detail?.overview ?? detail?.description;
-      year = detail?.releaseYear;
+      logo ??= detail?.displayLogoUrl;
+      desc ??= detail?.overview ?? detail?.description;
+      if (genres == null || genres.isEmpty) {
+        genres = detail?.genres;
+      }
+      year ??= detail?.releaseYear;
       imdbId = detail?.imdbId;
     } catch (_) {}
 
-    final isOffline = item.mediaType == 'offline';
     final settingsState = ref.read(playbackSettingsProvider);
     final preferredWatchQuality =
         settingsState.isLoaded ? settingsState.watchQuality : null;
@@ -96,6 +119,12 @@ class _ContinueWatchingRowState extends ConsumerState<ContinueWatchingRow> {
           }
         : null;
 
+    final effectiveTitle = matchedDownload?.cleanTitle ?? item.cleanTitle;
+    final effectivePoster =
+        matchedDownload?.existingLocalPosterPath ?? item.posterUrl;
+    final effectiveQuality =
+        matchedDownload?.qualityLabel ?? item.preferredQuality;
+
     // Note: VideoPlayerScreen applies WatchHistoryItem.computeResumePosition()
     // (-3.0 seconds rewind, clamped >= 0.0) once on launch so all resume entry
     // points (Continue Watching + Detail Page) start 3s behind without double-subtracting.
@@ -104,7 +133,7 @@ class _ContinueWatchingRowState extends ConsumerState<ContinueWatchingRow> {
         transitionDuration: const Duration(milliseconds: 200),
         reverseTransitionDuration: const Duration(milliseconds: 160),
         pageBuilder: (_, __, ___) => VideoPlayerScreen(
-          title: item.title,
+          title: effectiveTitle,
           url: isOffline
               ? (item.playUrl ?? '')
               : (hasFreshDirectLink ? item.playUrl! : ''),
@@ -117,10 +146,13 @@ class _ContinueWatchingRowState extends ConsumerState<ContinueWatchingRow> {
           year: year,
           imdbId: imdbId,
           startPosition: item.currentTime,
-          posterUrl: item.posterUrl,
+          posterUrl: effectivePoster,
           backdropUrl: backdrop,
           logoUrl: logo,
           description: desc,
+          genres: genres,
+          episodeTitle: episodeTitle,
+          qualityLabel: effectiveQuality,
           isOffline: isOffline,
           isDirectLink: isOffline || hasFreshDirectLink,
           initialResolutionMap: initialResMap,
@@ -586,7 +618,47 @@ class _ContinueWatchingCardState extends State<_ContinueWatchingCard>
       imageUrl = item.thumbnailUrl ?? item.backdropUrl ?? item.posterUrl;
     }
 
+    if ((imageUrl == null || imageUrl.isEmpty) && item.isOfflineItem) {
+      imageUrl = DownloadManager.instance
+          .findByLocalPathOrMedia(
+            localPath: item.playUrl,
+            tmdbId: item.tmdbId,
+            mediaType: item.mediaType,
+            season: item.season,
+            episode: item.episode,
+          )
+          ?.existingLocalPosterPath;
+    }
+
     if (imageUrl == null || imageUrl.isEmpty) {
+      return Container(
+        color: const Color(0xFF1A1A1A),
+        child: const Center(
+          child: Icon(
+            Icons.movie_filter_rounded,
+            color: Colors.white12,
+            size: 40,
+          ),
+        ),
+      );
+    }
+
+    if (!imageUrl.startsWith('http://') && !imageUrl.startsWith('https://')) {
+      final f = File(imageUrl);
+      if (f.existsSync()) {
+        return Image.file(
+          f,
+          fit: BoxFit.cover,
+          cacheWidth: 360,
+          errorBuilder: (_, __, ___) => Container(
+            color: const Color(0xFF1A1A1A),
+            child: const Icon(
+              Icons.broken_image_rounded,
+              color: Colors.white12,
+            ),
+          ),
+        );
+      }
       return Container(
         color: const Color(0xFF1A1A1A),
         child: const Center(

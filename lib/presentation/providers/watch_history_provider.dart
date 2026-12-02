@@ -7,6 +7,7 @@ import 'package:flutter/painting.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../../data/local/database.dart';
+import '../../data/local/download_manager.dart';
 import '../../services/extraction/series_vcloud_repository.dart';
 import '../../services/extraction/site_post_extractor.dart';
 import '../../services/vcloud_extractor.dart';
@@ -322,13 +323,16 @@ class WatchHistoryItem {
   );
 
   String get cleanTitle {
-    String cleaned = title;
+    String cleaned = DownloadItem.sanitizeDisplayTitle(title);
     cleaned = cleaned.replaceAll(_yearPattern, '');
     cleaned = cleaned.replaceAll(_seasonPattern, '');
     if (normalizedMediaType == 'tv') {
       cleaned = cleaned.replaceAll(_trailingEpPattern, '');
     }
-    return cleaned.trim().isEmpty ? title.trim() : cleaned.trim();
+    cleaned = DownloadItem.sanitizeDisplayTitle(cleaned);
+    return cleaned.trim().isEmpty
+        ? DownloadItem.sanitizeDisplayTitle(title)
+        : cleaned.trim();
   }
 
   /// Whether this item is basically finished (>95% watched)

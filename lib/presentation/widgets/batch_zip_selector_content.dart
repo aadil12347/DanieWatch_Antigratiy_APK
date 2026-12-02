@@ -222,10 +222,15 @@ class _BatchZipSelectorContentState
 
       if (directZipUrl != null && directZipUrl.isNotEmpty) {
         final seasonStr = widget.seasonNumber.toString().padLeft(2, '0');
-        final batchTitle =
-            '${widget.content.title} Complete S$seasonStr ${option.quality} DanieWatch';
+        final batchTitle = '${widget.content.title} S$seasonStr';
         final parsedBytes =
             SitePostExtractor.parseBytesFromSizeString(option.sizeLabel);
+        final resolvedBackdrop = (widget.content.backdropUrl != null &&
+                widget.content.backdropUrl!.isNotEmpty)
+            ? (widget.content.backdropUrl!.startsWith('/')
+                ? 'https://image.tmdb.org/t/p/w1280${widget.content.backdropUrl}'
+                : widget.content.backdropUrl!)
+            : null;
 
         await DownloadManager.instance.startDownload(
           url: directZipUrl,
@@ -233,6 +238,14 @@ class _BatchZipSelectorContentState
           season: widget.seasonNumber,
           episode: 0,
           posterUrl: widget.content.posterUrl,
+          logoUrl: widget.content.displayLogoUrl,
+          backdropUrl: resolvedBackdrop,
+          description: widget.content.overview ?? widget.content.description,
+          genres: (widget.content.genres != null &&
+                  widget.content.genres!.isNotEmpty)
+              ? widget.content.genres
+              : null,
+          year: widget.content.releaseYear,
           context: context,
           fileExtension: 'zip',
           qualityLabel: option.quality,

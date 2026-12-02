@@ -32,6 +32,47 @@ void main() {
       expect(roundTrip.fileName, equals('Breaking Bad S01 E02.mp4'));
     });
 
+    test('DownloadItem sanitizes filename suffixes and persists offline artwork metadata', () {
+      expect(
+        DownloadItem.sanitizeDisplayTitle('Lenin Pandiyan 480p DanieWatch'),
+        equals('Lenin Pandiyan'),
+      );
+      expect(
+        DownloadItem.sanitizeDisplayTitle('Dark Complete S01 1080p DanieWatch'),
+        equals('Dark'),
+      );
+
+      final item = DownloadItem(
+        id: 'movie_999',
+        url: 'https://cdn.example.com/movie.mkv',
+        title: 'Lenin Pandiyan 480p DanieWatch',
+        season: 0,
+        episode: 0,
+        posterUrl: 'https://image.tmdb.org/t/p/w500/poster.jpg',
+        localPosterPath: '/tmp/poster_movie_999.jpg',
+        logoUrl: 'https://image.tmdb.org/t/p/w500/logo.png',
+        localLogoPath: '/tmp/logo_movie_999.png',
+        backdropUrl: 'https://image.tmdb.org/t/p/w1280/backdrop.jpg',
+        description: 'A heartfelt drama.',
+        genres: const ['Drama', 'Crime'],
+        year: 2026,
+        qualityLabel: '480p',
+        tmdbId: 999,
+        mediaType: 'movie',
+      );
+
+      expect(item.cleanTitle, equals('Lenin Pandiyan'));
+      expect(item.displayName, equals('Lenin Pandiyan'));
+
+      final roundTrip = DownloadItem.fromJson(item.toJson());
+      expect(roundTrip.localPosterPath, equals('/tmp/poster_movie_999.jpg'));
+      expect(roundTrip.logoUrl, equals('https://image.tmdb.org/t/p/w500/logo.png'));
+      expect(roundTrip.localLogoPath, equals('/tmp/logo_movie_999.png'));
+      expect(roundTrip.description, equals('A heartfelt drama.'));
+      expect(roundTrip.genres, equals(['Drama', 'Crime']));
+      expect(roundTrip.year, equals(2026));
+    });
+
     test('DownloadModalState.copyWith(clearExtractingResolution: true) resets spinner lock', () {
       const initial = DownloadModalState(
         isOpen: true,

@@ -58,6 +58,14 @@ class DownloadItem {
   final int season;
   final int episode;
   final String? posterUrl;
+  String? localPosterPath;
+  final String? logoUrl;
+  String? localLogoPath;
+  final String? backdropUrl;
+  final String? description;
+  final List<String>? genres;
+  final int? year;
+  final String? episodeTitle;
   final String fileExtension;
   DownloadStatus status;
   double progress;
@@ -115,6 +123,14 @@ class DownloadItem {
     required this.season,
     required this.episode,
     this.posterUrl,
+    this.localPosterPath,
+    this.logoUrl,
+    this.localLogoPath,
+    this.backdropUrl,
+    this.description,
+    this.genres,
+    this.year,
+    this.episodeTitle,
     this.fileExtension = '.mp4',
     this.status = DownloadStatus.pending,
     this.progress = 0.0,
@@ -151,17 +167,91 @@ class DownloadItem {
     this.is10Gbps = false,
   }) : createdAt = createdAt ?? DateTime.now();
 
+  static final RegExp _trailingBrandPattern = RegExp(
+    r'[\s._-]+DanieWatch\s*$',
+    caseSensitive: false,
+  );
+  static final RegExp _trailingQualityPattern = RegExp(
+    r'[\s._-]+(?:360p|480p|720p|1080p|1440p|2160p|4K|2K|UHD|FHD|HD|SD)\s*$',
+    caseSensitive: false,
+  );
+  static final RegExp _trailingCompleteSeasonPattern = RegExp(
+    r'[\s._-]+Complete[\s._-]+S\d+\s*$',
+    caseSensitive: false,
+  );
+
+  /// Strips filename/download tags (e.g. `480p DanieWatch`, `720p`, `DanieWatch`)
+  /// so downloaded videos display clean titles matching online playback.
+  static String sanitizeDisplayTitle(String raw) {
+    var cleaned = raw.trim();
+    if (cleaned.isEmpty) return cleaned;
+    // Strip iteratively in case both quality and brand suffixes exist
+    for (var i = 0; i < 3; i++) {
+      final before = cleaned;
+      cleaned = cleaned.replaceAll(_trailingBrandPattern, '').trim();
+      cleaned = cleaned.replaceAll(_trailingQualityPattern, '').trim();
+      cleaned = cleaned.replaceAll(_trailingCompleteSeasonPattern, '').trim();
+      if (cleaned == before) break;
+    }
+    return cleaned.isEmpty ? raw.trim() : cleaned;
+  }
+
+  /// Clean title without quality / `DanieWatch` filename suffixes.
+  String get cleanTitle {
+    var t = sanitizeDisplayTitle(title);
+    if (season > 0 && episode > 0) {
+      t = t
+          .replaceAll(
+            RegExp(
+              r'\s*S0*' + season.toString() + r'[\s._-]*E0*' + episode.toString() + r'\b',
+              caseSensitive: false,
+            ),
+            '',
+          )
+          .replaceAll(
+            RegExp(
+              r'\bS0*' + season.toString() + r'[\s._-]*E0*' + episode.toString() + r'\s*',
+              caseSensitive: false,
+            ),
+            '',
+          )
+          .trim();
+    }
+    return t.isEmpty ? sanitizeDisplayTitle(title) : t;
+  }
+
   String get displayName {
+    final cleaned = cleanTitle;
     if (season > 0 && episode > 0) {
       final s = season.toString().padLeft(2, '0');
       final e = episode.toString().padLeft(2, '0');
-      final cleanTitle = title
-          .replaceAll(RegExp(r'\s*S0*' + season.toString() + r'[\s._-]*E0*' + episode.toString() + r'\b', caseSensitive: false), '')
-          .replaceAll(RegExp(r'\bS0*' + season.toString() + r'[\s._-]*E0*' + episode.toString() + r'\s*', caseSensitive: false), '')
-          .trim();
-      return 'S$s E$e $cleanTitle';
+      return 'S$s E$e $cleaned';
     }
-    return title;
+    return cleaned;
+  }
+
+  /// Effective local logo file path if downloaded and present on disk.
+  String? get existingLocalLogoPath {
+    final lp = localLogoPath;
+    if (lp != null && lp.isNotEmpty) {
+      try {
+        final f = File(lp);
+        if (f.existsSync() && f.lengthSync() > 64) return lp;
+      } catch (_) {}
+    }
+    return null;
+  }
+
+  /// Effective local poster file path if downloaded and present on disk.
+  String? get existingLocalPosterPath {
+    final pp = localPosterPath;
+    if (pp != null && pp.isNotEmpty) {
+      try {
+        final f = File(pp);
+        if (f.existsSync() && f.lengthSync() > 64) return pp;
+      } catch (_) {}
+    }
+    return null;
   }
 
   /// Full filename with the original extension preserved
@@ -390,6 +480,14 @@ class DownloadItem {
         'season': season,
         'episode': episode,
         'posterUrl': posterUrl,
+        'localPosterPath': localPosterPath,
+        'logoUrl': logoUrl,
+        'localLogoPath': localLogoPath,
+        'backdropUrl': backdropUrl,
+        'description': description,
+        'genres': genres,
+        'year': year,
+        'episodeTitle': episodeTitle,
         'fileExtension': fileExtension,
         'status': status.index,
         'progress': progress,
@@ -444,6 +542,16 @@ class DownloadItem {
       season: json['season'],
       episode: json['episode'],
       posterUrl: json['posterUrl'],
+      localPosterPath: json['localPosterPath'] as String?,
+      logoUrl: json['logoUrl'] as String?,
+      localLogoPath: json['localLogoPath'] as String?,
+      backdropUrl: json['backdropUrl'] as String?,
+      description: json['description'] as String?,
+      genres: json['genres'] != null
+          ? List<String>.from(json['genres'] as List)
+          : null,
+      year: (json['year'] as num?)?.toInt(),
+      episodeTitle: json['episodeTitle'] as String?,
       fileExtension: json['fileExtension'] ?? '.mp4',
       status: DownloadStatus
           .values[json['status'].clamp(0, DownloadStatus.values.length - 1)],
@@ -1305,6 +1413,12 @@ class DownloadManager {
     required int season,
     required int episode,
     String? posterUrl,
+    String? logoUrl,
+    String? backdropUrl,
+    String? description,
+    List<String>? genres,
+    int? year,
+    String? episodeTitle,
     StreamVariant? variant,
     AudioTrack? audioTrack,
     SubtitleTrack? subtitleTrack,
@@ -1375,10 +1489,16 @@ class DownloadManager {
     final item = DownloadItem(
       id: nowMs.toString(),
       url: m3u8Url,
-      title: title,
+      title: DownloadItem.sanitizeDisplayTitle(title),
       season: season,
       episode: episode,
       posterUrl: posterUrl,
+      logoUrl: logoUrl,
+      backdropUrl: backdropUrl,
+      description: description,
+      genres: genres,
+      year: year,
+      episodeTitle: episodeTitle,
       fileExtension: '.mp4',
       status: shouldQueue ? DownloadStatus.pending : DownloadStatus.downloading,
       videoStreamUrl: videoUrl,
@@ -1405,6 +1525,7 @@ class DownloadManager {
     await _saveDownloads();
     _updateController.add(item);
     onDownloadUpdate?.call(item);
+    unawaited(_cacheArtworkAssets(item));
 
     if (shouldQueue) {
       debugPrint('⏳ Queued download ${item.id} (${item.displayName})');
@@ -1633,7 +1754,36 @@ class DownloadManager {
       }
     }
 
+    final removedArtworkPaths = <String>{};
+    for (final d in _downloads) {
+      if (targetIds.contains(d.id)) {
+        if (d.localPosterPath != null && d.localPosterPath!.isNotEmpty) {
+          removedArtworkPaths.add(d.localPosterPath!);
+        }
+        if (d.localLogoPath != null && d.localLogoPath!.isNotEmpty) {
+          removedArtworkPaths.add(d.localLogoPath!);
+        }
+      }
+    }
+
     _downloads.removeWhere((d) => targetIds.contains(d.id));
+
+    if (!kIsWeb && removedArtworkPaths.isNotEmpty) {
+      final stillReferenced = <String>{};
+      for (final d in _downloads) {
+        if (d.localPosterPath != null) stillReferenced.add(d.localPosterPath!);
+        if (d.localLogoPath != null) stillReferenced.add(d.localLogoPath!);
+      }
+      for (final artPath in removedArtworkPaths) {
+        if (!stillReferenced.contains(artPath)) {
+          try {
+            final f = File(artPath);
+            if (await f.exists()) await f.delete();
+          } catch (_) {}
+        }
+      }
+    }
+
     await _saveDownloads();
     if (lastRemoved != null) {
       _updateController.add(lastRemoved);
@@ -1641,6 +1791,133 @@ class DownloadManager {
     }
     await _processQueue();
     _stopBackgroundServiceIfIdle();
+  }
+
+  /// Finds a downloaded item by its local file path or by media identity
+  /// (used by Continue Watching so offline playback inherits local artwork & metadata).
+  DownloadItem? findByLocalPathOrMedia({
+    String? localPath,
+    int? tmdbId,
+    String? mediaType,
+    int? season,
+    int? episode,
+  }) {
+    final normPath = localPath?.trim();
+    if (normPath != null && normPath.isNotEmpty) {
+      final cleanPath = normPath.startsWith('file://')
+          ? Uri.parse(normPath).toFilePath()
+          : normPath;
+      for (final d in _downloads) {
+        if (d.localPath != null && d.localPath!.trim() == cleanPath) {
+          return d;
+        }
+      }
+    }
+    if (tmdbId != null && tmdbId > 0) {
+      final normType =
+          (mediaType == 'tv' || mediaType == 'series') ? 'tv' : 'movie';
+      for (final d in _downloads) {
+        if (d.tmdbId != tmdbId) continue;
+        final dType =
+            (d.mediaType == 'tv' || d.mediaType == 'series' || d.season > 0)
+                ? 'tv'
+                : 'movie';
+        if (mediaType != null && mediaType != 'offline' && dType != normType) {
+          continue;
+        }
+        if (dType == 'tv') {
+          if (season != null && d.season != season) continue;
+          if (episode != null && d.episode != episode) continue;
+        }
+        return d;
+      }
+    }
+    return null;
+  }
+
+  /// Downloads and caches poster + official title logo locally alongside the
+  /// video so Downloads, Continue Watching, and the Pause Overlay render
+  /// crisply even when completely offline.
+  Future<void> _cacheArtworkAssets(DownloadItem item) async {
+    if (kIsWeb || launchItemOverride != null) return;
+    try {
+      final supportDir = await getApplicationSupportDirectory();
+      final assetsDir = Directory(p.join(supportDir.path, 'download_assets'));
+      if (!await assetsDir.exists()) {
+        await assetsDir.create(recursive: true);
+      }
+
+      final assetKey = (item.tmdbId != null && item.tmdbId! > 0)
+          ? '${item.mediaType ?? (item.season > 0 ? 'tv' : 'movie')}_${item.tmdbId}'
+          : item.id;
+
+      bool changed = false;
+
+      final rawPoster = item.posterUrl?.trim();
+      if (rawPoster != null && rawPoster.isNotEmpty) {
+        final fullPoster = rawPoster.startsWith('/')
+            ? 'https://image.tmdb.org/t/p/w500$rawPoster'
+            : rawPoster;
+        if (fullPoster.startsWith('http://') ||
+            fullPoster.startsWith('https://')) {
+          final targetPath = p.join(assetsDir.path, 'poster_$assetKey.jpg');
+          final saved = await _downloadAssetFile(fullPoster, targetPath);
+          if (saved != null && item.localPosterPath != saved) {
+            item.localPosterPath = saved;
+            changed = true;
+          }
+        }
+      }
+
+      final rawLogo = item.logoUrl?.trim();
+      if (rawLogo != null && rawLogo.isNotEmpty) {
+        final fullLogo = rawLogo.startsWith('/')
+            ? 'https://image.tmdb.org/t/p/w500$rawLogo'
+            : rawLogo;
+        if (fullLogo.startsWith('http://') || fullLogo.startsWith('https://')) {
+          final targetPath = p.join(assetsDir.path, 'logo_$assetKey.png');
+          final saved = await _downloadAssetFile(fullLogo, targetPath);
+          if (saved != null && item.localLogoPath != saved) {
+            item.localLogoPath = saved;
+            changed = true;
+          }
+        }
+      }
+
+      if (changed) {
+        await _saveDownloads();
+        _updateController.add(item);
+      }
+    } catch (e) {
+      debugPrint('[DownloadManager] Artwork cache warning: $e');
+    }
+  }
+
+  Future<String?> _downloadAssetFile(String url, String targetPath) async {
+    try {
+      final outFile = File(targetPath);
+      if (await outFile.exists() && await outFile.length() > 64) {
+        return targetPath;
+      }
+      final client = HttpClient()
+        ..connectionTimeout = const Duration(seconds: 10);
+      try {
+        final req = await client.getUrl(Uri.parse(url));
+        final resp = await req.close().timeout(const Duration(seconds: 12));
+        if (resp.statusCode != 200) return null;
+        final bytes = await consolidateHttpClientResponseBytes(resp);
+        if (bytes.length <= 64) return null;
+        final tmp = File('$targetPath.tmp');
+        await tmp.writeAsBytes(bytes, flush: true);
+        if (await outFile.exists()) await outFile.delete();
+        await tmp.rename(targetPath);
+        return targetPath;
+      } finally {
+        client.close();
+      }
+    } catch (_) {
+      return null;
+    }
   }
 
   // ═══════════════════════════════════════════════════════════
@@ -1653,6 +1930,12 @@ class DownloadManager {
     required int season,
     required int episode,
     String? posterUrl,
+    String? logoUrl,
+    String? backdropUrl,
+    String? description,
+    List<String>? genres,
+    int? year,
+    String? episodeTitle,
     BuildContext? context,
     String? fileExtension,
     int? runtime,
@@ -1864,13 +2147,20 @@ class DownloadManager {
     final segmentDir = p.join(supportDir.path, '.direct_${safeTitle}_$nowMs');
     final shouldQueue = _activeRunningCount >= _maxConcurrentDownloads;
 
+    final cleanStoredTitle = DownloadItem.sanitizeDisplayTitle(title);
     final item = DownloadItem(
       id: nowMs.toString(),
       url: downloadUrl,
-      title: title,
+      title: cleanStoredTitle,
       season: season,
       episode: episode,
       posterUrl: posterUrl,
+      logoUrl: logoUrl,
+      backdropUrl: backdropUrl,
+      description: description,
+      genres: genres,
+      year: year,
+      episodeTitle: episodeTitle,
       fileExtension: ext,
       status: shouldQueue ? DownloadStatus.pending : DownloadStatus.downloading,
       runtime: runtime,
@@ -1893,6 +2183,7 @@ class DownloadManager {
     _downloads.insert(0, item);
     _updateController.add(item);
     await _saveDownloads();
+    unawaited(_cacheArtworkAssets(item));
 
     if (shouldQueue) {
       debugPrint('⏳ Queued direct download ${item.id} (${item.displayName})');

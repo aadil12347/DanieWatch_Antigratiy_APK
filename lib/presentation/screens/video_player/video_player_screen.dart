@@ -1,6 +1,7 @@
 library;
 
 import 'dart:async';
+import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -9,6 +10,7 @@ import 'package:cached_network_image/cached_network_image.dart';
 import 'package:better_player_plus/better_player_plus.dart';
 
 import 'package:daniewatch_app/core/theme/app_theme.dart';
+import '../../../data/local/download_manager.dart';
 import '../../../domain/models/content_detail.dart';
 import '../../providers/watch_history_provider.dart';
 import '../../providers/detail_provider.dart';
@@ -38,6 +40,9 @@ class VideoPlayerScreen extends ConsumerStatefulWidget {
   final String? backdropUrl;
   final String? logoUrl;
   final String? description;
+  final List<String>? genres;
+  final String? episodeTitle;
+  final String? qualityLabel;
   final double? startPosition;
   final int? year;
   final String? imdbId;
@@ -65,6 +70,9 @@ class VideoPlayerScreen extends ConsumerStatefulWidget {
     this.backdropUrl,
     this.logoUrl,
     this.description,
+    this.genres,
+    this.episodeTitle,
+    this.qualityLabel,
     this.startPosition,
     this.extractedStreams,
     this.is3rdPartyHosted = false,
@@ -124,11 +132,35 @@ class _VideoPlayerScreenState extends ConsumerState<VideoPlayerScreen>
     ],
   );
 
+  String get _cleanTitle => DownloadItem.sanitizeDisplayTitle(widget.title);
+
+  String? _resolveInitialQualityLabel() {
+    if (widget.qualityLabel != null && widget.qualityLabel!.trim().isNotEmpty) {
+      return widget.qualityLabel!.trim();
+    }
+    if (widget.isOffline) {
+      final candidate = '${widget.title} ${widget.url}';
+      final m = RegExp(
+        r'\b(2160p|4k|1440p|1080p|720p|480p|360p)\b',
+        caseSensitive: false,
+      ).firstMatch(candidate);
+      if (m != null) return m.group(1);
+    }
+    return null;
+  }
+
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    _resolvedLogoUrl = widget.logoUrl;
+    final incomingLogo = widget.logoUrl?.trim();
+    if (incomingLogo != null && incomingLogo.isNotEmpty) {
+      final isHttp = incomingLogo.startsWith('http://') ||
+          incomingLogo.startsWith('https://');
+      if (isHttp || File(incomingLogo).existsSync()) {
+        _resolvedLogoUrl = incomingLogo;
+      }
+    }
 
     _lockLandscape();
     _resolveLogoIfNeeded();
@@ -178,7 +210,7 @@ class _VideoPlayerScreenState extends ConsumerState<VideoPlayerScreen>
         settingsState.isLoaded ? settingsState.watchQuality : null;
 
     _controller.initialize(
-      title: widget.title,
+      title: _cleanTitle,
       tmdbId: widget.tmdbId,
       mediaType: widget.mediaType,
       year: widget.year,
@@ -197,6 +229,7 @@ class _VideoPlayerScreenState extends ConsumerState<VideoPlayerScreen>
       resolutionMapResolver: widget.resolutionMapResolver,
       extractedStreams: widget.extractedStreams,
       preferredWatchQuality: preferredQuality,
+      initialQualityLabel: _resolveInitialQualityLabel(),
     );
   }
 
@@ -413,7 +446,7 @@ class _VideoPlayerScreenState extends ConsumerState<VideoPlayerScreen>
               WatchHistoryItem(
                 tmdbId: widget.tmdbId,
                 mediaType: widget.mediaType,
-                title: widget.title,
+                title: _cleanTitle,
                 posterUrl: widget.posterUrl,
                 backdropUrl: widget.backdropUrl,
                 thumbnailPath: _latestCapturedThumbnailPath,
@@ -425,10 +458,12 @@ class _VideoPlayerScreenState extends ConsumerState<VideoPlayerScreen>
                     (resolvedPlayUrl != null && resolvedPlayUrl.isNotEmpty)
                         ? now
                         : null,
-                preferredQuality:
-                    widget.isOffline ? null : _controller.selectedResolution,
+                preferredQuality: _controller.selectedResolution.isNotEmpty
+                    ? _controller.selectedResolution
+                    : _resolveInitialQualityLabel(),
                 season: widget.season,
                 episode: widget.episode,
+                episodeTitle: widget.episodeTitle,
                 currentTime: saveSeconds,
                 duration: _controller.duration.inMilliseconds / 1000.0,
                 timestamp: now,
@@ -533,8 +568,19 @@ class _VideoPlayerScreenState extends ConsumerState<VideoPlayerScreen>
         ? screenSize.width / screenSize.height
         : 16.0 / 9.0;
 
+    final hasPassedLogo =
+        _resolvedLogoUrl != null && _resolvedLogoUrl!.isNotEmpty;
+    final hasPassedDesc =
+        widget.description != null && widget.description!.trim().isNotEmpty;
+    final hasPassedGenres =
+        widget.genres != null && widget.genres!.isNotEmpty;
+    final needsDetailFallback = !widget.isOffline ||
+        !hasPassedLogo ||
+        !hasPassedDesc ||
+        !hasPassedGenres;
+
     ContentDetail? detail;
-    if (widget.tmdbId > 0 && !widget.isOffline) {
+    if (widget.tmdbId > 0 && needsDetailFallback) {
       final normType =
           (widget.mediaType == 'tv' || widget.mediaType == 'series')
               ? 'tv'
@@ -548,18 +594,22 @@ class _VideoPlayerScreenState extends ConsumerState<VideoPlayerScreen>
           .valueOrNull;
     }
 
-    final effectiveLogo = _resolvedLogoUrl?.isNotEmpty == true
+    final effectiveLogo = hasPassedLogo
         ? _resolvedLogoUrl
         : detail?.displayLogoUrl;
     final effectiveYear = widget.year ?? detail?.releaseYear;
     final effectiveRating =
         (detail != null && detail.voteAverage > 0) ? detail.voteAverage : null;
-    final effectiveGenres = detail?.genres ?? const <String>[];
-    final effectiveDescription =
-        (widget.description != null && widget.description!.trim().isNotEmpty)
-            ? widget.description
-            : (detail?.overview ?? detail?.description);
-    final effectiveEpisodeTitle = _resolveEpisodeTitleFromDetail(detail);
+    final effectiveGenres = hasPassedGenres
+        ? widget.genres!
+        : (detail?.genres ?? const <String>[]);
+    final effectiveDescription = hasPassedDesc
+        ? widget.description
+        : (detail?.overview ?? detail?.description);
+    final effectiveEpisodeTitle =
+        (widget.episodeTitle != null && widget.episodeTitle!.trim().isNotEmpty)
+            ? widget.episodeTitle!.trim()
+            : _resolveEpisodeTitleFromDetail(detail);
 
     return PopScope(
       canPop: false,
@@ -642,7 +692,7 @@ class _VideoPlayerScreenState extends ConsumerState<VideoPlayerScreen>
                     child: AmbientPauseOverlay(
                       controller: _controller,
                       visible: _controller.isAmbientPauseVisible,
-                      title: widget.title,
+                      title: _cleanTitle,
                       logoUrl: effectiveLogo,
                       episodeTitle: effectiveEpisodeTitle,
                       year: effectiveYear,
@@ -690,17 +740,28 @@ class _VideoPlayerScreenState extends ConsumerState<VideoPlayerScreen>
         child: Stack(
           fit: StackFit.expand,
           children: [
-            // 1. Fullscreen Backdrop
+            // 1. Fullscreen Backdrop (local cached file or network URL)
             if (backdrop != null && backdrop.isNotEmpty)
               Positioned.fill(
                 child: Opacity(
                   opacity: 0.38,
-                  child: CachedNetworkImage(
-                    imageUrl: backdrop,
-                    memCacheWidth: 960,
-                    fit: BoxFit.cover,
-                    errorWidget: (_, __, ___) => const SizedBox.expand(),
-                  ),
+                  child: (backdrop.startsWith('http://') ||
+                          backdrop.startsWith('https://'))
+                      ? CachedNetworkImage(
+                          imageUrl: backdrop,
+                          memCacheWidth: 960,
+                          fit: BoxFit.cover,
+                          errorWidget: (_, __, ___) => const SizedBox.expand(),
+                        )
+                      : (File(backdrop).existsSync()
+                          ? Image.file(
+                              File(backdrop),
+                              cacheWidth: 960,
+                              fit: BoxFit.cover,
+                              errorBuilder: (_, __, ___) =>
+                                  const SizedBox.expand(),
+                            )
+                          : const SizedBox.expand()),
                 ),
               ),
 
@@ -768,13 +829,26 @@ class _VideoPlayerScreenState extends ConsumerState<VideoPlayerScreen>
                           maxHeight: 68,
                           maxWidth: 280,
                         ),
-                        child: CachedNetworkImage(
-                          imageUrl: logoUrl,
-                          memCacheWidth: 560,
-                          fit: BoxFit.contain,
-                          alignment: Alignment.centerLeft,
-                          errorWidget: (_, __, ___) => _buildTitleFallback(),
-                        ),
+                        child: (logoUrl.startsWith('http://') ||
+                                logoUrl.startsWith('https://'))
+                            ? CachedNetworkImage(
+                                imageUrl: logoUrl,
+                                memCacheWidth: 560,
+                                fit: BoxFit.contain,
+                                alignment: Alignment.centerLeft,
+                                errorWidget: (_, __, ___) =>
+                                    _buildTitleFallback(),
+                              )
+                            : (File(logoUrl).existsSync()
+                                ? Image.file(
+                                    File(logoUrl),
+                                    cacheWidth: 560,
+                                    fit: BoxFit.contain,
+                                    alignment: Alignment.centerLeft,
+                                    errorBuilder: (_, __, ___) =>
+                                        _buildTitleFallback(),
+                                  )
+                                : _buildTitleFallback()),
                       )
                     else
                       _buildTitleFallback(),
@@ -995,7 +1069,7 @@ class _VideoPlayerScreenState extends ConsumerState<VideoPlayerScreen>
         maxWidth: MediaQuery.of(context).size.width * 0.70,
       ),
       child: Text(
-        widget.title,
+        _cleanTitle,
         maxLines: 1,
         overflow: TextOverflow.ellipsis,
         style: GoogleFonts.plusJakartaSans(

@@ -1,8 +1,10 @@
+import 'dart:io';
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:daniewatch_app/core/theme/app_theme.dart';
+import '../../../data/local/download_manager.dart';
 import 'player_controller.dart';
 import 'vidstack/vidstack_icons.dart';
 import 'vidstack/vidstack_theme.dart';
@@ -39,7 +41,7 @@ class AmbientPauseOverlay extends StatelessWidget {
   });
 
   String _cleanDisplayTitle() {
-    var t = title.trim();
+    var t = DownloadItem.sanitizeDisplayTitle(title);
     t = t.replaceAll(RegExp(r'\(\d{4}\)'), '');
     t = t.replaceAll(
       RegExp(
@@ -61,8 +63,9 @@ class AmbientPauseOverlay extends StatelessWidget {
         '',
       );
     }
+    t = DownloadItem.sanitizeDisplayTitle(t);
     final trimmed = t.trim();
-    return trimmed.isEmpty ? title : trimmed;
+    return trimmed.isEmpty ? DownloadItem.sanitizeDisplayTitle(title) : trimmed;
   }
 
   String? _resolvedEpisodeBadgeLabel() {
@@ -289,21 +292,14 @@ class AmbientPauseOverlay extends StatelessWidget {
       crossAxisAlignment: CrossAxisAlignment.start,
       mainAxisSize: MainAxisSize.min,
       children: [
-        // Official TMDB Logo or Bold Cinema Display Title
+        // Official TMDB Logo (local cached file or network URL) or Bold Cinema Display Title
         if (logoUrl != null && logoUrl!.isNotEmpty)
           ConstrainedBox(
             constraints: const BoxConstraints(
               maxHeight: 60,
               maxWidth: 270,
             ),
-            child: CachedNetworkImage(
-              imageUrl: logoUrl!,
-              memCacheWidth: 540,
-              fit: BoxFit.contain,
-              alignment: Alignment.centerLeft,
-              fadeInDuration: const Duration(milliseconds: 140),
-              errorWidget: (_, __, ___) => _buildDisplayTitle(maxTextWidth),
-            ),
+            child: _buildLogoImage(logoUrl!, maxTextWidth),
           )
         else
           _buildDisplayTitle(maxTextWidth),
@@ -506,6 +502,32 @@ class AmbientPauseOverlay extends StatelessWidget {
           ],
         ),
       ],
+    );
+  }
+
+  Widget _buildLogoImage(String logoSource, double maxTextWidth) {
+    final isNetwork =
+        logoSource.startsWith('http://') || logoSource.startsWith('https://');
+    if (!isNetwork) {
+      final file = File(logoSource);
+      if (file.existsSync()) {
+        return Image.file(
+          file,
+          cacheWidth: 540,
+          fit: BoxFit.contain,
+          alignment: Alignment.centerLeft,
+          errorBuilder: (_, __, ___) => _buildDisplayTitle(maxTextWidth),
+        );
+      }
+      return _buildDisplayTitle(maxTextWidth);
+    }
+    return CachedNetworkImage(
+      imageUrl: logoSource,
+      memCacheWidth: 540,
+      fit: BoxFit.contain,
+      alignment: Alignment.centerLeft,
+      fadeInDuration: const Duration(milliseconds: 140),
+      errorWidget: (_, __, ___) => _buildDisplayTitle(maxTextWidth),
     );
   }
 

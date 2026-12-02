@@ -1634,15 +1634,72 @@ class _DetailsScreenState extends ConsumerState<DetailsScreen> {
     ref.read(downloadModalProvider.notifier).state = const DownloadModalState();
 
     if (!mounted) return;
-    final downloadTitle = '${content.title} $chosenRes DanieWatch';
 
+    // Resolve official TMDB title logo so it downloads & caches alongside the poster
+    String? resolvedLogoUrl = content.displayLogoUrl;
+    if (resolvedLogoUrl == null || resolvedLogoUrl.isEmpty) {
+      final normType =
+          (widget.mediaType == 'tv' || widget.mediaType == 'series')
+              ? 'tv'
+              : 'movie';
+      try {
+        resolvedLogoUrl = await ref
+            .read(
+              tmdbLogoProvider(
+                TmdbLogoParams(tmdbId: widget.tmdbId, mediaType: normType),
+              ).future,
+            )
+            .timeout(const Duration(seconds: 2), onTimeout: () => null);
+      } catch (_) {}
+    }
+
+    String? resolvedEpisodeTitle;
+    if (!content.isMovie && episodeNumber > 0) {
+      if (content.tmdbSeasons != null) {
+        for (final ts in content.tmdbSeasons!) {
+          if (ts.seasonNumber == _selectedSeason && ts.episodes != null) {
+            for (final ep in ts.episodes!) {
+              if (ep.episodeNumber == episodeNumber &&
+                  ep.name != null &&
+                  ep.name!.trim().isNotEmpty) {
+                resolvedEpisodeTitle = ep.name!.trim();
+                break;
+              }
+            }
+          }
+          if (resolvedEpisodeTitle != null) break;
+        }
+      }
+      if (resolvedEpisodeTitle == null &&
+          episode?.title != null &&
+          episode!.title.trim().isNotEmpty) {
+        resolvedEpisodeTitle = episode.title.trim();
+      }
+    }
+
+    final resolvedBackdrop =
+        (content.backdropUrl != null && content.backdropUrl!.isNotEmpty)
+            ? (content.backdropUrl!.startsWith('/')
+                ? 'https://image.tmdb.org/t/p/w1280${content.backdropUrl}'
+                : content.backdropUrl!)
+            : null;
+
+    if (!mounted) return;
     try {
       await DownloadManager.instance.startDownload(
         url: downloadUrl,
-        title: downloadTitle,
+        title: content.title,
         season: content.isMovie ? 0 : _selectedSeason,
         episode: content.isMovie ? 0 : episodeNumber,
         posterUrl: content.posterUrl,
+        logoUrl: resolvedLogoUrl,
+        backdropUrl: resolvedBackdrop,
+        description: content.overview ?? content.description,
+        genres: (content.genres != null && content.genres!.isNotEmpty)
+            ? content.genres
+            : null,
+        year: content.releaseYear,
+        episodeTitle: resolvedEpisodeTitle,
         context: context,
         fileExtension: downloadUrl.contains('.zip') ? 'zip' : 'mkv',
         runtime: actualRuntime,

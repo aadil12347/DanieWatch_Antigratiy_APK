@@ -351,6 +351,7 @@ class PlayerController extends ChangeNotifier {
     Future<Map<String, String>> Function()? resolutionMapResolver,
     Map<String, PeachifyStream>? extractedStreams,
     DefaultWatchQuality? preferredWatchQuality,
+    String? initialQualityLabel,
   }) async {
     _title = title;
     _tmdbId = tmdbId;
@@ -389,9 +390,14 @@ class PlayerController extends ChangeNotifier {
       _preferredWatchQuality =
           preferredWatchQuality ?? DefaultWatchQuality.defaultValue;
     }
-    _selectedResolution = _preferredWatchQuality.isAuto
-        ? 'Auto'
-        : _preferredWatchQuality.shortLabel;
+    if (initialQualityLabel != null && initialQualityLabel.trim().isNotEmpty) {
+      _selectedResolution =
+          PlaybackQualityHelper.normalizeQualityLabel(initialQualityLabel);
+    } else {
+      _selectedResolution = _preferredWatchQuality.isAuto
+          ? 'Auto'
+          : _preferredWatchQuality.shortLabel;
+    }
 
     await _launchInitialFlow(startPosition: startPosition);
   }
