@@ -74,9 +74,31 @@ class _PageDrawerScrubberState extends State<PageDrawerScrubber>
   @override
   void didUpdateWidget(covariant PageDrawerScrubber oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (!_isDragging && widget.currentPage != oldWidget.currentPage) {
+    if (!widget.isVisible || widget.totalPages <= 1) {
+      _forceDismissOverlay();
+      return;
+    }
+    if (!_isDragging &&
+        (widget.currentPage != oldWidget.currentPage ||
+            widget.totalPages != oldWidget.totalPages)) {
       _highlightedPage = widget.currentPage.clamp(1, widget.totalPages);
     }
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    // Immediately dismiss any root overlay when this branch/tab becomes
+    // inactive inside StatefulShellRoute.indexedStack or behind a pushed route.
+    if (!TickerMode.valuesOf(context).enabled) {
+      _forceDismissOverlay();
+    }
+  }
+
+  @override
+  void deactivate() {
+    _forceDismissOverlay();
+    super.deactivate();
   }
 
   @override
@@ -84,6 +106,17 @@ class _PageDrawerScrubberState extends State<PageDrawerScrubber>
     _removeOverlay();
     _animCtrl.dispose();
     super.dispose();
+  }
+
+  void _forceDismissOverlay() {
+    if (_animCtrl.isAnimating || _animCtrl.value > 0) {
+      _animCtrl.stop();
+      _animCtrl.value = 0.0;
+    }
+    _removeOverlay();
+    _isDragging = false;
+    _isAnimatingOut = false;
+    _hasSlid = false;
   }
 
   void _showOverlay(BuildContext context) {
@@ -94,6 +127,9 @@ class _PageDrawerScrubberState extends State<PageDrawerScrubber>
 
       _overlayEntry = OverlayEntry(
         builder: (context) {
+          if (!mounted || (!_isDragging && !_isAnimatingOut)) {
+            return const SizedBox.shrink();
+          }
           final mediaQuery = MediaQuery.of(context);
           final screenHeight = mediaQuery.size.height;
 
@@ -237,16 +273,26 @@ class _PageDrawerScrubberState extends State<PageDrawerScrubber>
   }
 
   void _removeOverlay() {
-    if (_overlayEntry != null) {
-      if (_overlayEntry!.mounted) {
-        _overlayEntry!.remove();
-      }
+    final entry = _overlayEntry;
+    if (entry != null) {
       _overlayEntry = null;
+      // Do NOT gate on `entry.mounted`: OverlayEntry.mounted stays false until
+      // the frame AFTER OverlayState.insert(), so quick taps/disposals would
+      // skip removal and leak the entry permanently onto the root Overlay.
+      try {
+        entry.remove();
+      } catch (_) {}
+      entry.dispose();
     }
   }
 
   void _handleTouchDown(Offset globalPosition, BuildContext context) {
-    if (widget.totalPages <= 1) return;
+    if (!mounted ||
+        !widget.isVisible ||
+        widget.totalPages <= 1 ||
+        !TickerMode.valuesOf(context).enabled) {
+      return;
+    }
     _animCtrl.stop();
 
     final mediaQuery = MediaQuery.of(context);
@@ -317,38 +363,79 @@ class _PageDrawerScrubberState extends State<PageDrawerScrubber>
     final targetPage = _highlightedPage;
     final didChangePage = _hasSlid && targetPage != widget.currentPage;
 
-    setState(() {
-      _isDragging = false;
-      _isAnimatingOut = true;
-    });
-
     if (didChangePage) {
       HapticFeedback.mediumImpact();
       widget.onPageSelected(targetPage);
     }
 
-    _animCtrl.reverse().then((_) {
-      if (!_isDragging && mounted) {
-        _removeOverlay();
+    if (_animCtrl.value <= 0.001) {
+      _animCtrl.stop();
+      _animCtrl.value = 0.0;
+      _removeOverlay();
+      if (mounted) {
         setState(() {
+          _isDragging = false;
           _isAnimatingOut = false;
         });
+      } else {
+        _isDragging = false;
+        _isAnimatingOut = false;
+      }
+      return;
+    }
+
+    setState(() {
+      _isDragging = false;
+      _isAnimatingOut = true;
+    });
+
+    _animCtrl.reverse().whenCompleteOrCancel(() {
+      if (!_isDragging) {
+        _removeOverlay();
+        if (mounted) {
+          setState(() {
+            _isAnimatingOut = false;
+          });
+        } else {
+          _isAnimatingOut = false;
+        }
       }
     });
   }
 
   void _handleTouchCancel() {
     if (!_isDragging) return;
+    if (_animCtrl.value <= 0.001) {
+      _animCtrl.stop();
+      _animCtrl.value = 0.0;
+      _removeOverlay();
+      if (mounted) {
+        setState(() {
+          _isDragging = false;
+          _isAnimatingOut = false;
+        });
+      } else {
+        _isDragging = false;
+        _isAnimatingOut = false;
+      }
+      return;
+    }
+
     setState(() {
       _isDragging = false;
       _isAnimatingOut = true;
     });
-    _animCtrl.reverse().then((_) {
-      if (!_isDragging && mounted) {
+
+    _animCtrl.reverse().whenCompleteOrCancel(() {
+      if (!_isDragging) {
         _removeOverlay();
-        setState(() {
+        if (mounted) {
+          setState(() {
+            _isAnimatingOut = false;
+          });
+        } else {
           _isAnimatingOut = false;
-        });
+        }
       }
     });
   }

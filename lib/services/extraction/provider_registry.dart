@@ -346,7 +346,7 @@ class PeachifyProvider extends SourceProvider {
 
 class VegaMoviesProvider extends SourceProvider {
   @override
-  String get name => 'VegaMovies';
+  String get name => 'Direct Server';
   @override
   String get key => 'vegamovies';
 

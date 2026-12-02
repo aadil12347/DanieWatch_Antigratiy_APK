@@ -214,10 +214,12 @@ class VegaMoviesScraper {
         for (final downloadUrl in groupLinks) {
           if (isAdUrl(downloadUrl)) continue;
 
-          final label = sourceKey == 'rogmovies' ? 'RogMovies' : name;
+          final qualityPrefix = quality > 0 ? '${quality}p' : 'HD';
+          final cleanDisplay =
+              groupTitle.isNotEmpty ? '$qualityPrefix $groupTitle' : qualityPrefix;
           links.add(ExtractorLink(
-            sourceName: label,
-            displayName: '[$label] ${quality > 0 ? '${quality}p' : 'Unknown'} $groupTitle',
+            sourceName: 'Direct Server',
+            displayName: cleanDisplay,
             url: downloadUrl,
             quality: quality,
             qualityTags: tags.isNotEmpty ? tags : null,
@@ -310,10 +312,12 @@ class VegaMoviesScraper {
               final targetEps = matched.isNotEmpty ? matched : eps;
               for (final ep in targetEps) {
                 if (ep.vcloudUrl.isEmpty || isAdUrl(ep.vcloudUrl)) continue;
+                final qualityPrefix = quality > 0 ? '${quality}p' : 'HD';
                 links.add(ExtractorLink(
-                  sourceName: name,
-                  displayName:
-                      '[$name] ${quality > 0 ? '${quality}p' : 'Unknown'} ${ep.title}',
+                  sourceName: 'Direct Server',
+                  displayName: ep.title.isNotEmpty
+                      ? '$qualityPrefix ${ep.title}'
+                      : qualityPrefix,
                   url: ep.vcloudUrl,
                   quality: quality,
                   qualityTags: tags.isNotEmpty ? tags : null,
@@ -322,10 +326,12 @@ class VegaMoviesScraper {
               continue;
             }
 
+            final qualityPrefix = quality > 0 ? '${quality}p' : 'HD';
             links.add(ExtractorLink(
-              sourceName: name,
-              displayName:
-                  '[$name] ${quality > 0 ? '${quality}p' : 'Unknown'} $groupTitle',
+              sourceName: 'Direct Server',
+              displayName: groupTitle.isNotEmpty
+                  ? '$qualityPrefix $groupTitle'
+                  : qualityPrefix,
               url: downloadUrl,
               quality: quality,
               qualityTags: tags.isNotEmpty ? tags : null,

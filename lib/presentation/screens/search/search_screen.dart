@@ -463,14 +463,18 @@ class _SearchScreenState extends ConsumerState<SearchScreen>
                 ),
 
                 // Fast page scrubber watching ONLY currentPage via .select
+                // Only visible on Explore's non-Search category tabs while this branch is active.
                 Positioned(
                   right: 0,
                   top: 0,
                   bottom: 0,
                   width: 48,
-                  child: Consumer(
-                    builder: (context, ref, _) {
-                      if (_tabController.index == 0) {
+                  child: ListenableBuilder(
+                    listenable: _tabController,
+                    builder: (context, _) {
+                      final isBranchActive =
+                          TickerMode.valuesOf(context).enabled;
+                      if (!isBranchActive || _tabController.index == 0) {
                         return const SizedBox.shrink();
                       }
 
@@ -478,27 +482,36 @@ class _SearchScreenState extends ConsumerState<SearchScreen>
                       final slug = categoryLabelToSlug(activeLabel);
                       final totalPages =
                           MovieSiteScraperService.instance.getTotalPages(slug);
-                      final currentPage = ref.watch(
-                        paginatedCategoryProvider(slug).select(
-                          (asyncVal) => asyncVal.valueOrNull?.currentPage ?? 1,
-                        ),
-                      );
 
                       if (totalPages <= 1) {
                         return const SizedBox.shrink();
                       }
 
-                      return RepaintBoundary(
-                        child: PageDrawerScrubber(
-                          key: ValueKey('scrubber_$slug'),
-                          totalPages: totalPages,
-                          currentPage: currentPage,
-                          onPageSelected: (selectedPage) {
-                            ref
-                                .read(paginatedCategoryProvider(slug).notifier)
-                                .jumpToPage(selectedPage);
-                          },
-                        ),
+                      return Consumer(
+                        builder: (context, ref, _) {
+                          final currentPage = ref.watch(
+                            paginatedCategoryProvider(slug).select(
+                              (asyncVal) =>
+                                  asyncVal.valueOrNull?.currentPage ?? 1,
+                            ),
+                          );
+
+                          return RepaintBoundary(
+                            child: PageDrawerScrubber(
+                              key: ValueKey('scrubber_$slug'),
+                              isVisible: isBranchActive &&
+                                  _tabController.index != 0,
+                              totalPages: totalPages,
+                              currentPage: currentPage,
+                              onPageSelected: (selectedPage) {
+                                ref
+                                    .read(paginatedCategoryProvider(slug)
+                                        .notifier)
+                                    .jumpToPage(selectedPage);
+                              },
+                            ),
+                          );
+                        },
                       );
                     },
                   ),
@@ -1114,16 +1127,6 @@ class _SearchLandingView extends StatelessWidget {
                   fontSize: 20,
                   fontWeight: FontWeight.w700,
                   letterSpacing: -0.4,
-                ),
-              ),
-              const SizedBox(height: 8),
-              Text(
-                'Search across Vegamovies & Rogmovies in real-time',
-                textAlign: TextAlign.center,
-                style: GoogleFonts.inter(
-                  color: AppColors.textSecondary,
-                  fontSize: 13.5,
-                  height: 1.55,
                 ),
               ),
               if (recentSearches.isNotEmpty) ...[

@@ -103,6 +103,10 @@ class _AppShellState extends ConsumerState<AppShell>
   void didChangeAppLifecycleState(AppLifecycleState state) {
     super.didChangeAppLifecycleState(state);
     if (state == AppLifecycleState.resumed) {
+      SystemChrome.setEnabledSystemUIMode(
+        SystemUiMode.immersiveSticky,
+        overlays: [],
+      );
       // If we return from the Android installer, check if install was cancelled
       ref.read(appUpdateStateProvider.notifier).onAppResumed();
     }

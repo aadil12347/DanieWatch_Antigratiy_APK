@@ -274,17 +274,29 @@ class _VideoPlayerScreenState extends ConsumerState<VideoPlayerScreen>
       DeviceOrientation.landscapeLeft,
       DeviceOrientation.landscapeRight,
     ]);
-    await SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
+    await SystemChrome.setEnabledSystemUIMode(
+      SystemUiMode.immersiveSticky,
+      overlays: [],
+    );
   }
 
   Future<void> _restoreOrientations() async {
     await SystemChrome.setPreferredOrientations([
       DeviceOrientation.portraitUp,
       DeviceOrientation.portraitDown,
-      DeviceOrientation.landscapeLeft,
-      DeviceOrientation.landscapeRight,
     ]);
-    await SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+    await SystemChrome.setEnabledSystemUIMode(
+      SystemUiMode.immersiveSticky,
+      overlays: [],
+    );
+    // Re-assert immersiveSticky after Android finishes rotating back to
+    // portrait, since orientation transitions can transiently restore bars.
+    Future<void>.delayed(const Duration(milliseconds: 300), () {
+      SystemChrome.setEnabledSystemUIMode(
+        SystemUiMode.immersiveSticky,
+        overlays: [],
+      );
+    });
   }
 
   void _resolveLogoIfNeeded() {
@@ -318,6 +330,10 @@ class _VideoPlayerScreenState extends ConsumerState<VideoPlayerScreen>
       _controller.setPipMode(inPip);
       _pipExitCheckTimer?.cancel();
       if (!inPip) {
+        SystemChrome.setEnabledSystemUIMode(
+          SystemUiMode.immersiveSticky,
+          overlays: [],
+        );
         // If the PiP window was dismissed (not expanded), the app stays in the
         // background: stop playback instead of leaving audio running.
         _pipExitCheckTimer = Timer(const Duration(milliseconds: 700), () {
@@ -451,6 +467,12 @@ class _VideoPlayerScreenState extends ConsumerState<VideoPlayerScreen>
     } else if (state == AppLifecycleState.resumed) {
       _bgPauseTimer?.cancel();
       _pipExitCheckTimer?.cancel();
+      if (!_isInPipMode) {
+        SystemChrome.setEnabledSystemUIMode(
+          SystemUiMode.immersiveSticky,
+          overlays: [],
+        );
+      }
       // Keep the previous behaviour: resume if we auto-paused on background.
       if (_pausedByBackground) {
         _pausedByBackground = false;
