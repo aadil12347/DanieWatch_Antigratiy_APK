@@ -204,10 +204,14 @@ class AppUpdateStateNotifier extends StateNotifier<AppUpdateState> {
     final info = _getUpdateInfo();
     if (info == null) return;
 
-    // Detect device architecture and resolve the correct APK download URL
+    // Detect device architecture and resolve the safest compatible APK URL
     final deviceAbi = await _service.getDeviceAbi();
-    final downloadUrl = info.getDownloadUrlForAbi(deviceAbi);
-    debugPrint('🔄 AppUpdateProvider: Device ABI: $deviceAbi → downloading $downloadUrl');
+    final supportedAbis = await _service.getSupportedAbis();
+    final downloadUrl = info.getDownloadUrlForAbi(
+      deviceAbi,
+      supportedAbis: supportedAbis,
+    );
+    debugPrint('🔄 AppUpdateProvider: Device ABI: $deviceAbi (supported: $supportedAbis) → downloading $downloadUrl');
 
     state = AppUpdateDownloading(info, 0.0, 0, 0);
 

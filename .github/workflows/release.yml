@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   build-release:
-    name: Build Split APKs & Checksums
+    name: Build Universal & Split APKs
     runs-on: ubuntu-latest
     timeout-minutes: 40
 
@@ -31,19 +31,40 @@ jobs:
           channel: stable
           cache: true
 
+      - name: Configure permanent release signing keystore
+        if: ${{ secrets.RELEASE_KEYSTORE_BASE64 != '' }}
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+        run: |
+          echo "$RELEASE_KEYSTORE_BASE64" | base64 --decode > android/app/daniewatch-release.jks
+          cat > android/key.properties <<EOF
+          storePassword=$RELEASE_STORE_PASSWORD
+          keyPassword=$RELEASE_KEY_PASSWORD
+          keyAlias=$RELEASE_KEY_ALIAS
+          storeFile=daniewatch-release.jks
+          EOF
+
       - name: Install dependencies
         run: flutter pub get
 
       - name: Run unit tests before build
         run: flutter test --no-pub
 
-      - name: Build split-per-ABI release APKs
+      - name: Build universal release APK (all Android 8–16 ABIs)
+        run: |
+          flutter build apk --release
+          cp build/app/outputs/flutter-apk/app-release.apk build/app/outputs/flutter-apk/DanieWatch-universal-release.apk
+
+      - name: Build split-per-ABI release APKs (for OTA updates)
         run: flutter build apk --release --split-per-abi
 
       - name: Generate SHA-256 checksums
         working-directory: build/app/outputs/flutter-apk
         run: |
-          sha256sum app-*-release.apk > SHA256SUMS.txt
+          sha256sum DanieWatch-universal-release.apk app-*-release.apk > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Publish GitHub Release
@@ -51,6 +72,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: |
+            build/app/outputs/flutter-apk/DanieWatch-universal-release.apk
             build/app/outputs/flutter-apk/app-*-release.apk
             build/app/outputs/flutter-apk/SHA256SUMS.txt
           generate_release_notes: true

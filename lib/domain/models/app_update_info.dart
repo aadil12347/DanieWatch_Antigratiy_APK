@@ -27,25 +27,37 @@ class AppUpdateInfo {
     this.fileSizeMb,
   });
 
-  /// Get the download URL for the given device ABI.
-  /// Falls back to arm64-v8a if not found, then to the first available URL.
-  String getDownloadUrlForAbi(String deviceAbi) {
-    return downloadUrls[deviceAbi]
-        ?? downloadUrls['arm64-v8a']
-        ?? downloadUrls.values.first;
+  /// Get the download URL for the given device ABI (or ordered list of supported ABIs).
+  /// Resolution order: exact ABI -> universal APK -> arm64-v8a -> first available URL.
+  String getDownloadUrlForAbi(String deviceAbi, {List<String>? supportedAbis}) {
+    final direct = downloadUrls[deviceAbi];
+    if (direct != null && direct.isNotEmpty) return direct;
+
+    if (supportedAbis != null) {
+      for (final abi in supportedAbis) {
+        final match = downloadUrls[abi];
+        if (match != null && match.isNotEmpty) return match;
+      }
+    }
+
+    final universal = downloadUrls['universal'];
+    if (universal != null && universal.isNotEmpty) return universal;
+
+    return downloadUrls['arm64-v8a'] ?? downloadUrls.values.first;
   }
 
   factory AppUpdateInfo.fromJson(Map<String, dynamic> json) {
     // Support both formats:
-    //  - New: "download_urls": {"arm64-v8a": "...", "armeabi-v7a": "..."}
-    //  - Old: "download_url": "..." (backward compatibility → treated as arm64)
+    //  - New: "download_urls": {"universal": "...", "arm64-v8a": "...", "armeabi-v7a": "..."}
+    //  - Old: "download_url": "..." (backward compatibility → treated as universal/arm64)
     Map<String, String> urls;
     if (json['download_urls'] is Map) {
       urls = Map<String, String>.from(json['download_urls']);
     } else {
-      // Backward compatibility: single URL → treat as universal/arm64
       final singleUrl = json['download_url'] as String? ?? '';
-      urls = singleUrl.isNotEmpty ? {'arm64-v8a': singleUrl} : {};
+      urls = singleUrl.isNotEmpty
+          ? {'universal': singleUrl, 'arm64-v8a': singleUrl}
+          : {};
     }
 
     return AppUpdateInfo(

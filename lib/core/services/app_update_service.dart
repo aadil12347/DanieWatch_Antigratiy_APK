@@ -39,6 +39,14 @@ class AppUpdateService {
 
   /// Cached device ABI string (e.g., "arm64-v8a", "armeabi-v7a", "x86_64")
   String? _deviceAbi;
+  List<String> _supportedAbis = const [];
+
+  /// Full ordered list of ABIs supported by this Android device.
+  Future<List<String>> getSupportedAbis() async {
+    if (_supportedAbis.isNotEmpty) return _supportedAbis;
+    await getDeviceAbi();
+    return _supportedAbis;
+  }
 
   /// Detect the device's primary CPU ABI via Android's supportedAbis API.
   /// Cached after first call for performance.
@@ -47,16 +55,21 @@ class AppUpdateService {
     try {
       if (Platform.isAndroid) {
         final info = await DeviceInfoPlugin().androidInfo;
-        final abis = info.supportedAbis;
-        if (abis.isNotEmpty && abis.first.trim().isNotEmpty) {
-          _deviceAbi = abis.first.trim();
+        final abis = info.supportedAbis
+            .map((a) => a.trim())
+            .where((a) => a.isNotEmpty)
+            .toList();
+        if (abis.isNotEmpty) {
+          _supportedAbis = abis;
+          _deviceAbi = abis.first;
         }
       }
     } catch (_) {
       // Fall through to default ABI below
     }
     _deviceAbi ??= 'arm64-v8a';
-    debugPrint('🔄 AppUpdate: Device ABI: $_deviceAbi');
+    if (_supportedAbis.isEmpty) _supportedAbis = [_deviceAbi!];
+    debugPrint('🔄 AppUpdate: Device ABI: $_deviceAbi (all: $_supportedAbis)');
     return _deviceAbi!;
   }
 
@@ -299,6 +312,22 @@ class AppUpdateService {
         }
       } finally {
         await raf.close();
+      }
+
+      // Validate APK ZIP magic header (PK\x03\x04) before marking download complete
+      final headerBytes = await file.openRead(0, 4).fold<List<int>>(
+        <int>[],
+        (acc, chunk) => acc..addAll(chunk),
+      );
+      final isValidZip = headerBytes.length >= 4 &&
+          headerBytes[0] == 0x50 &&
+          headerBytes[1] == 0x4B &&
+          headerBytes[2] == 0x03 &&
+          headerBytes[3] == 0x04;
+      if (!isValidZip) {
+        if (await file.exists()) await file.delete();
+        await _clearPersistedState();
+        throw Exception('Downloaded update package is invalid or corrupted.');
       }
 
       // Mark download as complete

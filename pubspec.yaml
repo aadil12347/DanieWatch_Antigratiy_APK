@@ -1,6 +1,6 @@
 name: daniewatch_app
 description: DanieWatch - Native Android streaming catalog app
-version: 1.3.5+9
+version: 1.3.6+10
 publish_to: 'none'
 
 environment:

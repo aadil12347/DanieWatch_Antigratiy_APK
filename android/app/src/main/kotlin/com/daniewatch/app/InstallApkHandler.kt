@@ -10,13 +10,13 @@ import androidx.core.content.FileProvider
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
+import java.io.FileInputStream
 
 /**
  * Handles APK installation via Android's PackageInstaller.
  *
- * Uses FileProvider to create a content:// URI for the APK file,
- * then fires Intent.ACTION_VIEW to trigger the system installer.
- * Also handles the "Install from unknown sources" permission check.
+ * Validates the downloaded APK archive header before creating a FileProvider
+ * content:// URI and launching the system installer across Android 8–16.
  */
 class InstallApkHandler(private val activity: Activity) : MethodChannel.MethodCallHandler {
 
@@ -38,6 +38,23 @@ class InstallApkHandler(private val activity: Activity) : MethodChannel.MethodCa
         }
     }
 
+    private fun isValidApkZipHeader(file: File): Boolean {
+        if (!file.exists() || file.length() < 4) return false
+        return try {
+            FileInputStream(file).use { fis ->
+                val header = ByteArray(4)
+                val read = fis.read(header)
+                read == 4 &&
+                    header[0] == 0x50.toByte() && // 'P'
+                    header[1] == 0x4B.toByte() && // 'K'
+                    header[2] == 0x03.toByte() &&
+                    header[3] == 0x04.toByte()
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     private fun installApk(apkPath: String, result: MethodChannel.Result) {
         try {
             Log.d(TAG, "installApk called with path: $apkPath")
@@ -49,7 +66,13 @@ class InstallApkHandler(private val activity: Activity) : MethodChannel.MethodCa
                 return
             }
 
-            Log.d(TAG, "APK file exists, size: ${file.length()} bytes")
+            if (!isValidApkZipHeader(file)) {
+                Log.e(TAG, "Corrupted or invalid APK file at: $apkPath (size=${file.length()})")
+                result.error("INVALID_APK", "Downloaded APK file is incomplete or corrupted.", null)
+                return
+            }
+
+            Log.d(TAG, "APK file verified, size: ${file.length()} bytes")
 
             // Check "Install from unknown sources" permission (Android 8.0+)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -71,7 +94,6 @@ class InstallApkHandler(private val activity: Activity) : MethodChannel.MethodCa
             }
 
             // Create content:// URI via FileProvider
-            Log.d(TAG, "Creating FileProvider URI for: ${file.absolutePath}")
             val contentUri = FileProvider.getUriForFile(
                 activity,
                 "${activity.packageName}.fileprovider",
@@ -87,7 +109,6 @@ class InstallApkHandler(private val activity: Activity) : MethodChannel.MethodCa
                 addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP)
             }
 
-            Log.d(TAG, "Starting install intent...")
             activity.startActivity(installIntent)
             Log.d(TAG, "Install intent started successfully")
             result.success("success")
